@@ -4797,7 +4797,9 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           [t('rdWsLocks'), (ws.resource_locks || []).length ? (ws.resource_locks || []).map((l) => t('rdWsLockItem', { type: String(l.type || '') })).join('、') : t('rdWsNoLock')],
           [t('rdWsCleanup'), ws.cleanup ? (typeof ws.cleanup === 'string' ? String(ws.cleanup) : safeJson(ws.cleanup)) : null],
         ]
+        const syncErr = ws.sync_error && typeof ws.sync_error === 'object' ? ws.sync_error : null
         return h('div', null,
+          syncErr ? warnNote(t('rdWsSyncError', { err: String(syncErr.error || syncErr.code || '') })) : null,
           h('table', { className: 'vwf-table' },
             h('tbody', null, kv.map(([k, v]) => h('tr', { key: k },
               mutedTd(k, { width: 90 }),

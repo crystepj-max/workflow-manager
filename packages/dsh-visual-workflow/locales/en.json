@@ -452,6 +452,7 @@
   "rdWsRetry": "Retry read",
   "rdWsUnknown": "Unknown / unavailable",
   "rdWsStaleNote": "On read failure an unknown state is shown instead of treating a stale cache as current fact.",
+  "rdWsSyncError": "Workspace lifecycle sync error (authoritative/existing record retained): {err}",
   "rdActivityTitle": "Activity",
   "rdActivityGuidance": "Guidance",
   "rdActivityControl": "Control events",

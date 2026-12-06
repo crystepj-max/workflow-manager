@@ -153,4 +153,118 @@ function runFromDisk(data, rec) {
   return rec
 }
 
-module.exports = { dashboardProjectionOf, logicalRunPayload, unstartedIsolationRuns, runFromDisk }
+function lastLifecycleFromEvents(events) {
+  if (!Array.isArray(events)) return null
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i]
+    if (ev && ev.type === 'lifecycle' && typeof ev.lifecycle === 'string' && ev.lifecycle) return ev.lifecycle
+  }
+  return null
+}
+
+function mergeWorkspaceSnapshot(prev, ws, opts) {
+  const o = opts && typeof opts === 'object' ? opts : {}
+  const rawEvents = Array.isArray(o.events) ? o.events : null
+  const prevEvents = prev && Array.isArray(prev.events) ? prev.events : []
+  const events = rawEvents ? (rawEvents.length || !prevEvents.length ? rawEvents : prevEvents) : prevEvents
+  const evLifecycle = lastLifecycleFromEvents(events)
+  const next = {
+    workspace_id: ws ? ws.workspace_id : (prev && prev.workspace_id) || null,
+    mode: ws ? ws.workspace_mode : (prev && prev.mode) || null,
+    workspace_path: ws ? ws.workspace_path : (prev && prev.workspace_path) || null,
+    source_path: ws ? ws.source_path : (prev && prev.source_path) || null,
+    source_revision: ws ? ws.source_revision : (prev && prev.source_revision) || null,
+    work_branch: ws ? ws.work_branch : (prev && prev.work_branch) || null,
+    current_head: ws ? ws.current_head : (prev && prev.current_head) || null,
+    base_commit: ws ? ws.base_commit : (prev && prev.base_commit) || null,
+    lifecycle: ws ? ws.lifecycle : (evLifecycle || (prev && prev.lifecycle) || null),
+    allocated_at: ws ? ws.created_at : (prev && prev.allocated_at) || null,
+    events,
+    resource_locks: rawEvents
+      ? events.filter((e) => e && (e.type === 'lock_acquired' || e.type === 'lock_released'))
+      : ((prev && Array.isArray(prev.resource_locks)) ? prev.resource_locks : []),
+    integration_checkpoints: rawEvents
+      ? events.filter((e) => e && e.type === 'integration_checkpoint')
+      : ((prev && Array.isArray(prev.integration_checkpoints)) ? prev.integration_checkpoints : []),
+    cleanup: (o.cleanup !== undefined ? o.cleanup : null) || (prev && prev.cleanup) || null,
+    refreshed_at: Date.now(),
+  }
+  if (o.syncError) next.sync_error = o.syncError
+  return next
+}
+
+async function refreshWorkspaceContext(rec, taskId, deps, opts) {
+  if (!rec || !deps || typeof deps.call !== 'function') return
+  const o = opts && typeof opts === 'object' ? opts : {}
+  const syncErr = o.syncError
+    ? { code: 'WORKSPACE_LIFECYCLE_SYNC_FAILED', target: o.targetLifecycle || null, error: String(o.syncError), at: Date.now() }
+    : null
+  let r = null
+  let ctxErr = null
+  try { r = await deps.call('context', { logical_run_id: String(taskId || '') }) } catch (e) { ctxErr = deps.errMsg ? deps.errMsg(e) : String(e) }
+  if (r && r.ok) {
+    const evs = Array.isArray(r.events) ? r.events : []
+    if (!r.workspace && !rec.workspace && !evs.length && !r.cleanup && !syncErr) return
+    rec.workspace = mergeWorkspaceSnapshot(rec.workspace, r.workspace || null, {
+      events: evs,
+      cleanup: r.cleanup || null,
+      syncError: syncErr,
+    })
+    rec.updated_at = Date.now()
+    return
+  }
+  if (r && r.notFound) return
+  const detail = ctxErr || (r && r.error) || 'workspace context 读取失败'
+  if (deps.log) deps.log('workspace context 刷新失败（' + String(taskId || '') + '）：' + detail)
+  const ctxSyncErr = syncErr || { code: 'WORKSPACE_CONTEXT_REFRESH_FAILED', target: o.targetLifecycle || null, error: String(detail), at: Date.now() }
+  if (o.fallbackWs) {
+    rec.workspace = mergeWorkspaceSnapshot(rec.workspace, o.fallbackWs, { syncError: ctxSyncErr })
+    rec.updated_at = Date.now()
+  } else if (rec.workspace) {
+    rec.workspace = Object.assign({}, rec.workspace, { sync_error: ctxSyncErr })
+    rec.updated_at = Date.now()
+  }
+}
+
+async function markWorkspaceLifecycle(taskId, lifecycle, deps, extra) {
+  if (!taskId || !lifecycle || !deps || typeof deps.call !== 'function') return { ok: false, skipped: true }
+  const payload = { logical_run_id: String(taskId), lifecycle }
+  if (extra && typeof extra === 'object') payload.extra = extra
+  try {
+    const r = await deps.call('setLifecycle', payload)
+    if (!r || !r.ok) {
+      if (deps.log) deps.log('workspace setLifecycle 失败（' + String(taskId) + ' → ' + String(lifecycle) + '）：' + String((r && r.error) || '未知错误'))
+      return { ok: false, notFound: !!(r && r.notFound), error: String((r && r.error) || 'workspace setLifecycle 失败') }
+    }
+    return { ok: true, workspace: r.workspace || null }
+  } catch (e) {
+    const msg = deps.errMsg ? deps.errMsg(e) : String(e)
+    if (deps.log) deps.log('workspace setLifecycle 异常（' + String(taskId) + ' → ' + String(lifecycle) + '）：' + msg)
+    return { ok: false, error: msg }
+  }
+}
+
+async function syncWorkspaceLifecycle(rec, taskId, lifecycle, hasWs, deps) {
+  let mark = null
+  let shouldMark = !!hasWs
+  if (hasWs === 'if_present' && deps && typeof deps.call === 'function') {
+    try {
+      const probe = await deps.call('context', { logical_run_id: String(taskId || '') })
+      shouldMark = !!(probe && probe.ok ? probe.workspace : (!(probe && probe.notFound) && rec && rec.workspace))
+    } catch (e) { shouldMark = !!(rec && rec.workspace) }
+  }
+  if (shouldMark && lifecycle) mark = await markWorkspaceLifecycle(taskId, lifecycle, deps)
+  if (!rec) return mark
+  const opts = mark && mark.ok && mark.workspace
+    ? { fallbackWs: mark.workspace }
+    : (mark && !mark.ok && !mark.notFound && !mark.skipped
+        ? { syncError: mark.error || 'workspace setLifecycle 失败', targetLifecycle: lifecycle }
+        : undefined)
+  await refreshWorkspaceContext(rec, taskId, deps, opts)
+  return mark
+}
+
+module.exports = {
+  dashboardProjectionOf, logicalRunPayload, unstartedIsolationRuns, runFromDisk,
+  mergeWorkspaceSnapshot, refreshWorkspaceContext, markWorkspaceLifecycle, syncWorkspaceLifecycle,
+}
