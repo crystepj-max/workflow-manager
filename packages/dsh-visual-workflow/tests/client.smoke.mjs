@@ -3697,6 +3697,102 @@ test('WFM-616 跨节点本轮起点按调用序号判定且无序号历史记录
   }
 })
 
+test('WFM-616 完整经过跨节点跨段顺序与上一轮成果单条归属（无正文受阻不误标）', async () => {
+  const original = runState.logical['lr-g']
+  const records = runState.records['lr-g']
+  runState.logical['lr-g'] = {
+    ...original,
+    segments: [
+      { index: 1, run_id: 'run-g1', started_at: '2026-09-17T10:00:00Z', ended_at: '2026-09-17T10:05:00Z' },
+      { index: 2, run_id: 'run-g2', started_at: '2026-09-17T10:06:00Z', ended_at: '2026-09-17T10:08:00Z' },
+    ],
+  }
+  // 场景 A：跨段返工 + 检查节点先失败（无正文）再通过（有正文），随后测试退回，第 2 段实现返工
+  runState.records['lr-g'] = {
+    ok: true,
+    found: true,
+    logical_run_id: 'lr-g',
+    records: [
+      logicalAttempt('lr-g', 'dev', 1, { attempt_id: 'a1k1', outcome: 'READY', outcomePath: '$.route', ended_at: '2026-09-17T10:01:00Z', result: { summary: '第 1 段实现' } }),
+      attemptRec('lr-g', {
+        schema: 1, attempt_id: 'a1k2', kind: 'logical', node: 'review', round: 0, segment: 1,
+        status: 'failed', snapshot_revision: '1', provider: 'p1', model: 'm1',
+        started_at: '2026-09-17T10:02:00Z', ended_at: '2026-09-17T10:02:10Z', error: '首次审查超时无正文',
+      }),
+      logicalAttempt('lr-g', 'review', 1, { attempt_id: 'a1k3', outcome: 'APPROVE', outcomePath: '$.route', ended_at: '2026-09-17T10:03:00Z', result: { summary: '第 2 次审查通过' } }),
+      logicalAttempt('lr-g', 'test', 1, { attempt_id: 'a1k4', outcome: 'RETURN_DEV', outcomePath: '$.route', ended_at: '2026-09-17T10:04:00Z', result: { reason: '第 1 段测试退回' } }),
+      logicalAttempt('lr-g', 'dev', 2, { attempt_id: 'a2k1', outcome: 'READY', outcomePath: '$.route', ended_at: '2026-09-17T10:07:00Z', result: { summary: '第 2 段实现返工' } }),
+    ],
+    attempts: [],
+  }
+  try {
+    await clickEl(container.querySelector('[data-vwf-nav="templates"]'))
+    await openRunsTab()
+    await openTask('T-G1')
+    // 1. 完整经过链路跨节点、跨段顺序：第 2 段 dev(a2k1) 必须排在第 1 段 test 退回(a1k4) 之后
+    await clickEl(Array.from(container.querySelectorAll('button')).find((b) => b.textContent.trim() === '查看完整经过'))
+    const chain = container.querySelector('.vwf-chain-dialog')
+    const execEntries = Array.from(chain.querySelectorAll('.vwf-chain-entry[data-vwf-chain-node]'))
+      .filter((e) => e.getAttribute('data-vwf-chain-attempt') !== '0')
+    assert.deepEqual(
+      execEntries.map((e) => [e.getAttribute('data-vwf-chain-node'), e.getAttribute('data-vwf-chain-attempt')]),
+      [['dev', '1'], ['review', '1'], ['review', '2'], ['test', '1'], ['dev', '2']],
+      '完整经过严格按段号与调用序号排布，跨段返工不排在触发它的退回之前'
+    )
+    // 链路中仅 review 第 2 次（已完成有正文）标上一轮成果，review 第 1 次（受阻无正文）不标
+    assert.ok(!execEntries[1].textContent.includes('上一轮成果'), '链路中无正文受阻尝试不标上一轮成果')
+    assert.ok(execEntries[2].textContent.includes('上一轮成果'), '链路中上一轮已完成成果标上一轮成果')
+    // 点选链路中 review 第 1 次（受阻无正文）→ 详情页不得出现「上一轮成果」
+    await clickEl(execEntries[1])
+    const bodyFailed = container.querySelector('.vwf-rd-body').textContent
+    assert.ok(bodyFailed.includes('受阻'), '受阻尝试展示受阻状态')
+    assert.ok(bodyFailed.includes('暂无可读的节点成果记录'), '无正文受阻尝试提示暂无可读记录')
+    assert.ok(!bodyFailed.includes('上一轮成果'), '详情选中无正文受阻尝试绝不标上一轮成果')
+    assert.ok(!bodyFailed.includes('这是返工前的成果'), '详情选中无正文受阻尝试绝不显示返工前成果说明')
+    // 切回 review 第 2 次（已完成有正文）→ 与链路一致标上一轮成果
+    await selectValue(attemptSelect(), '2')
+    const bodyOk = container.querySelector('.vwf-rd-body').textContent
+    assert.ok(bodyOk.includes('上一轮成果'), '详情选中上一轮已完成成果时标上一轮成果')
+    assert.ok(bodyOk.includes('这是返工前的成果'), '详情展示返工前成果说明')
+    assert.ok(bodyOk.includes('第 2 次审查通过'), '展示该次成果正文')
+    // 目录保留节点级状态
+    const dirText = (l) => (nodeDirRows().find((r) => (r.textContent || '').includes(l)) || {}).textContent || ''
+    assert.ok(dirText('检查').includes('上一轮成果'), '节点目录对有上一轮已完成成果的节点保留上一轮成果标记')
+    await backToList()
+
+    // 场景 B：退回前该节点只有无正文受阻尝试 → 目录、链路、详情三处均不标上一轮成果
+    runState.records['lr-g'] = {
+      ok: true,
+      found: true,
+      logical_run_id: 'lr-g',
+      records: [
+        logicalAttempt('lr-g', 'dev', 1, { attempt_id: 'a1k1', outcome: 'READY', outcomePath: '$.route', ended_at: '2026-09-17T10:01:00Z', result: { summary: '第 1 段实现' } }),
+        attemptRec('lr-g', {
+          schema: 1, attempt_id: 'a1k2', kind: 'logical', node: 'review', round: 0, segment: 1,
+          status: 'failed', snapshot_revision: '1', provider: 'p1', model: 'm1',
+          started_at: '2026-09-17T10:02:00Z', ended_at: '2026-09-17T10:02:10Z', error: '审查失败且无成果',
+        }),
+        logicalAttempt('lr-g', 'test', 1, { attempt_id: 'a1k3', outcome: 'RETURN_DEV', outcomePath: '$.route', ended_at: '2026-09-17T10:03:00Z', result: { reason: '退回实现' } }),
+      ],
+      attempts: [],
+    }
+    await clickEl(container.querySelector('[data-vwf-nav="templates"]'))
+    await openRunsTab()
+    await openTask('T-G1')
+    assert.ok(!dirText('检查').includes('上一轮成果'), '仅无正文受阻尝试时目录不标上一轮成果')
+    await clickEl(nodeDirRows().find((r) => r.textContent.includes('检查')))
+    assert.ok(!container.querySelector('.vwf-rd-body').textContent.includes('上一轮成果'), '仅无正文受阻尝试时详情不标上一轮成果')
+    await clickEl(Array.from(container.querySelectorAll('button')).find((b) => b.textContent.trim() === '查看完整经过'))
+    const reviewChainB = container.querySelector('.vwf-chain-dialog .vwf-chain-entry[data-vwf-chain-node="review"]')
+    assert.ok(reviewChainB && !reviewChainB.textContent.includes('上一轮成果'), '仅无正文受阻尝试时链路中该节点不标上一轮成果')
+    await clickEl(Array.from(container.querySelectorAll('.vwf-chain-dialog button')).find((b) => b.textContent.trim() === '关闭'))
+    await backToList()
+  } finally {
+    runState.logical['lr-g'] = original
+    runState.records['lr-g'] = records
+  }
+})
+
 test('清理：卸载冒烟测试根节点', async () => {
   await act(async () => {
     root.unmount()

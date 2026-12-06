@@ -3509,8 +3509,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       for (const k of Object.keys(bo)) if (bo[k] && bo[k].outcome !== undefined && bo[k].outcome !== null) set.add(String(bo[k].outcome))
       return Array.from(set).sort()
     }
-    // 尝试排序单一口径（WFM-616）：段号 → 真实调用序号(a<seg>k<n>)数值序，绝不凭结束时间
-    // 倒排已知尝试；段末扫描按 s 序；无序号旧记录按启动/结束/完成时间降级。全序元组保证传递性。
+    // 尝试排序单一口径（WFM-616）：段号 → 调用序号数值序 → 扫描 s 序 → 无序号时间降级
     const attemptTs = (v) => {
       for (const x of [v && v.started_at, v && v.ended_at, v && v.completed_at]) {
         const n = typeof x === 'number' ? x : (x ? Date.parse(String(x)) : NaN)
@@ -3519,16 +3518,14 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       return 0
     }
     const attemptOrd = (v) => {
-      const scan = isSegmentScan(v)
-      const m = /^a(\d+)([ks])(\d+)$/.exec(String((v && v.attempt_id) || ''))
-      const ok = !!(m && m[2] === (scan ? 's' : 'k'))
-      const r = Number(v && v.segment)
-      return { seg: r > 0 ? r : (ok ? Number(m[1]) : 0), tier: ok ? (scan ? 2 : 1) : (scan ? 2 : 0), seq: ok ? Number(m[3]) : null, t: attemptTs(v), unclear: !scan && !ok }
+      const sc = isSegmentScan(v), m = /^a(\d+)([ks])(\d+)$/.exec(String((v && v.attempt_id) || ''))
+      const ok = !!(m && m[2] === (sc ? 's' : 'k')), r = Number(v && v.segment)
+      return [r > 0 ? r : (ok ? +m[1] : 0), ok ? (sc ? 2 : 1) : (sc ? 2 : 0), ok ? +m[3] : null, attemptTs(v), !sc && !ok]
     }
-    function isOrderUnclear(v) { return !!v && attemptOrd(v).unclear }
+    const isOrderUnclear = (v) => !!v && attemptOrd(v)[4]
     const compareAttemptValues = (a, b) => {
       const x = attemptOrd(a), y = attemptOrd(b)
-      return (x.seg - y.seg) || (x.tier - y.tier) || ((x.seq === null) - (y.seq === null)) || ((x.seq || 0) - (y.seq || 0)) || (x.t - y.t)
+      return (x[0] - y[0]) || (x[1] - y[1]) || ((x[2] === null) - (y[2] === null)) || ((x[2] || 0) - (y[2] || 0)) || (x[3] - y[3])
     }
     // 结局词表（全部由蓝图派生，不认节点名与取值名写法）：退回类 = countRound=true 的
     // 边（返工/补充回边）声明的 outcome；人工门禁类 = 指向人工裁决节点的边声明的 outcome。
@@ -4046,13 +4043,21 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         if (!verdictWords.ret.has(String(v.outcome))) continue
         if (!bootAttempt || compareAttemptValues(v, bootAttempt) > 0) bootAttempt = v
       }
-      // 「上一轮成果」的单一判据（FIX-108 / WFM-616）：① 运行里确实发生过退回；② 该节点有成果；
-      // ③ 该节点真实顺序下的最后一次执行仍产出在本轮起点之前（即此后没有被重做）。标记只落在这条成果上。
-      const prevRoundOf = (nodeId) => {
-        const list = logicalAttemptsOf(nodeId)
-        return !!bootAttempt && !!list.length && compareAttemptValues(list[list.length - 1].value, bootAttempt) < 0
+      const attemptBodyOf = (id, v, latest) => {
+        if (v && v.result !== undefined) return v.result
+        const r = id ? nodeResults.get('node:' + lrId + ':' + id) : null
+        const ns = Number((r && r.provenance && r.provenance.attempt) || 0)
+        const ps = Number((v && v.segment) || 0)
+        return (!v || (latest && isSegmentScan(v) && v.status === 'completed' && (!ns || !ps || ns === ps))) && r && r.body && r.body.value !== undefined ? r.body.value : null
       }
-      const isPrevRound = selected ? prevRoundOf(selected.id) : false
+      // 「上一轮成果」单一口径（FIX-108 / WFM-616）：目录、链路与详情共用同一具体成果判据
+      const prevRoundAttemptOf = (id) => {
+        if (!bootAttempt) return null
+        const l = logicalAttemptsOf(id), v = l.length ? l[l.length - 1].value : null
+        return v && v.status === 'completed' && compareAttemptValues(v, bootAttempt) < 0 && attemptBodyOf(id, v, true) !== null ? v : null
+      }
+      const prevRoundOf = (id) => !!prevRoundAttemptOf(id)
+      const isPrevRound = !!(selected && pickedValue && pickedValue === prevRoundAttemptOf(selected.id))
       // 三处视图共用的结局取值：结果信息 / 执行记录 / 完整经过链路都只经它
       const verdictOf = (value) => attemptVerdictOf(value, verdictWords, decidedAfter)
       const pickedVerdict = pickedValue ? verdictOf(pickedValue) : ''
@@ -4080,96 +4085,75 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         const items = snap && snap.items
         return Array.isArray(items) ? items : []
       }
-      // ── 完整工作链路（FEAT-103 V-3/V-4）────────────────────────────────────
-      // 按实际执行顺序铺开链路：每条 = 一次执行。记录通道可用时按节点的每次尝试 / 返工轮次
-      // 铺开（并行组再展开子任务）；记录通道没有的节点，则用宿主 agents 行补位（含并行组
-      // 归组与形状 + 文字双通道的状态），模板取不到时它就是链路的全部内容。原页面底部
-      // 「节点 / 结果」区域与它是同一信息的一体两面，并入本链路后删掉——链路弹窗铺开全貌，
-      // 右侧当前结果承接选中那一条的成果，两者合起来不丢信息。
-      const agentLabelOf = (label) => String(label || '').replace(/ R\d+$/, '')
-      const agentGroupOf = (label) => /^(.*) #(\d+)$/.exec(agentLabelOf(label))
-      const agentNameOf = (label) => { const g = agentGroupOf(label); return g ? g[1] : agentLabelOf(label) }
+      // 完整工作链路（FEAT-103 V-3/V-4 / WFM-616）：按段号与调用序号铺开执行链路，无记录节点由 agents 或未开始补位
+      const agentLabelOf = (l) => String(l || '').replace(/ R\d+$/, '')
+      const agentGroupOf = (l) => /^(.*) #(\d+)$/.exec(agentLabelOf(l))
+      const agentNameOf = (l) => { const g = agentGroupOf(l); return g ? g[1] : agentLabelOf(l) }
       const agents = (snapState && snapState.agents) || []
       const takenAgents = []
       const chainEntries = () => {
-        const out = []
-        // agents 行 → 链路条目：并行组先出组标题，再逐项列出（标签原样，形状 + outcome 文字双通道）
+        const exec = [], extra = [], todo = []
         const pushAgents = (rows, keyBase, label, nodeId) => {
           if (!rows.length) return
           rows.forEach((a) => takenAgents.push(a))
-          if (rows.length > 1) out.push({ key: 'g' + keyBase, group: label + ' · fanout · ' + rows.length + ' items' })
-          rows.forEach((a, i) => out.push({
-            key: 'r' + keyBase + i,
-            id: nodeId,
-            seq: '',
-            label: agentLabelOf(a.label),
-            child: 0,
-            attempt: 0,
-            tone: a.outcome === 'completed' ? 'done' : (a.outcome === 'failed' ? 'failed' : 'running'),
-            state: STATUS_SHAPE[a.outcome === 'completed' ? 'ok' : a.outcome === 'failed' ? 'err' : 'run'] + ' ' + String(a.outcome || '—'),
-            note: '',
-            meta: String(a.phase || ''),
-          }))
+          if (rows.length > 1) extra.push({ key: 'g' + keyBase, group: label + ' · fanout · ' + rows.length + ' items' })
+          rows.forEach((a, i) => {
+            const ok = a.outcome === 'completed', fa = a.outcome === 'failed'
+            extra.push({
+              key: 'r' + keyBase + i, id: nodeId, seq: '', label: agentLabelOf(a.label), child: 0, attempt: 0,
+              tone: ok ? 'done' : (fa ? 'failed' : 'running'),
+              state: STATUS_SHAPE[ok ? 'ok' : fa ? 'err' : 'run'] + ' ' + String(a.outcome || '—'),
+              note: '', meta: String(a.phase || ''),
+            })
+          })
         }
         nodes.forEach((n, ni) => {
-          const label = n.label || n.id
-          // 「上一轮成果」只落在那一条上一轮成果上（该节点在返工轮之前的最新一次执行），
-          // 不挂到本轮新做出的成果上——本任务前，它挂在该节点的每一条 entry 上。
-          const prevEntry = prevRoundOf(n.id) ? logicalAttemptsOf(n.id).length : 0
-          const base = {
-            id: n.id,
-            seq: String(ni + 1).padStart(2, '0'),
-            label,
-            current: n.id === phaseNodeId,
-          }
+          const label = n.label || n.id, prevRec = prevRoundAttemptOf(n.id)
+          const base = { id: n.id, seq: String(ni + 1).padStart(2, '0'), label, current: n.id === phaseNodeId }
           const rows = agents.filter((a) => takenAgents.indexOf(a) < 0 && agentNameOf(a.label) === String(label))
-          const list = logicalAttemptsOf(n.id)
-          const items = n.kind === 'fanout' ? itemsOf(n.id) : []
+          const list = logicalAttemptsOf(n.id), items = n.kind === 'fanout' ? itemsOf(n.id) : []
           if (!list.length && !items.length) {
             if (rows.length) { pushAgents(rows, n.id, label, n.id); return }
-            out.push(Object.assign({ key: 'p' + n.id, attempt: 0, tone: 'todo', state: t('rdNotStarted'), note: t('rdNotStartedNote'), meta: '' }, base))
+            todo.push(Object.assign({ key: 'p' + n.id, attempt: 0, tone: 'todo', state: t('rdNotStarted'), note: t('rdNotStartedNote'), meta: '' }, base))
             return
           }
-          // 记录通道优先：该节点已有逐次尝试，agents 行只用于去重，不再重复展开一遍
           rows.forEach((a) => takenAgents.push(a))
-          // 并行组：记录通道下也给出组标题（原「节点 / 结果」表在 agents 行 >1 时的口径）
-          if (items.length > 1) out.push({ key: 'g' + n.id, group: label + ' · fanout · ' + items.length + ' items' })
           list.forEach((a, i) => {
-            const v = a.value
-            const last = i + 1 === list.length
-            const verdict = verdictOf(v)
-            out.push(Object.assign({
-              key: 'a' + n.id + i,
-              attempt: i + 1,
-              tone: ATTEMPT_VERDICT[verdict][0],
-              state: verdictTextOf(verdict),
-              note: String(v.error || ''),
-              meta: attemptMeta(v),
-              scan: isSegmentScan(v) ? attemptText(v, 0, verdictTextOf(verdict)) : '',
-              latest: last,
-              prev: i + 1 === prevEntry,
-            }, base))
+            const v = a.value, vd = verdictOf(v), stTxt = verdictTextOf(vd)
+            exec.push({
+              v, ni, oi: i,
+              r: [Object.assign({
+                key: 'a' + n.id + i, attempt: i + 1, tone: ATTEMPT_VERDICT[vd][0], state: stTxt,
+                note: String(v.error || ''), meta: attemptMeta(v),
+                scan: isSegmentScan(v) ? attemptText(v, 0, stTxt) : '',
+                latest: i + 1 === list.length, prev: v === prevRec,
+              }, base)],
+            })
           })
-          items.forEach((a, i) => {
-            const v = a.value
-            out.push(Object.assign({
-              key: 'i' + n.id + i,
-              attempt: 0,
-              child: i + 1,
-              tone: v.status === 'completed' ? 'done' : (v.status === 'failed' ? 'failed' : 'running'),
-              state: v.status === 'completed' ? t('rdAttemptPassed') : (v.status === 'failed' ? t('rdAttemptReturned') : t('rdFanoutIncomplete')),
-              note: String(v.error || '') || (v.item ? String(v.item).slice(0, 80) : ''),
-              meta: attemptMeta(v),
-            }, base))
-          })
+          if (items.length) {
+            const gRows = items.length > 1 ? [{ key: 'g' + n.id, group: label + ' · fanout · ' + items.length + ' items' }] : []
+            let minV = items[0].value
+            items.forEach((a, i) => {
+              const v = a.value, ok = v.status === 'completed', fa = v.status === 'failed'
+              if (compareAttemptValues(v, minV) < 0) minV = v
+              gRows.push(Object.assign({
+                key: 'i' + n.id + i, attempt: 0, child: i + 1,
+                tone: ok ? 'done' : (fa ? 'failed' : 'running'),
+                state: t(ok ? 'rdAttemptPassed' : fa ? 'rdAttemptReturned' : 'rdFanoutIncomplete'),
+                note: String(v.error || '') || (v.item ? String(v.item).slice(0, 80) : ''),
+                meta: attemptMeta(v),
+              }, base))
+            })
+            exec.push({ v: minV, ni, oi: list.length, r: gRows })
+          }
         })
-        // 当前节点表未覆盖的 agents 行（模板取不到、或状态里多出节点）：按名归组如实追加
         for (const a of agents) {
           if (takenAgents.indexOf(a) >= 0) continue
           const name = agentNameOf(a.label)
           pushAgents(agents.filter((x) => takenAgents.indexOf(x) < 0 && agentNameOf(x.label) === name), 'u' + name, name, '')
         }
-        return out
+        exec.sort((a, b) => compareAttemptValues(a.v, b.v) || (a.ni - b.ni) || (a.oi - b.oi))
+        return exec.flatMap((e) => e.r).concat(extra, todo)
       }
       // 点选链路一条：关闭弹窗 → 定位到该节点 → 右侧当前结果切到这一次执行（V-3）
       const pickChain = (e) => {
@@ -4425,20 +4409,9 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       // 结果页签：本次执行的成果（含扇出子任务独立结果与汇总输入来源）
       function renderResultTab() {
         const rt = []
-        if (!picked && isPrevRound) {
-          rt.push(warnNote(t('rdPrevRoundNote'), null, 'prev'))
-        }
         if (recErr) rt.push(warnNote(t('rdNoRecords'), null, 'rec'))
-        // 成果必须严格归属所选 attempt（WFM-616）：逐次 Store 缺 result 时绝不借用 node_result；
-        // 仅纯旧运行（!pickedValue）或同段已完成的最新扫描记录才回退展示 node_result。
-        const nodeRec = selected ? nodeResults.get('node:' + lrId + ':' + selected.id) : null
-        const nSeg = Number((nodeRec && nodeRec.provenance && nodeRec.provenance.attempt) || 0)
-        const pSeg = Number((pickedValue && pickedValue.segment) || 0)
-        const canFb = !pickedValue || (pickedIdx === latestIdx && isSegmentScan(pickedValue) && pickedValue.status === 'completed' && (!nSeg || !pSeg || nSeg === pSeg))
-        const bodyValue = canFb && nodeRec && nodeRec.body ? nodeRec.body.value : null
-        const showValue = pickedValue && pickedValue.result !== undefined
-          ? pickedValue.result
-          : (bodyValue !== null && bodyValue !== undefined ? bodyValue : null)
+        // 成果归属与上一轮判据共用 attemptBodyOf（WFM-616）
+        const showValue = attemptBodyOf(selected && selected.id, pickedValue, pickedIdx === latestIdx)
         if (showValue !== null && showValue !== undefined) {
           rt.push(h('div', { key: 'body' },
             secDiv(t('rdTabResult')),

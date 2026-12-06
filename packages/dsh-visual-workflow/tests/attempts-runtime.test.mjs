@@ -405,3 +405,54 @@ test('FIX-224 空扫描段不追加记录，逐次事件段有额外结果也不
   assert.ok(rec.node_attempts.every((a) => a.evidence_source !== 'segment_scan'))
   assert.equal(mixed.sub._calls.filter((a) => a.join(' ').includes('records-host.mjs commit')).length, 0, '新脚本段仍零段末提交')
 })
+
+test('WFM-616 账本串行队列：延迟首个 start 写入时，晚到 start 绝不覆盖重试 failed 且段末保留失败原因', async () => {
+  const { createRequire } = await import('node:module')
+  const ledgerMod = createRequire(import.meta.url)('../../../scripts/attempt-ledger.cjs')
+  const dir = mkdtempSync(join(tmpdir(), 'vwf-att-serial-'))
+  const lrec = {
+    logical_run_id: 'serial-retry-1',
+    segments: [{ index: 1, run_id: 'run-1' }],
+    snapshots: [{ revision: 1, provider_model: { dev: { provider: 'p1', model: 'm1' } } }],
+    node_attempts: [],
+    business_outcomes: {},
+    control_events: [],
+  }
+  const order = []
+  let inFlight = 0
+  let maxInFlight = 0
+  const ledger = ledgerMod.create({
+    lrecOf: (id) => (id === 'run-1' ? lrec : null),
+    snapOf: (rec) => rec.snapshots[0],
+    call: async (cmd, input) => {
+      inFlight += 1
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      try {
+        if (cmd === 'attempt' && input.ev && input.ev.a === 's' && input.ev.k === 1) {
+          await new Promise((r) => setTimeout(r, 35))
+        }
+        if (cmd === 'attempt' && input.ev) order.push(input.attempt_id + ':' + input.ev.a)
+        return RECORDS_COMMANDS[cmd]({ ...input, records_dir: dir })
+      } finally {
+        inFlight -= 1
+      }
+    },
+  })
+  // 同段内连续同步触发：a1k1 start → a1k1 end(failed) → a1k2 start → a1k2 end(completed)
+  ledger.line('run-1', attemptLine('run-1', { a: 's', k: 1, n: 'dev', r: 0, t: 'call' }))
+  ledger.line('run-1', attemptLine('run-1', { a: 'e', k: 1, n: 'dev', r: 0, t: 'call', s: 'failed', x: 'upstream 503 retryable' }))
+  ledger.line('run-1', attemptLine('run-1', { a: 's', k: 2, n: 'dev', r: 0, t: 'call' }))
+  ledger.line('run-1', attemptLine('run-1', { a: 'e', k: 2, n: 'dev', r: 0, t: 'call', s: 'completed', q: { verdict: 'PASS' }, o: 'PASS', u: '$.verdict' }))
+  const st = await ledger.settle(lrec, 'run-1', 1)
+  assert.deepEqual(st.x, [], '全部提交成功')
+  assert.equal(maxInFlight, 1, '同一 Run 的 Store 写入严格串行，不存在并发乱序')
+  assert.deepEqual(order, ['a1k1:s', 'a1k1:e', 'a1k2:s', 'a1k2:e'], '落盘顺序与事件顺序完全一致')
+  const a1 = lrec.node_attempts.find((a) => a.attempt_id === 'a1k1')
+  const a2 = lrec.node_attempts.find((a) => a.attempt_id === 'a1k2')
+  assert.equal(a1.status, 'failed', '段末后摘要中 a1k1 仍保持 failed，不被晚到 start 覆盖成 interrupted')
+  assert.equal(a2.status, 'completed')
+  const listed = recordsList({ records_dir: dir, logical_run_id: 'serial-retry-1' })
+  const latestA1 = listed.records.filter((r) => r.record_id === 'attempt:serial-retry-1:a1k1').sort((x, y) => y.record_revision - x.record_revision)[0]
+  assert.equal(latestA1.body.value.status, 'failed', 'Store 最新版本同样保持 failed')
+  assert.equal(latestA1.body.value.error, 'upstream 503 retryable', 'Store 保留失败错误正文')
+})
