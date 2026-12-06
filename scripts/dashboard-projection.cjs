@@ -189,7 +189,11 @@ function mergeWorkspaceSnapshot(prev, ws, opts) {
     cleanup: (o.cleanup !== undefined ? o.cleanup : null) || (prev && prev.cleanup) || null,
     refreshed_at: Date.now(),
   }
-  if (o.syncError) next.sync_error = o.syncError
+  if (o.syncError) {
+    next.sync_error = o.syncError
+  } else if (!o.clearSyncError && prev && prev.sync_error && prev.sync_error.code === 'WORKSPACE_LIFECYCLE_SYNC_FAILED') {
+    if (!prev.sync_error.target || next.lifecycle !== prev.sync_error.target) next.sync_error = prev.sync_error
+  }
   return next
 }
 
@@ -209,16 +213,20 @@ async function refreshWorkspaceContext(rec, taskId, deps, opts) {
       events: evs,
       cleanup: r.cleanup || null,
       syncError: syncErr,
+      clearSyncError: !!o.clearSyncError,
     })
     rec.updated_at = Date.now()
     return
   }
-  if (r && r.notFound) return
+  if (r && r.notFound && !o.fallbackWs && !rec.workspace && !syncErr) return
   const detail = ctxErr || (r && r.error) || 'workspace context 读取失败'
   if (deps.log) deps.log('workspace context 刷新失败（' + String(taskId || '') + '）：' + detail)
-  const ctxSyncErr = syncErr || { code: 'WORKSPACE_CONTEXT_REFRESH_FAILED', target: o.targetLifecycle || null, error: String(detail), at: Date.now() }
+  const prevLcErr = !o.clearSyncError && rec.workspace && rec.workspace.sync_error && rec.workspace.sync_error.code === 'WORKSPACE_LIFECYCLE_SYNC_FAILED'
+    ? rec.workspace.sync_error
+    : null
+  const ctxSyncErr = syncErr || prevLcErr || { code: 'WORKSPACE_CONTEXT_REFRESH_FAILED', target: o.targetLifecycle || (o.fallbackWs && o.fallbackWs.lifecycle) || null, error: String(detail), at: Date.now() }
   if (o.fallbackWs) {
-    rec.workspace = mergeWorkspaceSnapshot(rec.workspace, o.fallbackWs, { syncError: ctxSyncErr })
+    rec.workspace = mergeWorkspaceSnapshot(rec.workspace, o.fallbackWs, { syncError: ctxSyncErr, clearSyncError: !!o.clearSyncError })
     rec.updated_at = Date.now()
   } else if (rec.workspace) {
     rec.workspace = Object.assign({}, rec.workspace, { sync_error: ctxSyncErr })
@@ -255,8 +263,8 @@ async function syncWorkspaceLifecycle(rec, taskId, lifecycle, hasWs, deps) {
   }
   if (shouldMark && lifecycle) mark = await markWorkspaceLifecycle(taskId, lifecycle, deps)
   if (!rec) return mark
-  const opts = mark && mark.ok && mark.workspace
-    ? { fallbackWs: mark.workspace }
+  const opts = mark && mark.ok
+    ? { fallbackWs: mark.workspace || undefined, clearSyncError: true, targetLifecycle: lifecycle }
     : (mark && !mark.ok && !mark.notFound && !mark.skipped
         ? { syncError: mark.error || 'workspace setLifecycle 失败', targetLifecycle: lifecycle }
         : undefined)

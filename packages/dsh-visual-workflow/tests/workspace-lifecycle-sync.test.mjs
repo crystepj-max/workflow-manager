@@ -124,6 +124,13 @@ function makeStatefulWorkspaceRegistry({ failSetLifecycleOn = null, failContextO
       getEvents(id).push({ at: 't' + seq, type: 'lifecycle', logical_run_id: id, lifecycle: lc })
       return { ok: true, workspace: { ...ws } }
     }
+    if (cmd === 'recordSourceSync') {
+      const ws = active.get(id)
+      if (!ws) return { ok: false, error: 'unknown workspace: ' + id }
+      ws.current_head = 'head0002'
+      getEvents(id).push({ at: 't' + seq, type: 'source_sync', logical_run_id: id, head: ws.current_head })
+      return { ok: true, workspace: { ...ws } }
+    }
     if (cmd === 'context') {
       if (failContextOn && failContextOn(id, calls)) {
         return { ok: false, error: 'injected context error' }
@@ -462,4 +469,145 @@ test('WFM-654 历史记录只读兼容：旧落盘摘要回载可读、磁盘字
   assert.equal(got.record.workspace.lifecycle, 'RUNNING', '只读回载原样保留历史摘要，不篡改原记录')
   assert.equal(fs._files.get(legacyKey), legacyRaw, '磁盘上的历史逻辑运行文件零改写')
   assert.equal(registry.calls.length, 0, '只读查看历史记录不得触发 setLifecycle 或 cleanup')
+})
+
+test('WFM-654 缺少完成证据降级 BLOCKED：注册表与摘要均保持 BLOCKED，不得写成可清理的 COMPLETED', async () => {
+  const eng = makeEngine()
+  const registry = makeStatefulWorkspaceRegistry()
+  const { events, definedTools, fs } = setupEnv({ eng, registry })
+  const wfRun = definedTools.find((t) => t.name === 'wf_run')
+
+  const p = wfRun.execute({ templateId: 'wfm654-spec', taskId: 'wfm654-comp-missing' })
+  await until(() => eng.starts.length >= 1, '启动')
+  events.get('workflow/start')({ id: 'run-1', meta: { name: '工作区同步规格图' } })
+  eng.end('run-1', 'completed', {
+    status: 'DONE',
+    termination: { lifecycle: 'COMPLETED', business_outcome: 'done', reason_code: 'DONE', resume_node: 'closeout' },
+    results: { explore: { verdict: 'PASS' } },
+  })
+  events.get('workflow/end')({ id: 'run-1' }, { stopReason: 'completed' })
+  await p
+  await drain()
+
+  assert.equal(registry.active.get('wfm654-comp-missing').lifecycle, 'BLOCKED', '缺少完成证据时权威注册表必须保持 BLOCKED')
+  const rec = readLogical(fs, 'wfm654-comp-missing')
+  assert.equal(rec.lifecycle.state, 'BLOCKED')
+  assert.equal(rec.lifecycle.reason && rec.lifecycle.reason.code, 'COMPLETION_MISSING')
+  assert.equal(rec.workspace.lifecycle, 'BLOCKED', '落盘摘要也必须保持 BLOCKED')
+})
+
+test('WFM-654 来源同步保留未解决的生命周期告警，直到权威状态确认已同步才清除', async () => {
+  const eng = makeEngine()
+  let denyFailed = true
+  const registry = makeStatefulWorkspaceRegistry({
+    failSetLifecycleOn: (_id, lc) => denyFailed && lc === 'FAILED',
+  })
+  const { events, definedTools, handlers, fs } = setupEnv({ eng, registry })
+  const wfRun = definedTools.find((t) => t.name === 'wf_run')
+
+  const p = wfRun.execute({ templateId: 'wfm654-spec', taskId: 'wfm654-sync-keep' })
+  await until(() => eng.starts.length >= 1, '启动')
+  const cap = eng.starts[0].args.workspace_capability
+  assert.ok(cap, '应已注入 workspace_capability')
+  events.get('workflow/start')({ id: 'run-1', meta: { name: '工作区同步规格图' } })
+  eng.fail('run-1', new Error('engine boom'))
+  const errReply = await p
+  await drain()
+
+  // 引擎异常回执：写入 FAILED 失败时绝不宣称 workspace 已标 FAILED，且保留原引擎错误
+  assert.ok(String(errReply).includes('engine boom'), '必须保留原引擎错误：' + errReply)
+  assert.ok(!String(errReply).includes('workspace 已标 FAILED'), '写入失败时不得宣称已标 FAILED：' + errReply)
+  assert.ok(String(errReply).includes('同步 FAILED 失败'), '应如实说明工作区同步异常：' + errReply)
+
+  const afterErr = readLogical(fs, 'wfm654-sync-keep')
+  assert.equal(afterErr.workspace.lifecycle, 'RUNNING')
+  assert.equal(afterErr.workspace.sync_error.code, 'WORKSPACE_LIFECYCLE_SYNC_FAILED')
+  assert.equal(afterErr.workspace.sync_error.target, 'FAILED')
+
+  // 调用成功的 recordSourceSync：摘要刷新 current_head，但仍为 RUNNING，且未解决的 sync_error 必须保留
+  const syncRes = await call(handlers, 'vwf.workspace.recordSourceSync', { logical_run_id: 'wfm654-sync-keep', capability: cap })
+  assert.equal(syncRes.ok, true)
+  await drain()
+  const afterSync = readLogical(fs, 'wfm654-sync-keep')
+  assert.equal(afterSync.workspace.lifecycle, 'RUNNING')
+  assert.equal(afterSync.workspace.current_head, 'head0002')
+  assert.equal(afterSync.workspace.sync_error && afterSync.workspace.sync_error.code, 'WORKSPACE_LIFECYCLE_SYNC_FAILED', '来源同步不得清除未解决的生命周期同步告警')
+  assert.equal(afterSync.workspace.sync_error && afterSync.workspace.sync_error.target, 'FAILED')
+
+  // 权威 setLifecycle(FAILED) 成功后：摘要同步为 FAILED 且清除告警
+  denyFailed = false
+  const fixRes = await call(handlers, 'vwf.workspace.setLifecycle', { logical_run_id: 'wfm654-sync-keep', capability: cap, lifecycle: 'FAILED' })
+  assert.equal(fixRes.ok, true)
+  await drain()
+  const afterFix = readLogical(fs, 'wfm654-sync-keep')
+  assert.equal(afterFix.workspace.lifecycle, 'FAILED')
+  assert.equal(afterFix.workspace.sync_error, undefined, '权威状态确认同步后清除告警')
+})
+
+test('WFM-654 引擎启动异常同步失败时不虚报已标 FAILED，同步成功时如实报告', async () => {
+  for (const [deny, taskId] of [[true, 'wfm654-start-deny'], [false, 'wfm654-start-ok']]) {
+    const eng = {
+      start() { throw new Error('start explode') },
+    }
+    const registry = makeStatefulWorkspaceRegistry({
+      failSetLifecycleOn: (_id, lc) => deny && lc === 'FAILED',
+    })
+    const { definedTools, fs } = setupEnv({ eng, registry })
+    const wfRun = definedTools.find((t) => t.name === 'wf_run')
+    const out = await wfRun.execute({ templateId: 'wfm654-spec', taskId })
+    await drain()
+
+    assert.ok(String(out).includes('start explode'), '保留原启动错误')
+    if (deny) {
+      assert.ok(!String(out).includes('workspace 已标 FAILED'), '启动异常且同步失败时不得虚报已标 FAILED：' + out)
+      assert.ok(String(out).includes('同步 FAILED 失败'), '应说明工作区同步失败：' + out)
+      assert.equal(registry.active.get(taskId).lifecycle, 'RUNNING')
+      const rec = readLogical(fs, taskId)
+      assert.equal(rec.workspace.lifecycle, 'RUNNING')
+      assert.equal(rec.workspace.sync_error.code, 'WORKSPACE_LIFECYCLE_SYNC_FAILED')
+    } else {
+      assert.ok(String(out).includes('workspace 已标 FAILED'), '启动异常且同步成功时如实报告：' + out)
+      assert.equal(registry.active.get(taskId).lifecycle, 'FAILED')
+      assert.equal(readLogical(fs, taskId).workspace.lifecycle, 'FAILED')
+    }
+  }
+})
+
+test('WFM-654 context 返回 notFound 时：已有权威回执或已知工作区走兜底分支并标记刷新异常', async () => {
+  // 1. 已有权威写入回执 COMPLETED，随后宿主不可用返回 notFound → 采用回执并记 WORKSPACE_CONTEXT_REFRESH_FAILED
+  const recWithFallback = {
+    workspace: { workspace_id: 'ws-nf1', mode: 'ISOLATED_WRITE', lifecycle: 'RUNNING', events: [] },
+    updated_at: 1,
+  }
+  await projCore.refreshWorkspaceContext(
+    recWithFallback,
+    'run-nf1',
+    { call: async () => ({ ok: false, notFound: true, error: 'workspace-isolation-host.mjs missing' }) },
+    { fallbackWs: { workspace_id: 'ws-nf1', workspace_mode: 'ISOLATED_WRITE', lifecycle: 'COMPLETED' }, clearSyncError: true, targetLifecycle: 'COMPLETED' },
+  )
+  assert.equal(recWithFallback.workspace.lifecycle, 'COMPLETED', 'notFound 时必须采用已有权威回执')
+  assert.equal(recWithFallback.workspace.sync_error.code, 'WORKSPACE_CONTEXT_REFRESH_FAILED')
+
+  // 2. 已有已知工作区但无回执，context 返回 notFound → 保留工作区并标记刷新异常
+  const recKnown = {
+    workspace: { workspace_id: 'ws-nf2', mode: 'ISOLATED_WRITE', lifecycle: 'RUNNING', events: [] },
+    updated_at: 1,
+  }
+  await projCore.refreshWorkspaceContext(
+    recKnown,
+    'run-nf2',
+    { call: async () => ({ ok: false, notFound: true, error: 'workspace-isolation-host.mjs missing' }) },
+  )
+  assert.equal(recKnown.workspace.lifecycle, 'RUNNING')
+  assert.equal(recKnown.workspace.sync_error.code, 'WORKSPACE_CONTEXT_REFRESH_FAILED')
+
+  // 3. 无已知工作区且无回执/无写入异常时，notFound 仍静默跳过（兼容未部署环境）
+  const recEmpty = { workspace: null, updated_at: 1 }
+  await projCore.refreshWorkspaceContext(
+    recEmpty,
+    'run-nf3',
+    { call: async () => ({ ok: false, notFound: true, error: 'workspace-isolation-host.mjs missing' }) },
+  )
+  assert.equal(recEmpty.workspace, null)
+  assert.equal(recEmpty.updated_at, 1)
 })

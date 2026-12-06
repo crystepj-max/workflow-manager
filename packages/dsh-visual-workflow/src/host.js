@@ -2640,7 +2640,7 @@ return {
         if ((op === 'cleanup' || op === 'setLifecycle' || op === 'recordSourceSync') && result && result.ok) {
           const rec = logicalRuns.get(id) || latestLogicalRunForTask(id)
           if (rec) {
-            await refreshWorkspaceContext(rec, id, op === 'setLifecycle' && result.workspace ? { fallbackWs: result.workspace } : undefined)
+            await refreshWorkspaceContext(rec, id, op === 'setLifecycle' ? { fallbackWs: result.workspace, clearSyncError: true } : undefined)
             requestLogicalPersist(rec.logical_run_id)
           }
         }
@@ -3524,7 +3524,7 @@ return {
         // 启动引擎前先标 RUNNING：崩溃/start 抛错不得把 workspace 永久留在 READY
         const startWsMark = ws ? await markWorkspaceLifecycle(wsIdentity, 'RUNNING') : null
         if (logicalRec && startWsMark && startWsMark.ok && startWsMark.workspace) {
-          logicalRec.workspace = (await loadDist('dashboard-projection.cjs')).mergeWorkspaceSnapshot(logicalRec.workspace, startWsMark.workspace)
+          logicalRec.workspace = (await loadDist('dashboard-projection.cjs')).mergeWorkspaceSnapshot(logicalRec.workspace, startWsMark.workspace, { clearSyncError: true })
           logicalRec.updated_at = Date.now()
         }
         // LOC-027：续跑（人工决策/旧门禁/暂停恢复/模型恢复）携带活动评价基线引用（在
@@ -3538,12 +3538,13 @@ return {
         const segCtl = typeof AbortController === 'function' ? new AbortController() : null
         if (segCtl) startReq.signal = segCtl.signal
         if (ws && ws.source_path) { startReq.cwd = ws.source_path; startReq.workspaceRoot = ws.source_path }
+        const wsFail = (m) => !ws || (m && m.skipped) ? '' : (m && m.ok ? '，workspace 已标 FAILED' : '，workspace 同步 FAILED 失败（' + ((m && m.error) || '未知') + '）')
         let run
         try { run = nodeProviderCore.startWorkflow(engineNow, startReq, wsIdentity) } catch (e) {
           if (logicalRec) logicalSetState(logicalRec, 'FAILED', logicalReason('ENGINE_START_FAILED', errMsg(e)))
-          await syncWorkspaceLifecycle(logicalRec, wsIdentity, 'FAILED', !!ws)
+          const m = await syncWorkspaceLifecycle(logicalRec, wsIdentity, 'FAILED', !!ws)
           if (logicalRec) requestLogicalPersist(wsIdentity)
-          return '错误：工作流引擎启动失败，workspace 已标 FAILED：' + errMsg(e)
+          return '错误：工作流引擎启动失败' + wsFail(m) + '：' + errMsg(e)
         }
         // 启动边界自登记（workflow/start 事件不带 taskId）；续跑把同 taskId 前序门禁记录标记接管
         // 引擎真正启动后才记录生效决定；启动失败仍可携原选择重试。
@@ -3594,9 +3595,9 @@ return {
             endLogicalSegment(logicalRec, runId, 'ENGINE_ERROR')
             logicalSetState(logicalRec, 'FAILED', logicalReason('ENGINE_ERROR', errMsg(e)))
           }
-          await syncWorkspaceLifecycle(logicalRec, wsIdentity, 'FAILED', !!ws)
+          const m = await syncWorkspaceLifecycle(logicalRec, wsIdentity, 'FAILED', !!ws)
           if (logicalRec) requestLogicalPersist(wsIdentity)
-          return '错误：工作流运行失败，workspace 已标 FAILED：' + errMsg(e)
+          return '错误：工作流运行失败' + wsFail(m) + '：' + errMsg(e)
         }
         segmentCtrls.delete(runId)
         // 权威终态回写：completed 时以脚本返回 value.status 为准；回执保持引擎原样不翻译
@@ -3863,16 +3864,11 @@ return {
             }
           }
         }
-        // WFM-654：先将最终生命周期写入权威 workspace 注册表，再从权威注册表刷新摘要并落盘，
-        // 避免终态/等待/受阻/失败时摘要仍停留在 RUNNING（或覆盖掉闸门窗口内的锁/同步事件）。
-        const blockedGate = !!(gateOutcome && gateOutcome.blocked)
-        const finalCanon = gateOutcome && gateOutcome.finalCanon !== undefined ? gateOutcome.finalCanon : canon
-        // LOC-029：证据提交失败的段（或集成闸门重跑引擎失败）不以完成态放行 workspace
-        const lc = blockedGate
-          ? 'BLOCKED'
-          : ((evidenceFailed || (gateOutcome && gateOutcome.rerun_failed))
-              ? 'FAILED'
-              : lifecycleFor(finalCanon, (gateOutcome && gateOutcome.finalStopReason) || (result && result.stopReason)))
+        const st = logicalRec && logicalRec.lifecycle && logicalRec.lifecycle.state
+        const lc = (gateOutcome && gateOutcome.blocked) ? 'BLOCKED'
+          : ((evidenceFailed || (gateOutcome && gateOutcome.rerun_failed)) ? 'FAILED'
+            : (st && st !== 'RUNNING' && st !== 'READY' ? st
+              : lifecycleFor(gateOutcome && gateOutcome.finalCanon !== undefined ? gateOutcome.finalCanon : canon, (gateOutcome && gateOutcome.finalStopReason) || (result && result.stopReason))))
         await syncWorkspaceLifecycle(logicalRec, wsIdentity, lc, !!ws)
         if (logicalRec) requestLogicalPersist(wsIdentity)
         const outRunId = gateOutcome && gateOutcome.finalRunId ? gateOutcome.finalRunId : currentRunId
