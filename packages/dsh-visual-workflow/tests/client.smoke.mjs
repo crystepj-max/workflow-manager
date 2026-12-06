@@ -3793,6 +3793,135 @@ test('WFM-616 完整经过跨节点跨段顺序与上一轮成果单条归属（
   }
 })
 
+test('WFM-616 完整经过扇出子任务按批次分组归位（跨段与同段多轮均不越过退回）', async () => {
+  const original = runState.logical['lr-g']
+  const records = runState.records['lr-g']
+  const EXPLORE_DSL = {
+    id: 'wf-explore-test',
+    name: '多视角探索',
+    entry: 'coord',
+    control: { maxRounds: 3 },
+    nodes: [
+      { id: 'coord', label: '统筹拆解', profile: 'coordinator' },
+      { id: 'research', label: '专家研究', profile: 'researcher', kind: 'fanout', items: ['视角A', '视角B'] },
+      { id: 'synth', label: '综合分析', profile: 'synthesizer' },
+      { id: 'eval', label: '结论评估', profile: 'evaluator' },
+    ],
+    edges: [
+      { from: 'coord', to: 'research', outcome: 'PLAN_READY' },
+      { from: 'research', to: 'synth', outcome: 'success' },
+      { from: 'synth', to: 'eval', outcome: 'SYNTHESIS_READY' },
+      { from: 'eval', to: 'coord', outcome: 'NEEDS_RESEARCH', countRound: true },
+      { from: 'eval', to: '$end', outcome: 'PASS' },
+    ],
+  }
+  const collectChainRows = () => Array.from(container.querySelectorAll('.vwf-chain-dialog .vwf-chain > *')).map((el) => {
+    if (el.classList.contains('vwf-chain-group')) return ['group', el.textContent.trim()]
+    return [
+      el.getAttribute('data-vwf-chain-node'),
+      el.getAttribute('data-vwf-chain-attempt'),
+      (el.querySelector('.vwf-chain-note') || {}).textContent || '',
+    ]
+  })
+  try {
+    runState.states['run-g1'] = { status: 'running', phase: '专家研究', logs: [], agents: [], formalRecords: [] }
+    // 场景 1：跨段返工（第 1 段 NEEDS_RESEARCH 退回后，第 2 段统筹 + 第 2 批研究子任务 a2k2/a2k3）
+    runState.logical['lr-g'] = {
+      ...original,
+      segments: [
+        { index: 1, run_id: 'run-e1', started_at: '2026-09-17T10:00:00Z', ended_at: '2026-09-17T10:05:00Z' },
+        { index: 2, run_id: 'run-e2', started_at: '2026-09-17T10:06:00Z', ended_at: '2026-09-17T10:10:00Z' },
+      ],
+      snapshots: [{ ...original.snapshots[0], workflow: { id: EXPLORE_DSL.id, name: EXPLORE_DSL.name, dsl: EXPLORE_DSL } }],
+    }
+    runState.records['lr-g'] = {
+      ok: true,
+      found: true,
+      logical_run_id: 'lr-g',
+      records: [
+        logicalAttempt('lr-g', 'coord', 1, { attempt_id: 'a1k1', round: 0, outcome: 'PLAN_READY', ended_at: '2026-09-17T10:01:00Z', result: { plan: 'R1' } }),
+        attemptRec('lr-g', { schema: 1, attempt_id: 'a1k2', kind: 'item', node: 'research', round: 0, segment: 1, status: 'completed', snapshot_revision: '1', provider: 'p1', model: 'm1', item_index: 0, item: '第1段视角A', ended_at: '2026-09-17T10:02:00Z' }),
+        attemptRec('lr-g', { schema: 1, attempt_id: 'a1k3', kind: 'item', node: 'research', round: 0, segment: 1, status: 'completed', snapshot_revision: '1', provider: 'p1', model: 'm1', item_index: 1, item: '第1段视角B', ended_at: '2026-09-17T10:02:10Z' }),
+        logicalAttempt('lr-g', 'research', 1, { attempt_id: 'a1k4', round: 0, ended_at: '2026-09-17T10:02:20Z', result: { total: 2, okCount: 2, failedCount: 0 } }),
+        logicalAttempt('lr-g', 'synth', 1, { attempt_id: 'a1k5', round: 0, outcome: 'SYNTHESIS_READY', ended_at: '2026-09-17T10:03:00Z', result: { summary: 'R1 综合' } }),
+        logicalAttempt('lr-g', 'eval', 1, { attempt_id: 'a1k6', round: 0, outcome: 'NEEDS_RESEARCH', ended_at: '2026-09-17T10:04:00Z', result: { verdict: 'NEEDS_RESEARCH' } }),
+        logicalAttempt('lr-g', 'coord', 2, { attempt_id: 'a2k1', round: 1, outcome: 'PLAN_READY', ended_at: '2026-09-17T10:06:30Z', result: { plan: 'R2' } }),
+        attemptRec('lr-g', { schema: 1, attempt_id: 'a2k2', kind: 'item', node: 'research', round: 1, segment: 2, status: 'completed', snapshot_revision: '1', provider: 'p1', model: 'm2', item_index: 0, item: '第2段补研A', ended_at: '2026-09-17T10:07:00Z' }),
+        attemptRec('lr-g', { schema: 1, attempt_id: 'a2k3', kind: 'item', node: 'research', round: 1, segment: 2, status: 'completed', snapshot_revision: '1', provider: 'p1', model: 'm2', item_index: 1, item: '第2段补研B', ended_at: '2026-09-17T10:07:10Z' }),
+        logicalAttempt('lr-g', 'research', 2, { attempt_id: 'a2k4', round: 1, ended_at: '2026-09-17T10:07:20Z', result: { total: 2, okCount: 2, failedCount: 0 } }),
+      ],
+      attempts: [],
+    }
+    await clickEl(container.querySelector('[data-vwf-nav="templates"]'))
+    await openRunsTab()
+    await openTask('T-G1')
+    await clickEl(Array.from(container.querySelectorAll('button')).find((b) => b.textContent.trim() === '查看完整经过'))
+    assert.deepEqual(
+      collectChainRows(),
+      [
+        ['coord', '1', ''],
+        ['group', '专家研究 · fanout · 2 items'],
+        ['research', '0', '第1段视角A'],
+        ['research', '0', '第1段视角B'],
+        ['research', '1', ''],
+        ['synth', '1', ''],
+        ['eval', '1', ''],
+        ['coord', '2', ''],
+        ['group', '专家研究 · fanout · 2 items'],
+        ['research', '0', '第2段补研A'],
+        ['research', '0', '第2段补研B'],
+        ['research', '2', ''],
+      ],
+      '跨段扇出子任务按批次分别归位：第 2 段研究子任务排在第 1 段评估退回与第 2 段统筹之后'
+    )
+    await clickEl(Array.from(container.querySelectorAll('.vwf-chain-dialog button')).find((b) => b.textContent.trim() === '关闭'))
+    await backToList()
+
+    // 场景 2：同段自动补充研究（第 1 段 round 0 → eval NEEDS_RESEARCH → 第 1 段 round 1，且第二批尚未产出汇总 attempt）
+    runState.records['lr-g'] = {
+      ok: true,
+      found: true,
+      logical_run_id: 'lr-g',
+      records: [
+        logicalAttempt('lr-g', 'coord', 1, { attempt_id: 'a1k1', round: 0, outcome: 'PLAN_READY', ended_at: '2026-09-17T10:01:00Z', result: { plan: 'R1' } }),
+        attemptRec('lr-g', { schema: 1, attempt_id: 'a1k2', kind: 'item', node: 'research', round: 0, segment: 1, status: 'completed', snapshot_revision: '1', provider: 'p1', model: 'm1', item_index: 0, item: '同段R1视角A', ended_at: '2026-09-17T10:02:00Z' }),
+        attemptRec('lr-g', { schema: 1, attempt_id: 'a1k3', kind: 'item', node: 'research', round: 0, segment: 1, status: 'completed', snapshot_revision: '1', provider: 'p1', model: 'm1', item_index: 1, item: '同段R1视角B', ended_at: '2026-09-17T10:02:10Z' }),
+        logicalAttempt('lr-g', 'eval', 1, { attempt_id: 'a1k4', round: 0, outcome: 'NEEDS_RESEARCH', ended_at: '2026-09-17T10:03:00Z', result: { verdict: 'NEEDS_RESEARCH' } }),
+        logicalAttempt('lr-g', 'coord', 1, { attempt_id: 'a1k5', round: 1, outcome: 'PLAN_READY', ended_at: '2026-09-17T10:04:00Z', result: { plan: 'R2' } }),
+        attemptRec('lr-g', { schema: 1, attempt_id: 'a1k6', kind: 'item', node: 'research', round: 1, segment: 1, status: 'running', snapshot_revision: '1', provider: 'p1', model: 'm1', item_index: 0, item: '同段R2补研A', started_at: '2026-09-17T10:05:00Z' }),
+        attemptRec('lr-g', { schema: 1, attempt_id: 'a1k7', kind: 'item', node: 'research', round: 1, segment: 1, status: 'running', snapshot_revision: '1', provider: 'p1', model: 'm1', item_index: 1, item: '同段R2补研B', started_at: '2026-09-17T10:05:10Z' }),
+      ],
+      attempts: [],
+    }
+    await clickEl(container.querySelector('[data-vwf-nav="templates"]'))
+    await openRunsTab()
+    await openTask('T-G1')
+    await clickEl(Array.from(container.querySelectorAll('button')).find((b) => b.textContent.trim() === '查看完整经过'))
+    assert.deepEqual(
+      collectChainRows(),
+      [
+        ['coord', '1', ''],
+        ['group', '专家研究 · fanout · 2 items'],
+        ['research', '0', '同段R1视角A'],
+        ['research', '0', '同段R1视角B'],
+        ['eval', '1', ''],
+        ['coord', '2', ''],
+        ['group', '专家研究 · fanout · 2 items'],
+        ['research', '0', '同段R2补研A'],
+        ['research', '0', '同段R2补研B'],
+        ['synth', '0', '执行后会在这里保留成果和记录。'],
+      ],
+      '同段多轮扇出子任务按批次分别归位，第 2 轮研究子任务不越过评估退回与第 2 轮统筹'
+    )
+    await clickEl(Array.from(container.querySelectorAll('.vwf-chain-dialog button')).find((b) => b.textContent.trim() === '关闭'))
+    await backToList()
+  } finally {
+    delete runState.states['run-g1']
+    runState.logical['lr-g'] = original
+    runState.records['lr-g'] = records
+  }
+})
+
 test('清理：卸载冒烟测试根节点', async () => {
   await act(async () => {
     root.unmount()
