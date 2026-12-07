@@ -746,7 +746,7 @@ return {
           const data = JSON.parse(text)
           if (!data || typeof data.id !== 'string' || !data.id) throw new Error('缺少 id 字段')
           if (runs.has(data.id)) continue
-          runs.set(data.id, (await loadDist('dashboard-projection.cjs')).runFromDisk(data, newRecord(data.id)))
+          runs.set(data.id, (await proj()).runFromDisk(data, newRecord(data.id)))
           runFiles.set(data.id, name)
         } catch (e) { log('跳过损坏的运行记录：' + name + '（' + errMsg(e) + '）') }
       }
@@ -1041,7 +1041,7 @@ return {
       return added
     }
     async function logicalRunPayload(rec) {
-      return (await loadDist('dashboard-projection.cjs')).logicalRunPayload(rec)
+      return (await proj()).logicalRunPayload(rec)
     }
     // 队列实现收敛于 logicalStore（LOC-004）；保留原函数名作为薄委托，11 个调用点零改动
     function requestLogicalPersist(id) { logicalStore.persist(id) }
@@ -1416,14 +1416,15 @@ return {
       requestLogicalPersist(id)
     }
     // #93 / WFM-654 工作区上下文与生命周期同步（内核委托 dist/dashboard-projection.cjs）
+    function proj() { return loadDist('dashboard-projection.cjs') }
     const wsSyncDeps = () => ({ call: wsHostCall, log, errMsg })
     async function refreshWorkspaceContext(rec, taskId, opts) {
       if (!rec || fs === undefined || typeof wsHostCall !== 'function') return
-      await (await loadDist('dashboard-projection.cjs')).refreshWorkspaceContext(rec, taskId, wsSyncDeps(), opts)
+      await (await proj()).refreshWorkspaceContext(rec, taskId, wsSyncDeps(), opts)
     }
     async function syncWorkspaceLifecycle(rec, taskId, lifecycle, hasWs) {
       if (fs === undefined || typeof wsHostCall !== 'function') return null
-      return (await loadDist('dashboard-projection.cjs')).syncWorkspaceLifecycle(rec, taskId, lifecycle, hasWs, wsSyncDeps())
+      return (await proj()).syncWorkspaceLifecycle(rec, taskId, lifecycle, hasWs, wsSyncDeps())
     }
 
     // ── #80 运行控制面：Pause / Interrupt / Guidance / Resume ────────────────
@@ -1980,7 +1981,7 @@ return {
       // 投影逻辑在 dist/dashboard-projection.cjs 内核（载荷外），加载失败时行不带
       // dashboard 字段（客户端按缺失态呈现，不影响其余列表能力）
       let projKernel = null
-      try { projKernel = await loadDist('dashboard-projection.cjs') } catch (e) { projKernel = null }
+      try { projKernel = await proj() } catch (e) { projKernel = null }
       const projOf = projKernel && typeof projKernel.dashboardProjectionOf === 'function'
         ? projKernel.dashboardProjectionOf
         : () => null
@@ -2585,9 +2586,9 @@ return {
       if (!alloc.ok || !alloc.workspace) return { ok: false, error: alloc.error || 'workspace 分配失败（未知原因）' }
       return { ok: true, workspace: alloc.workspace, capability: capabilityFor(taskId) }
     }
-    async function markWorkspaceLifecycle(taskId, lifecycle, extra) {
+    async function markWorkspaceLifecycle(taskId, lifecycle, extra, rec) {
       if (!taskId || !lifecycle) return { ok: false, skipped: true }
-      return (await loadDist('dashboard-projection.cjs')).markWorkspaceLifecycle(taskId, lifecycle, wsSyncDeps(), extra)
+      return (await proj()).markWorkspaceLifecycle(taskId, lifecycle, wsSyncDeps(), extra, rec)
     }
     // workspace RPC 表：[包装脚本命令, 是否校验能力令牌, 载荷映射]。供编译后的 workflow 脚本在节点内调用。
     const str = (v) => String(v || '')
@@ -2640,7 +2641,7 @@ return {
         if ((op === 'cleanup' || op === 'setLifecycle' || op === 'recordSourceSync') && result && result.ok) {
           const rec = logicalRuns.get(id) || latestLogicalRunForTask(id)
           if (rec) {
-            await refreshWorkspaceContext(rec, id, op === 'setLifecycle' ? { fallbackWs: result.workspace, clearSyncError: true } : undefined)
+            await refreshWorkspaceContext(rec, id, op === 'setLifecycle' ? { fallbackWs: result.workspace } : undefined)
             requestLogicalPersist(rec.logical_run_id)
           }
         }
@@ -3365,7 +3366,7 @@ return {
               if (blocking.length) {
                 const summaryText = probeFailureSummary(blocking)
                 logicalSetState(logicalRec, 'BLOCKED', logicalReason('PROBE_FAILED', summaryText))
-                if (logicalRec.workspace || (logicalRec.segments && logicalRec.segments.length)) await syncWorkspaceLifecycle(logicalRec, wsIdentity, 'BLOCKED', 'if_present')
+                await syncWorkspaceLifecycle(logicalRec, wsIdentity, 'BLOCKED', 'if_started')
                 requestLogicalPersist(wsIdentity)
                 return JSON.stringify({
                   blocked: true,
@@ -3399,14 +3400,14 @@ return {
           })
           if (!gateRun.ok) {
             logicalSetState(logicalRec, 'BLOCKED', logicalReason('PREFLIGHT_GATE_FAILED', gateRun.detail || '机械资格检查执行失败'))
-            if (logicalRec.workspace || (logicalRec.segments && logicalRec.segments.length)) await syncWorkspaceLifecycle(logicalRec, wsIdentity, 'BLOCKED', 'if_present')
+            await syncWorkspaceLifecycle(logicalRec, wsIdentity, 'BLOCKED', 'if_started')
             requestLogicalPersist(wsIdentity)
             return JSON.stringify({ blocked: true, stage: 'preflight_qualification', logical_run_id: wsIdentity, detail: gateRun.detail }, null, 2)
           }
           const gate = gateRun.gate
           if (gate.route === 'BLOCKED') {
             logicalSetState(logicalRec, 'BLOCKED', logicalReason('PREFLIGHT_BLOCKED', String(gate.blockers || gate.summary || '资格检查未通过')))
-            if (logicalRec.workspace || (logicalRec.segments && logicalRec.segments.length)) await syncWorkspaceLifecycle(logicalRec, wsIdentity, 'BLOCKED', 'if_present')
+            await syncWorkspaceLifecycle(logicalRec, wsIdentity, 'BLOCKED', 'if_started')
             requestLogicalPersist(wsIdentity)
             return JSON.stringify({ blocked: true, stage: 'preflight_qualification', logical_run_id: wsIdentity, route: gate.route, blockers: gate.blockers, reasons: gate.reasons }, null, 2)
           }
@@ -3522,11 +3523,7 @@ return {
         for (const k of Object.keys(scriptArgs)) if (scriptArgs[k] === undefined) delete scriptArgs[k]
 
         // 启动引擎前先标 RUNNING：崩溃/start 抛错不得把 workspace 永久留在 READY
-        const startWsMark = ws ? await markWorkspaceLifecycle(wsIdentity, 'RUNNING') : null
-        if (logicalRec && startWsMark && startWsMark.ok && startWsMark.workspace) {
-          logicalRec.workspace = (await loadDist('dashboard-projection.cjs')).mergeWorkspaceSnapshot(logicalRec.workspace, startWsMark.workspace, { clearSyncError: true })
-          logicalRec.updated_at = Date.now()
-        }
+        if (ws) await markWorkspaceLifecycle(wsIdentity, 'RUNNING', undefined, logicalRec)
         // LOC-027：续跑（人工决策/旧门禁/暂停恢复/模型恢复）携带活动评价基线引用（在
         // scriptArgs 组装前注入，恢复段节点提示与摘要闸门才能拿到已核验基线）
         if (logicalRec && (isResumeLike || probeResume)) Object.assign(args, ebBaselineArgs(logicalRec))
@@ -3538,13 +3535,13 @@ return {
         const segCtl = typeof AbortController === 'function' ? new AbortController() : null
         if (segCtl) startReq.signal = segCtl.signal
         if (ws && ws.source_path) { startReq.cwd = ws.source_path; startReq.workspaceRoot = ws.source_path }
-        const wsFail = (m) => !ws || (m && m.skipped) ? '' : (m && m.ok ? '，workspace 已标 FAILED' : '，workspace 同步 FAILED 失败（' + ((m && m.error) || '未知') + '）')
+        const wsFail = async (m) => (await proj()).wsFailSuffix(!!ws, m)
         let run
         try { run = nodeProviderCore.startWorkflow(engineNow, startReq, wsIdentity) } catch (e) {
           if (logicalRec) logicalSetState(logicalRec, 'FAILED', logicalReason('ENGINE_START_FAILED', errMsg(e)))
           const m = await syncWorkspaceLifecycle(logicalRec, wsIdentity, 'FAILED', !!ws)
           if (logicalRec) requestLogicalPersist(wsIdentity)
-          return '错误：工作流引擎启动失败' + wsFail(m) + '：' + errMsg(e)
+          return '错误：工作流引擎启动失败' + await wsFail(m) + '：' + errMsg(e)
         }
         // 启动边界自登记（workflow/start 事件不带 taskId）；续跑把同 taskId 前序门禁记录标记接管
         // 引擎真正启动后才记录生效决定；启动失败仍可携原选择重试。
@@ -3597,7 +3594,7 @@ return {
           }
           const m = await syncWorkspaceLifecycle(logicalRec, wsIdentity, 'FAILED', !!ws)
           if (logicalRec) requestLogicalPersist(wsIdentity)
-          return '错误：工作流运行失败' + wsFail(m) + '：' + errMsg(e)
+          return '错误：工作流运行失败' + await wsFail(m) + '：' + errMsg(e)
         }
         segmentCtrls.delete(runId)
         // 权威终态回写：completed 时以脚本返回 value.status 为准；回执保持引擎原样不翻译
@@ -3864,12 +3861,7 @@ return {
             }
           }
         }
-        const st = logicalRec && logicalRec.lifecycle && logicalRec.lifecycle.state
-        const lc = (gateOutcome && gateOutcome.blocked) ? 'BLOCKED'
-          : ((evidenceFailed || (gateOutcome && gateOutcome.rerun_failed)) ? 'FAILED'
-            : (st && st !== 'RUNNING' && st !== 'READY' ? st
-              : lifecycleFor(gateOutcome && gateOutcome.finalCanon !== undefined ? gateOutcome.finalCanon : canon, (gateOutcome && gateOutcome.finalStopReason) || (result && result.stopReason))))
-        await syncWorkspaceLifecycle(logicalRec, wsIdentity, lc, !!ws)
+        await syncWorkspaceLifecycle(logicalRec, wsIdentity, (await proj()).resolveFinalWorkspaceLifecycle(logicalRec, gateOutcome, evidenceFailed, canon, result && result.stopReason, lifecycleFor), !!ws)
         if (logicalRec) requestLogicalPersist(wsIdentity)
         const outRunId = gateOutcome && gateOutcome.finalRunId ? gateOutcome.finalRunId : currentRunId
         const outStop = gateOutcome && gateOutcome.finalStop !== undefined ? gateOutcome.finalStop : result.stopReason

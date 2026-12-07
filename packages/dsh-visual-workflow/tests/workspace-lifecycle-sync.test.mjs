@@ -534,6 +534,18 @@ test('WFM-654 来源同步保留未解决的生命周期告警，直到权威状
   assert.equal(afterSync.workspace.sync_error && afterSync.workspace.sync_error.code, 'WORKSPACE_LIFECYCLE_SYNC_FAILED', '来源同步不得清除未解决的生命周期同步告警')
   assert.equal(afterSync.workspace.sync_error && afterSync.workspace.sync_error.target, 'FAILED')
 
+  // 通过通用 RPC 写入其他非目标状态（RUNNING / PAUSED）：RPC 成功但逻辑运行仍为 FAILED，未解决的 sync_error 必须保留
+  for (const otherLc of ['RUNNING', 'PAUSED']) {
+    const otherRes = await call(handlers, 'vwf.workspace.setLifecycle', { logical_run_id: 'wfm654-sync-keep', capability: cap, lifecycle: otherLc })
+    assert.equal(otherRes.ok, true)
+    await drain()
+    const afterOther = readLogical(fs, 'wfm654-sync-keep')
+    assert.equal(afterOther.lifecycle.state, 'FAILED', '逻辑运行仍处于 FAILED')
+    assert.equal(afterOther.workspace.lifecycle, otherLc, '摘要如实反映注册表当前状态：' + otherLc)
+    assert.equal(afterOther.workspace.sync_error && afterOther.workspace.sync_error.code, 'WORKSPACE_LIFECYCLE_SYNC_FAILED', '写入非目标状态 ' + otherLc + ' 不得清除未解决的生命周期告警')
+    assert.equal(afterOther.workspace.sync_error && afterOther.workspace.sync_error.target, 'FAILED')
+  }
+
   // 权威 setLifecycle(FAILED) 成功后：摘要同步为 FAILED 且清除告警
   denyFailed = false
   const fixRes = await call(handlers, 'vwf.workspace.setLifecycle', { logical_run_id: 'wfm654-sync-keep', capability: cap, lifecycle: 'FAILED' })
@@ -610,4 +622,31 @@ test('WFM-654 context 返回 notFound 时：已有权威回执或已知工作区
   )
   assert.equal(recEmpty.workspace, null)
   assert.equal(recEmpty.updated_at, 1)
+
+  // 4. context 刷新失败且带 fallbackWs 时：非目标状态保留原 LIFECYCLE_SYNC_FAILED；匹配目标则转为 CONTEXT_REFRESH_FAILED
+  const recMismatch = {
+    workspace: {
+      workspace_id: 'ws-nf4', mode: 'ISOLATED_WRITE', lifecycle: 'RUNNING', events: [],
+      sync_error: { code: 'WORKSPACE_LIFECYCLE_SYNC_FAILED', target: 'FAILED', error: 'locked', at: 10 },
+    },
+    updated_at: 1,
+  }
+  await projCore.refreshWorkspaceContext(
+    recMismatch,
+    'run-nf4',
+    { call: async () => ({ ok: false, error: 'ctx down' }) },
+    { fallbackWs: { workspace_id: 'ws-nf4', workspace_mode: 'ISOLATED_WRITE', lifecycle: 'PAUSED' } },
+  )
+  assert.equal(recMismatch.workspace.lifecycle, 'PAUSED')
+  assert.equal(recMismatch.workspace.sync_error.code, 'WORKSPACE_LIFECYCLE_SYNC_FAILED', '回执与原告警目标不匹配时保留原生命周期告警')
+  assert.equal(recMismatch.workspace.sync_error.target, 'FAILED')
+
+  await projCore.refreshWorkspaceContext(
+    recMismatch,
+    'run-nf4',
+    { call: async () => ({ ok: false, error: 'ctx down' }) },
+    { fallbackWs: { workspace_id: 'ws-nf4', workspace_mode: 'ISOLATED_WRITE', lifecycle: 'FAILED' } },
+  )
+  assert.equal(recMismatch.workspace.lifecycle, 'FAILED')
+  assert.equal(recMismatch.workspace.sync_error.code, 'WORKSPACE_CONTEXT_REFRESH_FAILED', '回执匹配原目标时解除旧同步告警并记录上下文刷新异常')
 })

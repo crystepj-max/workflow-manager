@@ -221,8 +221,10 @@ async function refreshWorkspaceContext(rec, taskId, deps, opts) {
   if (r && r.notFound && !o.fallbackWs && !rec.workspace && !syncErr) return
   const detail = ctxErr || (r && r.error) || 'workspace context 读取失败'
   if (deps.log) deps.log('workspace context 刷新失败（' + String(taskId || '') + '）：' + detail)
-  const prevLcErr = !o.clearSyncError && rec.workspace && rec.workspace.sync_error && rec.workspace.sync_error.code === 'WORKSPACE_LIFECYCLE_SYNC_FAILED'
-    ? rec.workspace.sync_error
+  const prevErr = rec.workspace && rec.workspace.sync_error
+  const prevLcErr = !o.clearSyncError && prevErr && prevErr.code === 'WORKSPACE_LIFECYCLE_SYNC_FAILED'
+    && (!prevErr.target || !(o.fallbackWs && o.fallbackWs.lifecycle === prevErr.target))
+    ? prevErr
     : null
   const ctxSyncErr = syncErr || prevLcErr || { code: 'WORKSPACE_CONTEXT_REFRESH_FAILED', target: o.targetLifecycle || (o.fallbackWs && o.fallbackWs.lifecycle) || null, error: String(detail), at: Date.now() }
   if (o.fallbackWs) {
@@ -234,7 +236,7 @@ async function refreshWorkspaceContext(rec, taskId, deps, opts) {
   }
 }
 
-async function markWorkspaceLifecycle(taskId, lifecycle, deps, extra) {
+async function markWorkspaceLifecycle(taskId, lifecycle, deps, extra, rec) {
   if (!taskId || !lifecycle || !deps || typeof deps.call !== 'function') return { ok: false, skipped: true }
   const payload = { logical_run_id: String(taskId), lifecycle }
   if (extra && typeof extra === 'object') payload.extra = extra
@@ -243,6 +245,10 @@ async function markWorkspaceLifecycle(taskId, lifecycle, deps, extra) {
     if (!r || !r.ok) {
       if (deps.log) deps.log('workspace setLifecycle 失败（' + String(taskId) + ' → ' + String(lifecycle) + '）：' + String((r && r.error) || '未知错误'))
       return { ok: false, notFound: !!(r && r.notFound), error: String((r && r.error) || 'workspace setLifecycle 失败') }
+    }
+    if (rec && r.workspace) {
+      rec.workspace = mergeWorkspaceSnapshot(rec.workspace, r.workspace, { clearSyncError: true })
+      rec.updated_at = Date.now()
     }
     return { ok: true, workspace: r.workspace || null }
   } catch (e) {
@@ -254,6 +260,10 @@ async function markWorkspaceLifecycle(taskId, lifecycle, deps, extra) {
 
 async function syncWorkspaceLifecycle(rec, taskId, lifecycle, hasWs, deps) {
   let mark = null
+  if (hasWs === 'if_started') {
+    if (!rec || (!rec.workspace && !(Array.isArray(rec.segments) && rec.segments.length))) return null
+    hasWs = 'if_present'
+  }
   let shouldMark = !!hasWs
   if (hasWs === 'if_present' && deps && typeof deps.call === 'function') {
     try {
@@ -272,7 +282,24 @@ async function syncWorkspaceLifecycle(rec, taskId, lifecycle, hasWs, deps) {
   return mark
 }
 
+function wsFailSuffix(hasWs, mark) {
+  if (!hasWs || (mark && mark.skipped)) return ''
+  return mark && mark.ok ? '，workspace 已标 FAILED' : '，workspace 同步 FAILED 失败（' + ((mark && mark.error) || '未知') + '）'
+}
+
+function resolveFinalWorkspaceLifecycle(rec, gateOutcome, evidenceFailed, canon, stopReason, lifecycleFor) {
+  if (gateOutcome && gateOutcome.blocked) return 'BLOCKED'
+  if (evidenceFailed || (gateOutcome && gateOutcome.rerun_failed)) return 'FAILED'
+  const st = rec && rec.lifecycle && rec.lifecycle.state
+  if (st && st !== 'RUNNING' && st !== 'READY') return st
+  return lifecycleFor(
+    gateOutcome && gateOutcome.finalCanon !== undefined ? gateOutcome.finalCanon : canon,
+    (gateOutcome && gateOutcome.finalStopReason) || stopReason,
+  )
+}
+
 module.exports = {
   dashboardProjectionOf, logicalRunPayload, unstartedIsolationRuns, runFromDisk,
   mergeWorkspaceSnapshot, refreshWorkspaceContext, markWorkspaceLifecycle, syncWorkspaceLifecycle,
+  wsFailSuffix, resolveFinalWorkspaceLifecycle,
 }
