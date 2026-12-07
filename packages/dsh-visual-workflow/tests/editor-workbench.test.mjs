@@ -106,7 +106,7 @@ function makeRuntime(opts) {
       case 'vwf.workflows.list':
         return state.list.map((w) => ({ id: w.id, name: w.name, description: w.description, builtin: !!w.builtin, dsl: w.dsl }))
       case 'vwf.models':
-        return { providers: [{ id: 'deepseek-official', models: ['deepseek-v4-pro', 'deepseek-v4-flash'] }] }
+        return { providers: options.providers || [{ id: 'deepseek-official', models: ['deepseek-v4-pro', 'deepseek-v4-flash'] }] }
       case 'vwf.roles':
         return { roles: ROLES }
       case 'vwf.runs.list':
@@ -617,6 +617,55 @@ test('V-7 自定义模板无模型默认 / 覆盖入口，节点结构可编辑'
   assert.ok(container.textContent.indexOf('模型设置') < 0, '自定义模板不出现模型设置入口')
 })
 
+test('模型设置：推理等级按供应商和模型出选项，三个字段等宽对齐', async () => {
+  const { container, styleText } = await mountPage({
+    providers: [
+      { id: 'glm', models: [{ id: 'glm-5.3-flash', efforts: [{ id: 'high', name: '高' }, { id: 'low', name: '低' }] }] },
+      { id: 'deepseek-official', models: [{ id: 'deepseek-v4-flash', efforts: [{ id: 'xhigh', name: '极高' }] }] },
+    ],
+    dsl: BUILTIN_DSL,
+    list: [{ id: 'wf-builtin', name: '内置流程', description: '', builtin: true, dsl: JSON.parse(JSON.stringify(BUILTIN_DSL)) }],
+  })
+  await act(async () => {
+    byText(container, '模型设置').click()
+    await flush(); await flush()
+  })
+  const dialog = Array.from(container.querySelectorAll('dialog.vwf-editor-dialog')).find((d) => d.textContent.indexOf('模型设置') >= 0)
+  const css = compactCss(styleText.join('\n'))
+  assert.match(css, /\.vwf-ov\{[^}]*width:min\(800px/, '模型设置与设置页同宽')
+  assert.ok(dialog.classList.contains('vwf-ov'), '模型设置不使用大工作区宽度')
+  assert.match(css, /\.vwf-model-fields\{[^}]*grid-template-columns:repeat\(3,minmax\(0,1fr\)\)/, '三个字段等宽对齐')
+  assert.match(css, /\.vwf-model-fields>\.vwf-field\{[^}]*min-width:0/, '同一行控件可对齐且不溢出')
+  const row = dialog.querySelector('.vwf-model-row')
+  const fields = row.querySelector('.vwf-model-fields')
+  assert.equal(fields.children.length, 3, '供应商、模型、推理等级在同一行')
+  const selects = () => Array.from(row.querySelectorAll('select'))
+  assert.equal(row.querySelector('input'), null, '推理等级不再是手填文本框')
+  assert.equal(selects()[2].disabled, true, '未选模型前不能填写推理等级')
+  const selectSetter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
+  await act(async () => {
+    selectSetter.call(selects()[0], 'glm')
+    selects()[0].dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+    await flush()
+    selectSetter.call(selects()[1], 'glm-5.3-flash')
+    selects()[1].dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+    await flush()
+  })
+  const labels = Array.from(selects()[2].options).map((o) => o.textContent)
+  assert.deepEqual(labels.filter((x) => x === '高' || x === '低'), ['高', '低'], '选项来自当前供应商和模型')
+  await act(async () => {
+    selectSetter.call(selects()[2], 'high')
+    selects()[2].dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+    await flush()
+    selectSetter.call(selects()[0], 'deepseek-official')
+    selects()[0].dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+    await flush()
+  })
+  assert.equal(selects()[1].value, '', '换供应商后模型被清空')
+  assert.equal(selects()[2].disabled, true, '模型清空后推理等级不可选')
+  assert.equal(Array.from(selects()[2].options).some((o) => o.value === 'high'), false, '旧模型的推理等级不再出现')
+})
+
 
 // ═══════════════════════════════════════════════════════════════════════════
 // V-7 兼容检查项：内置节点的供应商 / 模型默认 → 覆盖 → 单节点还原 → 全部还原
@@ -652,7 +701,7 @@ test('V-7 内置模板模型设置兼容：默认 / 覆盖 / 单节点还原 / �
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
       const selects = Array.from(rows()[rowIndex].querySelectorAll('select'))
-      assert.equal(selects.length, 2, '每行有 provider / model 两个选择器')
+      assert.equal(selects.length, 3, '每行有供应商、模型和推理等级三个选择器')
       setter.call(selects[0], 'deepseek-official')
       selects[0].dispatchEvent(new dom.window.Event('change', { bubbles: true }))
       await flush()

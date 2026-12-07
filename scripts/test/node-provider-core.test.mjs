@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
+import { createProviderRoutes } from '../node-provider-routes.mjs'
 
 const require = createRequire(import.meta.url)
 const { createRouteRegistry, issueRun, start, clearRun } = require('../node-provider-core.cjs')
@@ -221,6 +222,58 @@ test('node-provider core starts a configured isolated worker without forwarding 
   assert.deepEqual(workerPayload.context, context)
   await run.dispose()
   assert.equal(disposed, true)
+})
+
+test('请求未带推理等级时，路由上的非空字符串会进入运行参数；模型覆盖仍保留该字段，空值不写入', async () => {
+  const registry = createRouteRegistry({ now: () => 1000 })
+  const saved = issued()
+  saved.routes = [{ ...saved.routes[0], reasoningEffort: 'xhigh' }]
+  registry.registerRun('run-1', saved)
+  let workerPayload
+  const context = { node_id: 'worker', profile: 'researcher', isolation_guarantee: 'enforced' }
+  const run = await start({
+    prompt: [{ type: 'text', text: 'Review.' }],
+    agentOptions: { provider: 'vwf-node-isolated:' + tokenA, model: 'deepseek-v4-pro' },
+  }, {
+    routes: registry,
+    prepareNode: async () => context,
+    startWorker: async (payload) => {
+      workerPayload = payload
+      return {
+        accepted: Promise.resolve(),
+        result: Promise.resolve({ output: [], stopReason: 'completed' }),
+        dispose: async () => {},
+      }
+    },
+  })
+  assert.equal(workerPayload.agentOptions.reasoningEffort, 'xhigh')
+  assert.deepEqual(await run.result, { output: [], stopReason: 'completed' })
+  await run.dispose()
+
+  const issuedRoutes = createProviderRoutes({
+    logical_run_id: 'run-1',
+    work_root: '/tmp/workspaces',
+    isolation_guarantee: 'enforced',
+    dsl: {
+      nodes: [
+        { id: 'worker', profile: 'researcher', model: { provider: 'deepseek-official', model: 'deepseek-v4-pro', reasoningEffort: 'xhigh' } },
+        { id: 'blank', profile: 'researcher', model: { provider: 'deepseek-official', model: 'deepseek-v4-pro', reasoningEffort: '' } },
+        { id: 'override-only', profile: 'researcher', model: { provider: 'deepseek-official', model: 'deepseek-v4-pro' } },
+      ],
+    },
+    model_overrides: {
+      worker: { provider: 'override-provider', model: 'override-model' },
+      'override-only': { provider: 'override-provider', model: 'override-model', reasoningEffort: 'from-override' },
+    },
+  })
+  const worker = issuedRoutes.routes.find((route) => route.nodeId === 'worker')
+  const blank = issuedRoutes.routes.find((route) => route.nodeId === 'blank')
+  const overrideOnly = issuedRoutes.routes.find((route) => route.nodeId === 'override-only')
+  assert.equal(worker.provider, 'override-provider')
+  assert.equal(worker.model, 'override-model')
+  assert.equal(worker.reasoningEffort, 'xhigh')
+  assert.equal(Object.hasOwn(blank, 'reasoningEffort'), false)
+  assert.equal(Object.hasOwn(overrideOnly, 'reasoningEffort'), false)
 })
 
 test('node-provider core rejects mismatched node context before starting a worker', async () => {

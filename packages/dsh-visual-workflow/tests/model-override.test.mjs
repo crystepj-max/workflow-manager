@@ -141,6 +141,10 @@ test('LOC-014 RPC save：合法覆盖落盘并可读回', async () => {
   const g = await call(handlers, 'vwf.workflows.modelOverride.get', { id: BUILTIN_ID })
   assert.equal(g.ok, true)
   assert.equal(g.overrides.a.provider, 'p2')
+  const withEffort = await call(handlers, 'vwf.workflows.modelOverride.save', { id: BUILTIN_ID, overrides: { a: { provider: 'p2', model: 'm2', reasoningEffort: ' high ' } } })
+  assert.equal(withEffort.ok, true)
+  const kept = JSON.parse(fs._files.get(OV_DIR + '/' + BUILTIN_ID + '.json'))
+  assert.equal(kept.a.reasoningEffort, 'high', '推理等级随模型覆盖保存，并去掉首尾空白')
 })
 
 test('LOC-014 RPC save：空覆盖与非内置模板均拒绝', async () => {

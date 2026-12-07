@@ -28,12 +28,14 @@ export function createProviderRoutes(input = {}) {
     const override = overrides[node.id] || overrides.$default || {}
     const provider = typeof override.provider === 'string' && override.provider ? override.provider : (typeof base.provider === 'string' ? base.provider : '')
     const model = typeof override.model === 'string' && override.model ? override.model : (typeof base.model === 'string' ? base.model : '')
+    const reasoningEffort = typeof base.reasoningEffort === 'string' && base.reasoningEffort ? base.reasoningEffort : ''
     let token
     do { token = randomBytes(32).toString('hex') } while (routes.some((route) => route.token === token))
     routes.push({
       token, logicalRunId: input.logical_run_id, workRoot: input.work_root, nodeId: node.id,
       nodeFolderId: 'route-' + token.slice(0, 24), attributionFolderId: 'route-' + token.slice(0, 24) + '-attribution',
       profile: node.profile, nodeCapabilities: node.node_capabilities || null, provider, model,
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       isolationGuarantee: input.isolation_guarantee,
       ...(handoffContract ? { handoffContract } : {}),
     })

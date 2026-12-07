@@ -378,7 +378,8 @@ return {
         const provider = typeof v.provider === 'string' ? v.provider.trim() : ''
         const model = typeof v.model === 'string' ? v.model.trim() : ''
         if (!provider || !model) continue
-        out[k] = { provider, model }
+        const reasoningEffort = typeof v.reasoningEffort === 'string' ? v.reasoningEffort.trim() : ''
+        out[k] = reasoningEffort ? { provider, model, reasoningEffort } : { provider, model }
       }
       return out
     }
@@ -423,6 +424,7 @@ return {
         const v = ov[n.id] || ov[MODEL_OVERRIDE_DEFAULT_KEY]
         if (!v || typeof v !== 'object') continue
         const patch = { provider: v.provider, model: v.model }
+        if (typeof v.reasoningEffort === 'string' && v.reasoningEffort.trim()) patch.reasoningEffort = v.reasoningEffort.trim()
         n.model = { ...(typeof n.model === 'object' && n.model ? n.model : {}), ...patch }
         models[n.id] = { ...(typeof models[n.id] === 'object' && models[n.id] ? models[n.id] : {}), ...patch }
       }
@@ -2269,8 +2271,25 @@ return {
         const id = String((p && (p.id || p.provider || p.name)) || '')
         if (!id) continue
         let models = []
-        try { models = ((await llm.listModels(id)) || []).map((m) => String((m && (m.id || m.model || m.name)) || '')).filter(Boolean) } catch (e) { log('vwf.models：listModels(' + id + ') 失败：' + errMsg(e)) }
-        out.push({ id: id, models: models })
+        try {
+          for (const m of ((await llm.listModels(id)) || [])) {
+            const modelId = String((m && (m.id || m.model || m.name)) || '')
+            if (!modelId) continue
+            const efforts = []
+            const read = llm.resolveModelInfo || llm.resolveModel
+            if (read) {
+              try {
+                const info = await read.call(llm, id, modelId)
+                for (const e of ((info && info.reasoning && info.reasoning.efforts) || [])) {
+                  const eid = String((e && e.id) || '')
+                  if (eid) efforts.push({ id: eid, name: String((e && e.name) || eid) })
+                }
+              } catch (e) { log('vwf.models：推理等级读取失败 ' + id + '/' + modelId) }
+            }
+            models.push({ id: modelId, efforts })
+          }
+        } catch (e) { log('vwf.models：listModels(' + id + ') 失败：' + errMsg(e)) }
+        out.push({ id, models })
       }
       return { providers: out }
     })
