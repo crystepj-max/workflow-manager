@@ -157,7 +157,7 @@ return {
       if (!PREFLIGHT_GATE) return { ok: false, detail: 'construction-preflight-gate 脚本不可用' }
       const argv = [PREFLIGHT_GATE, '--host-json']
       for (const [name, value] of [['--multica-task-id', opts.multicaTaskId], ['--multica-profile', opts.multicaProfile],
-        ['--multica-workspace-id', opts.multicaWorkspaceId], ['--repo', opts.repo], ['--run-baseline', opts.runBaseline]]) {
+        ['--multica-workspace-id', opts.multicaWorkspaceId], ['--repo', opts.repo], ['--run-baseline', opts.runBaseline], ['--base-ref', opts.baseBranch]]) {
         if (typeof value === 'string' && value.trim()) argv.push(name, value)
       }
       const r = await runNode(argv, { cwd: opts.repo || CODE_ROOT, maxBytes: 256 * 1024 })
@@ -202,7 +202,8 @@ return {
           return { result: old.result }
         }
         const gateRun = await runConstructionPreflightHost({
-          repo: cwd, multicaTaskId: args.multicaTaskId || frozenConfig.multicaTaskId,
+          repo: cwd, baseBranch: args.baseBranch || frozenConfig.baseBranch || null,
+          multicaTaskId: args.multicaTaskId || frozenConfig.multicaTaskId,
           multicaProfile: args.multicaProfile || frozenConfig.multicaProfile,
           multicaWorkspaceId: args.multicaWorkspaceId || frozenConfig.multicaWorkspaceId,
           runBaseline: args.run_baseline || args.runBaseline || frozenConfig.run_baseline,

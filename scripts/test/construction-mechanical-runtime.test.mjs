@@ -115,3 +115,40 @@ test('PASS 报告写出受检 Task、已核实依赖与基线，不需要模型�
   assert.match(out.report_markdown, /仓库规格：spec\.md/)
   assert.ok(!out.report_markdown.includes(dir), '报告中的规格路径应能在隔离 worktree 使用，不泄漏宿主绝对路径')
 })
+
+
+test('P1：工作区缺规格时按 --base-ref 从目标分支回读，不改写工作区', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const { mkdtempSync, mkdirSync, existsSync, readFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join, dirname } = await import('node:path')
+  const { fileURLToPath } = await import('node:url')
+  const here = dirname(fileURLToPath(import.meta.url))
+  const repo = mkdtempSync(join(tmpdir(), 'mech-baseref-'))
+  const run = (cmd, opts = {}) => execFileSync('git', ['-C', repo, ...cmd], { encoding: 'utf8', ...opts })
+  run(['init', '-b', 'main'])
+  run(['config', 'user.email', 't@t']); run(['config', 'user.name', 't'])
+  mkdirSync(join(repo, 'docs'), { recursive: true })
+  writeFileSync(join(repo, 'docs', 'spec.md'), '# 规格版本 V1\n未决产品事项：0\n')
+  writeFileSync(join(repo, 'docs', 'definition-check.md'), 'definition check: 通过\n')
+  run(['add', '.']); run(['commit', '-m', 'spec'])
+  const baseHead = run(['rev-parse', 'HEAD']).trim()
+  // 工作区删掉规格（模拟规格只在任务分支上）
+  rmSync(join(repo, 'docs'), { recursive: true, force: true })
+
+  const { runConstructionPreflightGate } = await import(join(here, '..', 'construction-preflight-gate.mjs'))
+  const stub = (file, argv) => {
+    assert.ok(Array.isArray(argv), 'execFileSync 收到 argv')
+    const definition = {definition_status:'defined',baseline_version:'V1',unattended:true,pending_product_decisions:0,env_group:'g',env_role:'independent',spec_ref:'docs/spec.md'}
+    const dependencies = []
+    return JSON.stringify({ id: 'u1', identifier: 'WFM-T1', project_id: 'p1', status: 'todo', status_category: 'in_progress', assignee_id: null, assignee_type: null, priority: null, workspace_id: 'ws-1', metadata: { 'dev-flow.definition.v1': { value: definition }, 'dev-flow.dependencies.v1': { value: dependencies } } })
+  }
+  const result = await runConstructionPreflightGate({
+    multicaTaskId: 'WFM-T1', repo, baseRef: baseHead,
+    multicaProfile: 'test-profile', multicaWorkspaceId: 'ws-1',
+    execFileSync: (file, argv) => file === 'git' ? execFileSync('git', argv, { encoding: 'utf8', cwd: repo }) : stub(file, argv),
+  })
+  assert.equal(result.route, 'PASS', JSON.stringify(result.reasons || result))
+  assert.equal(result.baseline_version, 'V1')
+  assert.equal(existsSync(join(repo, 'docs', 'spec.md')), false, '规格回读不得改写工作区')
+})

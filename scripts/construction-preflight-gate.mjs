@@ -101,6 +101,7 @@ export async function runConstructionPreflightGate(ctx = {}) {
   const pr = await runMulticaTaskPreflight(multicaTaskId, {
     runBaseline: ctx.runBaseline ?? null,
     repo,
+    baseRef: ctx.baseRef ?? null,
     profile: ctx.multicaProfile,
     workspaceId: ctx.multicaWorkspaceId,
     execFileSync: ctx.execFileSync,
@@ -117,6 +118,7 @@ export async function mechanicalConstructionPreflight(id, ctx = {}) {
     multicaProfile: args.multicaProfile || args.multica_profile || ctx.multicaProfile,
     multicaWorkspaceId: args.multicaWorkspaceId || args.multica_workspace_id || ctx.multicaWorkspaceId,
     repo: args.repo_path || args.repo || ctx.repo,
+    baseRef: args.baseBranch || args.base_ref || ctx.baseRef,
     runBaseline: args.run_baseline || args.runBaseline,
     execFileSync: ctx.execFileSync,
   })
@@ -142,6 +144,7 @@ if (isCli) {
     const flags = new Map([
       ['--multica-task-id', 'multicaTaskId'], ['--multica-profile', 'multicaProfile'],
       ['--multica-workspace-id', 'multicaWorkspaceId'], ['--repo', 'repo'], ['--run-baseline', 'runBaseline'],
+      ['--base-ref', 'baseRef'],
     ])
     const context = {}
     let hostJson = false
