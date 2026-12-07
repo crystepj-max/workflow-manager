@@ -2,7 +2,7 @@
 // visual-workflow · HOST 半
 //
 // 职责只有三件事：RPC 面（模板库 / 校验 / 编译 / 角色库 / 运行状态 / 工作区）、
-// 工具（wf_run / vwf_workspace / vwf_debug）、运行记录。业务内核全部在仓库
+// 工具（wf_run / vwf_workspace / wf_control / vwf_author / vwf_debug）、运行记录。业务内核全部在仓库
 // scripts/ 中，构建时复制进插件 dist/，运行时只从这一处加载——不在运行时猜路径。
 //
 // 运行约束（真机验证过的硬约束）：
@@ -1871,57 +1871,52 @@ return {
       }
       return { ok: true, id: id, dsl: v.sanitized, warnings: v.warnings }
     })
+    const requireTemplateId = (a) => {
+      const id = a && a.id
+      if (!id || typeof id !== 'string') return { err: fail('缺少模板 id', '$.id') }
+      if (!safeTemplateId(id)) return { err: fail('非法模板 id：' + id, '$.id') }
+      return { id }
+    }
+    const requireModelOv = async (a, verb) => {
+      const t = requireTemplateId(a)
+      if (t.err) return t
+      if (fs === undefined) return { err: fail('宿主文件能力不可用：无法' + verb + '模型覆盖') }
+      const d = await homeDirs()
+      return d ? { id: t.id, d } : { err: fail('无法解析 DSH Home：无法' + verb + '模型覆盖') }
+    }
     registerRpc('vwf.workflows.remove', async (a) => {
-      const id = a.id
-      if (!id || typeof id !== 'string') return fail('缺少模板 id', '$.id')
+      const t = requireTemplateId(a); if (t.err) return t.err
+      const id = t.id
       const d = fs === undefined ? null : await homeDirs()
       if (!d) return fail('宿主文件能力不可用：无法删除用户模板')
       if ((await loadGenerated()).has(id)) return fail('内置模板只读：' + id + ' 属于内置模板，不能删除', '$.id')
       const file = d.userDir + '/' + id + '.json'
-      const existed = (await readTextIfExists(file)) !== null
-      if (!existed) return fail('用户模板不存在：' + id, '$.id')
-      if (existed) {
-        const r = await rm(file)
-        if (!r.ok) return fail('模板删除失败：' + r.detail)
-      }
+      if ((await readTextIfExists(file)) === null) return fail('用户模板不存在：' + id, '$.id')
+      const r = await rm(file)
+      if (!r.ok) return fail('模板删除失败：' + r.detail)
       await rm(d.skillRoot + '/' + id)
       return { ok: true, id: id }
     })
     // ── LOC-014 模型覆盖 RPC：仅内置模板可保存/清除（结构改动仍须另存为自定义）──
     registerRpc('vwf.workflows.modelOverride.get', async (a) => {
-      const id = a && a.id
-      if (!id || typeof id !== 'string') return fail('缺少模板 id', '$.id')
-      if (!safeTemplateId(id)) return fail('非法模板 id：' + id, '$.id')
-      if (fs === undefined) return fail('宿主文件能力不可用：无法读取模型覆盖')
-      const d = await homeDirs()
-      if (!d) return fail('无法解析 DSH Home：无法读取模型覆盖')
-      return { ok: true, id, overrides: (await loadModelOverrides()).get(id) || {} }
+      const r = await requireModelOv(a, '读取'); if (r.err) return r.err
+      return { ok: true, id: r.id, overrides: (await loadModelOverrides()).get(r.id) || {} }
     })
     registerRpc('vwf.workflows.modelOverride.save', async (a) => {
-      const id = a && a.id
-      if (!id || typeof id !== 'string') return fail('缺少模板 id', '$.id')
-      if (!safeTemplateId(id)) return fail('非法模板 id：' + id, '$.id')
-      if (fs === undefined) return fail('宿主文件能力不可用：无法保存模型覆盖')
-      const d = await homeDirs()
-      if (!d) return fail('无法解析 DSH Home：无法保存模型覆盖')
-      if (!(await loadGenerated()).has(id)) return fail('仅内置模板支持模型覆盖：' + id + ' 不是内置模板（自定义模板请直接编辑其绑定）', '$.id')
+      const r = await requireModelOv(a, '保存'); if (r.err) return r.err
+      if (!(await loadGenerated()).has(r.id)) return fail('仅内置模板支持模型覆盖：' + r.id + ' 不是内置模板（自定义模板请直接编辑其绑定）', '$.id')
       const ov = sanitizeOverride(a.overrides && typeof a.overrides === 'object' && !Array.isArray(a.overrides) ? a.overrides : {})
       if (!Object.keys(ov).length) return fail('覆盖内容为空：请至少填写一个节点（或默认）的 Provider 与 Model；如需恢复默认请使用清除覆盖', '$.overrides')
-      try { await writeText(d.modelOverridesDir + '/' + id + '.json', JSON.stringify(ov, null, 2) + '\n') } catch (e) { return fail('模型覆盖落盘失败：' + errMsg(e)) }
-      return { ok: true, id, overrides: ov }
+      try { await writeText(r.d.modelOverridesDir + '/' + r.id + '.json', JSON.stringify(ov, null, 2) + '\n') } catch (e) { return fail('模型覆盖落盘失败：' + errMsg(e)) }
+      return { ok: true, id: r.id, overrides: ov }
     })
     registerRpc('vwf.workflows.modelOverride.clear', async (a) => {
-      const id = a && a.id
-      if (!id || typeof id !== 'string') return fail('缺少模板 id', '$.id')
-      if (!safeTemplateId(id)) return fail('非法模板 id：' + id, '$.id')
-      if (fs === undefined) return fail('宿主文件能力不可用：无法清除模型覆盖')
-      const d = await homeDirs()
-      if (!d) return fail('无法解析 DSH Home：无法清除模型覆盖')
+      const r = await requireModelOv(a, '清除'); if (r.err) return r.err
       // 仅正式内置才有本机制写出的覆盖文件：非内置 id 直接幂等成功（不触碰文件系统）
-      if (!(await loadGenerated()).has(id)) return { ok: true, id }
-      const r = await rm(d.modelOverridesDir + '/' + id + '.json')
-      if (r && r.ok === false) return fail('模型覆盖清除失败：' + (r.detail || ''))
-      return { ok: true, id }
+      if (!(await loadGenerated()).has(r.id)) return { ok: true, id: r.id }
+      const del = await rm(r.d.modelOverridesDir + '/' + r.id + '.json')
+      if (del && del.ok === false) return fail('模型覆盖清除失败：' + (del.detail || ''))
+      return { ok: true, id: r.id }
     })
     registerRpc('vwf.validate', async (a) => {
       const v = await validatePipeline(a.dsl)
@@ -2028,13 +2023,10 @@ return {
     registerRpc('vwf.runs.list', listRunSummaries)
     registerRpc('vwf.runs.history', listRunSummaries)
     // #79：逻辑运行摘要只读取（为 #75 Run Dashboard 冻结的数据模型）
-    registerRpc('vwf.logicalRuns.get', async (a) => {
-      const id = String((a && a.logical_run_id) || '')
-      if (!id) return { found: false, record: null }
+    async function loadLogicalRec(id) {
       let rec = logicalRuns.get(id)
-      if (!rec) {
-        // 内存 miss 回落磁盘（同 runs 记录口径）：重启后未回载进内存的摘要按 id 直查
-        const d = fs === undefined ? null : await homeDirs()
+      if (!rec && fs !== undefined) {
+        const d = await homeDirs()
         if (d) {
           try {
             hydrateLogicalRunFromDisk(JSON.parse(await fs.readText(await fs.resolve(d.logicalRunsDir + '/' + logicalStore.fileOf(id)))))
@@ -2042,6 +2034,12 @@ return {
           rec = logicalRuns.get(id)
         }
       }
+      return rec
+    }
+    registerRpc('vwf.logicalRuns.get', async (a) => {
+      const id = String((a && a.logical_run_id) || '')
+      if (!id) return { found: false, record: null }
+      const rec = await loadLogicalRec(id)
       if (!rec) return { found: false, record: null }
       return { found: true, record: await logicalRunPayload(rec) }
     })
@@ -2107,16 +2105,7 @@ return {
       graceMs: 30000, maxBytes: 1024 * 1024,
     })
     async function buildMetricsForRun(id, priceTable) {
-      let rec = logicalRuns.get(id)
-      if (!rec) {
-        const d = fs === undefined ? null : await homeDirs()
-        if (d) {
-          try {
-            hydrateLogicalRunFromDisk(JSON.parse(await fs.readText(await fs.resolve(d.logicalRunsDir + '/' + logicalStore.fileOf(id)))))
-          } catch (e) { /* miss */ }
-          rec = logicalRuns.get(id)
-        }
-      }
+      const rec = await loadLogicalRec(id)
       const list = await recordsHostCall('list', { logical_run_id: id })
       if (!list.ok) return list
       return qualityCostCall('build', {
@@ -2366,7 +2355,7 @@ return {
         const records = (await workflowEntries(true)).map((w) => ({ workflowId: String(w.id), workflowName: String(w.name), builtin: w.builtin, nodes: mapNodes(w.dsl) }))
         const facts = { state: 'ok', records: records }
         if (draftDsl && Array.isArray(draftDsl.nodes)) {
-          facts.draft = { name: draftDsl.name, nodes: mapNodes(draftDsl) }
+          facts.draft = { name: draftDsl.name || draftDsl.displayName, nodes: mapNodes(draftDsl) }
           if (draftDsl.id) facts.draft.id = draftDsl.id
         }
         return facts
@@ -2426,33 +2415,25 @@ return {
     }))
     registerRpc('vwf.roles.validate', withLib(async (lib, a) => lib.execute({ operation: 'validateName', name: a.name, excludeId: a.excludeId, facts: { catalog: await collectRoleCatalog() } })))
     const changeFacts = async () => ({ capabilities: { fs: fs !== undefined, subprocess: subprocess !== undefined }, catalog: await collectRoleCatalog() })
-    registerRpc('vwf.roles.create', withLib(async (lib, a) => {
-      if (fs === undefined) return fail('宿主文件能力不可用：无法创建角色')
-      const r = await lib.execute({ operation: 'change', action: 'create', name: a.name, content: a.content, facts: await changeFacts() })
+    const runRoleChange = async (lib, action, a, needSub, verb, withWorkflows) => {
+      if (fs === undefined || (needSub && subprocess === undefined)) return fail('宿主文件能力不可用：无法' + verb + '角色')
+      const facts = await changeFacts()
+      if (withWorkflows) facts.workflows = await collectWorkflowFacts(a.draftDsl)
+      const r = await lib.execute({ operation: 'change', action, id: a.id, name: a.name, content: a.content, facts })
       if (!r.ok) return r
       const applied = await applyRoleEffect(r.effect)
-      return applied.ok ? lib.execute({ operation: 'get', id: r.effect.id, facts: await detailFacts(lib) }) : applied
-    }))
+      if (!applied.ok) return applied
+      if (action === 'remove') return { ok: true, id: a.id }
+      const nextId = action === 'create' ? r.effect.id : (r.effect.kind === 'rename' ? r.effect.to : a.id)
+      return lib.execute({ operation: 'get', id: nextId, facts: await detailFacts(lib) })
+    }
+    registerRpc('vwf.roles.create', withLib((lib, a) => runRoleChange(lib, 'create', a, false, '创建', false)))
     // 内容修改全局生效（引用按 id 共享）；重命名仅零引用放行且需要 subprocess 删旧文件
     registerRpc('vwf.roles.update', withLib(async (lib, a) => {
-      if (fs === undefined) return fail('宿主文件能力不可用：无法更新角色')
-      const facts = await changeFacts()
       const newName = String(a.name || '').trim()
-      if (a.id && newName && newName !== a.id) facts.workflows = await collectWorkflowFacts(a.draftDsl)
-      const r = await lib.execute({ operation: 'change', action: 'update', id: a.id, name: a.name, content: a.content, facts: facts })
-      if (!r.ok) return r
-      const applied = await applyRoleEffect(r.effect)
-      return applied.ok ? lib.execute({ operation: 'get', id: r.effect.kind === 'rename' ? r.effect.to : a.id, facts: await detailFacts(lib) }) : applied
+      return runRoleChange(lib, 'update', a, false, '更新', !!(a.id && newName && newName !== a.id))
     }))
-    registerRpc('vwf.roles.remove', withLib(async (lib, a) => {
-      if (fs === undefined || subprocess === undefined) return fail('宿主文件能力不可用：无法删除角色')
-      const facts = await changeFacts()
-      facts.workflows = await collectWorkflowFacts(a.draftDsl)
-      const r = await lib.execute({ operation: 'change', action: 'remove', id: a.id, facts: facts })
-      if (!r.ok) return r
-      const applied = await applyRoleEffect(r.effect)
-      return applied.ok ? { ok: true, id: a.id } : applied
-    }))
+    registerRpc('vwf.roles.remove', withLib((lib, a) => runRoleChange(lib, 'remove', a, true, '删除', true)))
 
     // ── LOC-041 节点隔离：核心 = scripts/node-isolation.mjs，经包装脚本子进程调用 ──
     async function niHostCall(cmd, input, opts) {
@@ -3709,27 +3690,29 @@ return {
             if (g.seededKeys) beforeResultKeys = g.seededKeys
           }
         }
-        if (baselineGateBlocked) {
-          logicalSetState(logicalRec, 'BLOCKED', logicalReason(baselineGateBlocked.code, baselineGateBlocked.message))
-          controlEvent(logicalRec, 'evaluation_baseline_gate', { decision: 'blocked', code: baselineGateBlocked.code, message: baselineGateBlocked.message, version: baselineGateBlocked.version === undefined ? null : baselineGateBlocked.version })
-          endLogicalSegment(logicalRec, currentRunId, result && result.stopReason === 'cancelled' ? 'CANCELLED_BASELINE_FREEZE' : (canon || String((result && result.stopReason) || '')))
+        const finishBlockedGate = async (reason, clearHd, valueExtra, gateField, gateCode) => {
           await refreshWorkspaceContext(logicalRec, wsIdentity)
           requestLogicalPersist(wsIdentity)
-          onRun(currentRunId, (r) => { r.status = 'BLOCKED'; r.reason = baselineGateBlocked.code })
+          onRun(currentRunId, (r) => { r.status = 'BLOCKED'; r.reason = reason; if (clearHd) { r.decision_id = ''; r.decision_package = null } })
           if (ws) await markWorkspaceLifecycle(wsIdentity, 'BLOCKED')
           return JSON.stringify({
             runId: currentRunId,
             stopReason: result && result.stopReason,
-            value: {
-              status: 'BLOCKED',
-              code: baselineGateBlocked.code,
-              message: baselineGateBlocked.message,
-              recovery_hint: baselineGateBlocked.recovery_hint || null,
-              evaluation_baseline_version: baselineGateBlocked.version === undefined ? null : baselineGateBlocked.version,
-            },
+            value: Object.assign({ status: 'BLOCKED' }, valueExtra),
             agentsStarted: (result && result.agentsStarted) || 0,
-            evaluation_baseline_gate: { decision: 'blocked', code: baselineGateBlocked.code },
+            [gateField]: { decision: 'blocked', code: gateCode },
           })
+        }
+        if (baselineGateBlocked) {
+          logicalSetState(logicalRec, 'BLOCKED', logicalReason(baselineGateBlocked.code, baselineGateBlocked.message))
+          controlEvent(logicalRec, 'evaluation_baseline_gate', { decision: 'blocked', code: baselineGateBlocked.code, message: baselineGateBlocked.message, version: baselineGateBlocked.version === undefined ? null : baselineGateBlocked.version })
+          endLogicalSegment(logicalRec, currentRunId, result && result.stopReason === 'cancelled' ? 'CANCELLED_BASELINE_FREEZE' : (canon || String((result && result.stopReason) || '')))
+          return finishBlockedGate(baselineGateBlocked.code, false, {
+            code: baselineGateBlocked.code,
+            message: baselineGateBlocked.message,
+            recovery_hint: baselineGateBlocked.recovery_hint || null,
+            evaluation_baseline_version: baselineGateBlocked.version === undefined ? null : baselineGateBlocked.version,
+          }, 'evaluation_baseline_gate', baselineGateBlocked.code)
         }
         if (currentRunId !== runId) {
           // 基线恢复段接管：权威终态回写到恢复段运行记录
@@ -3814,23 +3797,12 @@ return {
               })
               controlEvent(logicalRec, 'evaluation_baseline_conflict', { version: conflictVersion, code: conflictCode, expected: conflict.expected, observed: conflict.observed })
               logicalSetState(logicalRec, 'BLOCKED', logicalReason('EVALUATION_BASELINE_CONFLICT', conflict.message))
-              await refreshWorkspaceContext(logicalRec, wsIdentity)
-              requestLogicalPersist(wsIdentity)
-              onRun(currentRunId, (r) => { r.status = 'BLOCKED'; r.reason = 'EVALUATION_BASELINE_CONFLICT'; r.decision_id = ''; r.decision_package = null })
-              if (ws) await markWorkspaceLifecycle(wsIdentity, 'BLOCKED')
-              return JSON.stringify({
-                runId: currentRunId,
-                stopReason: result && result.stopReason,
-                value: {
-                  status: 'BLOCKED',
-                  code: conflict.code,
-                  message: conflict.message,
-                  recovery_hint: conflict.recovery_hint,
-                  evaluation_baseline: { version: conflictVersion, artifact_path: logicalRec.evaluation_baseline.artifact_path, digest: logicalRec.evaluation_baseline.digest, conflict_code: conflictCode },
-                },
-                agentsStarted: (result && result.agentsStarted) || 0,
-                evaluation_baseline_gate: { decision: 'blocked', code: conflict.code },
-              })
+              return finishBlockedGate('EVALUATION_BASELINE_CONFLICT', true, {
+                code: conflict.code,
+                message: conflict.message,
+                recovery_hint: conflict.recovery_hint,
+                evaluation_baseline: { version: conflictVersion, artifact_path: logicalRec.evaluation_baseline.artifact_path, digest: logicalRec.evaluation_baseline.digest, conflict_code: conflictCode },
+              }, 'evaluation_baseline_gate', conflict.code)
             }
           }
           // LOC-035：材料就绪闸门——WAITING_HUMAN 前检查节点产物 manifest；必需缺失
@@ -3840,25 +3812,14 @@ return {
             if (ag) {
               logicalSetState(logicalRec, 'BLOCKED', logicalReason(ag.code, ag.message))
               controlEvent(logicalRec, ag.event, { node: value.node, code: ag.code, manifest_revision: ag.manifest_revision })
-              await refreshWorkspaceContext(logicalRec, wsIdentity)
-              requestLogicalPersist(wsIdentity)
-              onRun(currentRunId, (r) => { r.status = 'BLOCKED'; r.reason = ag.code })
-              if (ws) await markWorkspaceLifecycle(wsIdentity, 'BLOCKED')
-              return JSON.stringify({
-                runId: currentRunId,
-                stopReason: result && result.stopReason,
-                value: {
-                  status: 'BLOCKED',
-                  code: ag.code,
-                  message: ag.message,
-                  recovery_hint: ag.recovery_hint || null,
-                  node: value.node,
-                  results: value.results,
-                  artifact_manifest: ag.entries || null,
-                },
-                agentsStarted: (result && result.agentsStarted) || 0,
-                artifact_manifest_gate: { decision: 'blocked', code: ag.code },
-              })
+              return finishBlockedGate(ag.code, false, {
+                code: ag.code,
+                message: ag.message,
+                recovery_hint: ag.recovery_hint || null,
+                node: value.node,
+                results: value.results,
+                artifact_manifest: ag.entries || null,
+              }, 'artifact_manifest_gate', ag.code)
             }
           }
           // LOC-017 集成闸门（B2）：Git ISOLATED_WRITE 运行在人工等待结算前自动执行。
@@ -3937,6 +3898,33 @@ return {
       async execute(rawArgs) {
         const bad = (msg) => ({ ok: false, errors: [{ at: '$', message: msg }] })
         return runToolRpc('vwf.run.control', rawArgs, bad, bad('控制面不可用'))
+      },
+    }))
+    const AUTHOR_OPS = Object.create(null)
+    for (const [pfx, defs] of [
+      ['', 'models validate probe outcome_presets:outcomePresets.list list_roles:roles'],
+      ['workflows.', 'list_workflows:list save_workflow:save remove_workflow:remove'],
+      ['workflows.modelOverride.', 'get_model_override:get save_model_override:save clear_model_override:clear'],
+      ['roles.', 'get_role:get validate_role:validate role_usage:usage create_role:create update_role:update remove_role:remove'],
+    ]) {
+      for (const item of defs.split(' ')) {
+        const [k, v] = item.split(':')
+        AUTHOR_OPS[k] = 'vwf.' + pfx + (v || k)
+      }
+    }
+    const authorOpList = Object.keys(AUTHOR_OPS).join('|')
+    dtools.register(textTool({
+      name: 'vwf_author',
+      description: 'VWF workflow/role authoring, builtin model overrides & live probe. op=' + authorOpList,
+      parameters: {
+        op: SR(authorOpList),
+        id: S(), dsl: O(), currentId: S(), name: S(), excludeId: S(),
+        content: S(), draftDsl: O(), overrides: O(), force: { type: 'boolean' },
+      },
+      async execute(rawArgs) {
+        const op = String((rawArgs && rawArgs.op) || '')
+        const method = AUTHOR_OPS[op]
+        return method ? runToolRpc(method, rawArgs, fail) : JSON.stringify(fail('未知 author op：' + op, '$.op'))
       },
     }))
     dtools.register(textTool({
