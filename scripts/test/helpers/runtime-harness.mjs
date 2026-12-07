@@ -49,7 +49,7 @@ export async function runGeneratedScript(script, { args = {}, agent, mechanical 
   const noAgent = async () => { throw new Error('排练厅：脚本调用了 agent 但未提供演员表') }
   const defaultMechanical = async (id) => {
     if (id === 'construction-preflight') {
-      return { route: 'PASS', summary: '排练厅默认机械通过', blockers: '', baseline_version: 'V1', mechanical: true, reasons: [] }
+      return { route: 'PASS', summary: '排练厅默认机械通过', blockers: '', baseline_version: 'V1' }
     }
     throw new Error('排练厅：脚本调用了 mechanical(' + id + ') 但未提供机械钩子')
   }

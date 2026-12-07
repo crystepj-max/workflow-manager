@@ -189,7 +189,7 @@ export function buildProbeProfile(insideRealPath) {
 }
 
 // 节点进程使用默认拒绝的 Seatbelt 策略；只开放节点能力对应的工作区、
-// 隔离 DSH Home、运行时文件和单个 loopback 模型代理端口。
+// 隔离 DSH Home、运行时文件和单个 loopback 模型桥端口。
 export function buildNodeExecutionProfile(ctx, options = {}) {
   if (!ctx || typeof ctx !== 'object') throw new Error('buildNodeExecutionProfile 需要节点上下文')
   if (ctx.isolation_guarantee !== ISOLATION_GUARANTEE.ENFORCED) throw new Error('节点隔离未达到 enforced，拒绝生成执行策略')
@@ -254,6 +254,8 @@ export function buildNodeExecutionProfile(ctx, options = {}) {
   if (options.loopback_port !== undefined && options.loopback_port !== null) {
     const port = Number(options.loopback_port)
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('loopback_port 必须是 1–65535 的整数')
+    // SBPL 的 remote ip 只接受 localhost 或 *，不接受 IPv4 literal。
+    // worker 在该端口只提供 IPv4 模型桥，同时占住 IPv6 对应端口并拒绝请求。
     rules.push(`(allow network-outbound (remote ip "localhost:${port}"))`)
   }
 
@@ -330,20 +332,6 @@ export function buildSandboxedDshLaunchSpec(ctx, options = {}) {
     executable_paths: [nodeExecutable],
     loopback_port: options.loopback_port,
   })
-  const localProxy = options.loopback_port === undefined || options.loopback_port === null
-    ? null
-    : `http://127.0.0.1:${Number(options.loopback_port)}`
-  const proxyEnv = localProxy ? {
-    HTTP_PROXY: localProxy,
-    HTTPS_PROXY: localProxy,
-    http_proxy: localProxy,
-    https_proxy: localProxy,
-    ALL_PROXY: undefined,
-    all_proxy: undefined,
-    NO_PROXY: 'localhost,127.0.0.1,::1',
-    no_proxy: 'localhost,127.0.0.1,::1',
-  } : {}
-
   return {
     command: sandboxExec,
     args: ['-p', profile, nodeExecutable, entryPath, ...argv],
@@ -355,8 +343,6 @@ export function buildSandboxedDshLaunchSpec(ctx, options = {}) {
       TMPDIR: scratchPath,
       LANG: 'C',
       LC_ALL: 'C',
-      ...(typeof options.api_key === 'string' && options.api_key ? { DEEPSEEK_API_KEY: options.api_key } : {}),
-      ...proxyEnv,
     },
     profile,
   }

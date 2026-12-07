@@ -1,4 +1,6 @@
 import { createProviderRoutes } from '../../../../scripts/node-provider-routes.mjs'
+import { Duplex, PassThrough } from 'node:stream'
+import { createWorkerModelCarrier } from '../../src/node-provider-bridge-protocol.mjs'
 
 // 共享假服务（候选一 T-IMP-12：host.test.mjs 与统一编译器验收套件共用）
 // 与宿主 fs/subprocess/sandboxPolicy 服务同形；makeSubprocess 支持
@@ -9,6 +11,69 @@ export const HOME = '/Users/tester'
 export const DSH_HOME = HOME + '/.dsh'
 export const USER_DIR = DSH_HOME + '/visual-workflow/templates'
 export const SKILL_ROOT = DSH_HOME + '/skills'
+
+// 流及退出由假 SDK 消费，宿主的真实 worker 握手、准入和流通道仍被执行。
+function fakeModelProbe(payload) {
+  const toHost = new PassThrough(), toChild = new PassThrough(), stdout = new PassThrough()
+  const control = Duplex.from({ readable: toHost, writable: toChild })
+  const fakeSdk = createWorkerModelCarrier(Duplex.from({ readable: toChild, writable: toHost }))
+  let end
+  const done = new Promise(resolve => { end = resolve })
+  const terminate = () => { fakeSdk.close(); end({ exitCode: 1, signal: null }) }
+  const send = value => stdout.write(JSON.stringify(value) + '\n')
+  queueMicrotask(async () => {
+    send({ type: 'accepted' })
+    let text = '', tail
+    try {
+      for await (const _ of fakeSdk.call('resolve')) { /* SDK 先验证路由元数据 */ }
+      for await (const c of fakeSdk.call('stream', {
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'ping' }] }],
+        maxTokens: 16, ...payload.agentOptions,
+      })) {
+        if (c.type === 'text-delta') text += c.text
+        if (c.type === 'finish') tail = c.reason
+      }
+    } catch (error) { tail = { kind: 'error', failure: error.failure } }
+    send({ type: 'result', result: {
+      output: text ? [{ type: 'text', text }] : [],
+      stopReason: tail?.kind === 'stop' ? 'completed' : tail?.kind === 'max-tokens' ? 'max-tokens' : 'error',
+      code: tail?.failure?.code, diagnostic: tail?.failure?.message, failure: tail?.failure,
+    } })
+    stdout.end()
+    end({ exitCode: 0, signal: null })
+  })
+  return { stdout, control, done, terminate, waitForExit: async () => { await done; return true } }
+}
+
+export function asModelOnlyLlm(llm) {
+  return Object.assign(llm, {
+    async listConfigurableProviders() {
+      return (await llm.listProviders()).map(({ id: provider }) => ({ provider, settingsNs: 'llm-pi-ai' }))
+    },
+    async resolveModelInfo(provider, model) { return { provider, id: model, name: model } },
+    async prepareCall(config) { return { config, stream: opts => llm.stream(opts) } },
+  })
+}
+
+export function makeFixtureLlm() {
+  const providers = ['p', 'p1', 'p2', 'p3', 'pu', 'deepseek-official', 'kimi-coding', 'openai', 'demo-provider', 'test-provider']
+  return {
+    listProviders: () => providers.map(id => ({ id })),
+    listConfigurableProviders: () => providers.map(provider => ({ provider, settingsNs: 'llm-pi-ai' })),
+    async listModels(provider) {
+      // 固定清单路由未观测目录（按未知处理）；夹具私有路由目录含其绑定模型。
+      if (!providers.includes(provider)) return [{ id: provider + '-model', name: provider + '-model' }]
+      return provider === 'test-provider' ? [{ id: 'test-model' }] : []
+    },
+    async resolveModelInfo(provider, model) { return { provider, id: model, name: model } },
+    async prepareCall(config) {
+      return { config, async *stream() {
+        yield { type: 'text-delta', index: 0, text: 'pong' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      } }
+    },
+  }
+}
 
 // 假 fs：内存 Map（与宿主 fs 服务同形）
 export function makeFs(seed = {}) {
@@ -80,6 +145,10 @@ export function makeSubprocess({ failPattern = null, fs = null, compileScript = 
     spawn(spec) {
       calls.push(spec.argv)
       specs.push(spec)
+      if (spec.argv[1]?.endsWith('/node-provider-worker.mjs') && spec.stdio.stdin?.data) {
+        const payload = JSON.parse(spec.stdio.stdin.data)
+        if (payload.probeOnly === true) return fakeModelProbe(payload)
+      }
       if (spawnHandler) {
         const handled = spawnHandler(spec)
         if (handled) return {

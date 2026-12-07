@@ -119,14 +119,15 @@ function execute(run, args, ui) {
 
 function config(args, parent, roleDir) {
   const value = { roleDir: args.roleDir || roleDir, execution_session_id: parent.session && parent.session.id }
-  for (const key of ['runDir', 'baseBranch', 'issueRef', 'issueTitle', 'issueBody', 'issueComments', 'requirement', 'resource_kind', 'issuePath', 'specPath', 'technical_budget', 'retry_policy_overrides', 'run_baseline', 'env_store']) if (args[key] !== undefined && args[key] !== null && args[key] !== '') value[key] = args[key]
+  for (const key of ['runDir', 'baseBranch', 'issueRef', 'issueTitle', 'issueBody', 'issueComments', 'requirement', 'resource_kind', 'issuePath', 'specPath', 'technical_budget', 'retry_policy_overrides', 'run_baseline', 'env_store', 'multicaTaskId', 'multicaProfile', 'multicaWorkspaceId']) if (args[key] !== undefined && args[key] !== null && args[key] !== '') value[key] = args[key]
   for (const [key, alias] of [['run_baseline', 'runBaseline'], ['env_store', 'envStore']]) if (args[key] || args[alias]) value[key] = args[key] || args[alias]
   return JSON.parse(JSON.stringify(value))
 }
 
 // 与 WFM-81 的 isolation=unavailable 行互斥；这里只展示真正的“未开段、模型探针受阻”。
 function unstartedRuns(records) {
-  return Array.from(records).filter(r => !r.segments.length && r.lifecycle.state === 'BLOCKED' && r.lifecycle.reason && r.lifecycle.reason.code === 'PROBE_FAILED' && r.isolation_guarantee !== 'unavailable').map(r => ({
+  const visible = new Set(['PROBE_FAILED', 'PREFLIGHT_BLOCKED', 'PREFLIGHT_GATE_FAILED', 'LEGACY_MECHANICAL_SNAPSHOT'])
+  return Array.from(records).filter(r => !r.segments.length && r.lifecycle.state === 'BLOCKED' && visible.has(r.lifecycle.reason?.code) && r.isolation_guarantee !== 'unavailable').map(r => ({
     id: 'logical:' + r.logical_run_id, logical_run_id: r.logical_run_id, taskId: r.task_id,
     workflowId: r.template_id, name: r.title, status: 'BLOCKED', logical_state: 'BLOCKED',
     reason: r.lifecycle.reason.code, startedAt: r.created_at, segment: null, segment_count: 0, execution_not_started: true,
