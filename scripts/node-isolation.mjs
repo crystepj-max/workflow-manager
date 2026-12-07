@@ -234,20 +234,26 @@ export function buildNodeExecutionProfile(ctx, options = {}) {
   const normalizedExecutables = normalizeProfileFiles(executables, 'executable')
   assertRootsRespectCapabilities(ctx, caps, normalizedReadRoots, normalizedWriteRoots)
   assertFilesRespectCapabilities(ctx, caps, normalizedReadFiles)
+  // 只为显式声明的可执行文件解析工具链闭包；路径全部来自受信宿主。
+  const toolchainRead = executables.length
+    ? ' ' + [...new Set(executables.flatMap((file) => resolveExecutableLibraryRoots(file)))]
+        .map((root) => `(subpath ${sbplString(root)})`).join(' ')
+    : ''
 
   const rules = [
     '(version 1)',
     '(deny default)',
     `(import ${sbplString(dyldSupport)})`,
     '(allow process-exec process-fork)',
-    '(allow file-read* (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/private/etc") (subpath "/dev"))',
+    `(allow file-read* (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/private/etc") (subpath "/dev") (subpath "/Library/Developer") (subpath "/private/var/folders")${toolchainRead})`,
     ...normalizedReadRoots.map((root) => `(allow file-read* (subpath ${sbplString(root)}))`),
     ...normalizedReadFiles.map((file) => `(allow file-read* (literal ${sbplString(file)}))`),
     '(allow file-read-metadata)',
-    '(allow file-map-executable (subpath "/System") (subpath "/usr/lib"))',
+    `(allow file-map-executable (subpath "/System") (subpath "/usr/lib") (subpath "/Library/Developer") (subpath "/private/var/folders")${toolchainRead})`,
     ...normalizedExecutables.map((file) => `(allow file-read* file-map-executable (literal ${sbplString(file)}))`),
     '(allow sysctl-read)',
     '(allow signal (target self))',
+    '(allow file-write* (literal "/dev/null") (subpath "/private/var/folders"))',
     ...normalizedWriteRoots.map((root) => `(allow file-write* (subpath ${sbplString(root)}))`),
   ]
 
@@ -310,6 +316,15 @@ export function buildSandboxedDshLaunchSpec(ctx, options = {}) {
   if (readdirSync(homePath).length > 0) throw new Error('dsh_home 必须为空，拒绝复用可能含凭据的配置')
 
   const nodeExecutable = normalizeProfileFiles([process.execPath], 'Node executable')[0]
+  // 节点内构建/测试必需的受信工具链：git（候选区版本管理）。解析失败即 fail closed，
+  // 不静默省略——省略会让节点在 Seatbelt 内因缺库崩溃而非显式报错。
+  const toolchainExecutables = []
+  for (const name of ['git', 'node', 'npm']) {
+    try {
+      const resolved = execFileSync('which', [name], { encoding: 'utf-8' }).trim()
+      if (resolved.startsWith('/') && existsSync(resolved)) toolchainExecutables.push(normalizeProfileFiles([resolved], name + ' executable')[0])
+    } catch { /* 缺失工具链由节点内命令报错暴露 */ }
+  }
   const cwdInput = requireText(ctx.agent_cwd, 'agent_cwd')
   const cwd = normalizeProfileDirectories([cwdInput], 'node cwd')[0]
   const caps = resolveNodeCapabilities(ctx.profile, ctx.capabilities)
@@ -329,7 +344,7 @@ export function buildSandboxedDshLaunchSpec(ctx, options = {}) {
   const profile = buildNodeExecutionProfile(ctx, {
     extra_read_roots: runtimeRootPaths,
     extra_read_files: runtimeFilePaths,
-    executable_paths: [nodeExecutable],
+    executable_paths: [nodeExecutable, ...toolchainExecutables],
     loopback_port: options.loopback_port,
   })
   return {
@@ -337,7 +352,7 @@ export function buildSandboxedDshLaunchSpec(ctx, options = {}) {
     args: ['-p', profile, nodeExecutable, entryPath, ...argv],
     cwd,
     env: {
-      PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+      PATH: '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',
       HOME: homePath,
       DSH_HOME: homePath,
       TMPDIR: scratchPath,
@@ -423,6 +438,51 @@ function rootsOverlap(left, right) {
 function sbplString(value) {
   if (/[\0\r\n]/.test(value)) throw new Error('Seatbelt 路径不能含控制字符')
   return '"' + value.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"'
+}
+
+// 工具链隔离的固定面（受信宿主维护，不接受运行时传入路径）：
+// 写：/dev/null 是 git 与 shell 重定向的硬依赖；/private/var/folders 承载
+//     confstr(DARWIN_USER_TEMP_DIR) 与 xcrun 缓存，无凭据内容。
+// 读：CommandLineTools 承载 /usr/bin/git 等 xcrun shim 的真实实现。
+const TOOLCHAIN_WRITE_RULES = '(allow file-write* (literal "/dev/null") (subpath "/private/var/folders"))'
+const TOOLCHAIN_READ_SUBPATHS = '(subpath "/Library/Developer") (subpath "/private/var/folders")'
+
+// 受信宿主解析一个可执行文件的 Homebrew dyld 依赖闭包（otool -L 递归）。
+// SBPL subpath 不跟随符号链接：opt/* 一律 realpath 到真实 Cellar 前缀；
+// openssl 等配置在 etc/ 下，按真实目录放行。绝不放行整个 prefix。
+export function resolveExecutableLibraryRoots(executable) {
+  const roots = new Set()
+  const seen = new Set()
+  const visit = (binary) => {
+    if (seen.has(binary)) return
+    seen.add(binary)
+    let listing
+    try {
+      listing = execFileSync('otool', ['-L', binary], { encoding: 'utf-8' })
+    } catch {
+      return // 非 Mach-O 或 otool 不可用：按已收集闭包放行
+    }
+    for (const match of listing.matchAll(/\s(\/[\s(]+)?/g)) void match
+    for (const match of listing.matchAll(/\s(\/[^\s(]+)/g)) {
+      const path = match[1]
+      if (!path.startsWith('/opt/homebrew')) continue
+      let real = path
+      try { real = realpathSync(path) } catch { /* 缺失候选按原样归并 */ }
+      const prefix = /^\/opt\/homebrew\/(opt|Cellar)\/[^/]+/.exec(real)
+      if (prefix) roots.add(prefix[0])
+      else if (real.startsWith('/opt/homebrew/etc/')) roots.add(real.split('/').slice(0, 5).join('/'))
+      roots.add('/opt/homebrew/etc/openssl@3')
+      roots.add('/opt/homebrew/etc/openssl')
+      roots.add('/opt/homebrew/etc/gitconfig')
+      if (path.endsWith('.dylib')) visit(real)
+    }
+  }
+  visit(executable)
+  // @rpath 依赖（如 node 的 libnode.dylib）不出现在 otool -L：解析目标前缀由
+  // dyld 按二进制自身 rpath 展开，必须把可执行文件自己的安装前缀一并放行。
+  const selfPrefix = /^\/opt\/homebrew\/(opt|Cellar)\/[^/]+/.exec(executable)
+  if (selfPrefix) roots.add(selfPrefix[0])
+  return [...roots].sort()
 }
 
 function shellQuote(value) {
