@@ -14,8 +14,10 @@
 | `dsh/roles/*.md` | 角色提示词（12 个正式内置角色；用户自建的自定义角色也放这里） |
 | `dsh/roles/builtin-roles.json` | 正式内置角色清单事实源（id / name / summary / definition / builtin / readonly） |
 | `dsh/skills/requirements-analysis/` | workflow-manager 维护的 requirements-analysis 技能真源（SKILL.md + evals/ + references/） |
+| `dsh/skills/workflow-authoring/` | workflow-manager 维护的对话式工作流与角色构建技能真源（SKILL.md + references/blueprint-contract.md） |
 | `dsh/skills/execution-plan/` | execution-plan 历史副本；当前维护源在 dev-flow 项目级 Skill |
 | `dsh/install-requirements-analysis.sh` | requirements-analysis 真源 → 用户级技能目录分发脚本 |
+| `dsh/install-workflow-authoring.sh` | workflow-authoring 真源 → 用户级 DSH 技能目录分发脚本（默认 `~/.dsh/skills/workflow-authoring/`，并向已存在的 `~/.agents/skills/` 建同源软链） |
 | `dsh/install-execution-plan.sh` | 旧分发入口保护脚本；不安装 execution-plan |
 
 ## 角色库
@@ -52,6 +54,7 @@ workflow-manager 中保留的同名文件只供历史追溯，不参与分发。
 | Skill | 维护来源 | 分发方式 | 生效位置 |
 |------|----------------|----------|------------|
 | requirements-analysis | workflow-manager：`dsh/skills/requirements-analysis/` | `dsh/install-requirements-analysis.sh` | 用户级 `~/.agents/skills/requirements-analysis/` |
+| workflow-authoring | workflow-manager：`dsh/skills/workflow-authoring/` | `dsh/install-workflow-authoring.sh` | 用户级 `~/.dsh/skills/workflow-authoring/`（默认同源软链至 `~/.agents/skills/workflow-authoring/`） |
 | execution-plan | dev-flow：`.agents/skills/execution-plan/` | 随 dev-flow 项目加载 | dev-flow 项目会话 |
 
 **requirements-analysis 的本地分发流程：**
