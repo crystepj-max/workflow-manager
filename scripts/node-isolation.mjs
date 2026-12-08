@@ -242,7 +242,6 @@ export function buildNodeExecutionProfile(ctx, options = {}) {
   const tempRoot = resolveDarwinUserTempRoot()
   const tempException = toolchainExceptionRules(ctx, caps, normalizedReadRoots, normalizedWriteRoots, tempRoot)
   const tempRead = tempException.tempRead ? ' ' + tempException.tempRead : ''
-  const cacheRead = tempException.cacheRead ? ' ' + tempException.cacheRead : ''
   const tempDeny = tempException.deny ? ' ' + tempException.deny : ''
 
   const rules = [
@@ -250,7 +249,7 @@ export function buildNodeExecutionProfile(ctx, options = {}) {
     '(deny default)',
     `(import ${sbplString(dyldSupport)})`,
     '(allow process-exec process-fork)',
-    `(allow file-read* (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/private/etc") (subpath "/dev") (subpath "/Library/Developer")${tempRead}${cacheRead}${toolchainRead})`,
+    `(allow file-read* (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/private/etc") (subpath "/dev") (subpath "/Library/Developer")${tempRead}${toolchainRead})`,
     ...normalizedReadRoots.map((root) => `(allow file-read* (subpath ${sbplString(root)}))`),
     ...normalizedReadFiles.map((file) => `(allow file-read* (literal ${sbplString(file)}))`),
     '(allow file-read-metadata)',
@@ -259,7 +258,6 @@ export function buildNodeExecutionProfile(ctx, options = {}) {
     '(allow sysctl-read)',
     '(allow signal (target self))',
     '(allow file-write* (literal "/dev/null"))',
-    ...(tempException.tempWrite ? [`(allow file-write* ${tempException.tempWrite})`] : []),
     ...normalizedWriteRoots.map((root) => `(allow file-write* (subpath ${sbplString(root)}))`),
     ...(tempDeny ? [tempDeny.trim()] : []),
   ]
@@ -483,14 +481,15 @@ function buildTempSubpaths(tempRoot) {
 // 覆盖层/只读 extra root），以 deny 显式收窄（SBPL deny 优先于 allow）。
 function toolchainExceptionRules(ctx, caps, normalizedReadRoots, normalizedWriteRoots, tempRoot) {
   if (!tempRoot) return { allow: '', deny: '' }
-  // 例外路径与节点授权矩阵的同一套核对：
-  //  - 写面收窄到用户 temp 的功能子目录 T/（工具缓存、mkdtemp 临时文件）；
-  //    xcrun/git 的缓存目录 C/ 只读（缓存失效仅性能损失，不越权）。
-  //  - 同树内「不在本节点写根覆盖下」的只读区（候选/证据/覆盖层/只读 extra
-  //    root，以及同树内其他进程/节点的临时数据目录不可枚举，靠 deny 兜底
-  //    已知区）逐区 deny file-write*，deny 优先于 allow。
-  const writeTempDir = tempRoot + '/T'
-  const cacheTempDir = tempRoot + '/C'
+  // 例外路径与节点授权矩阵的同一套核对（R3 收口）：
+  //  - 写：var/folders 完全不放行。临时写入由 TMPDIR 承载（launch spec 已指向
+  //    节点专属 scratch，遵循 TMPDIR 的工具自然落在 scratch 内）。xcrun shim 的
+  //    系统级缓存路径由 confstr 固定返回、不接受参数改写：缓存写失败是已知性能
+  //    损失（缓存重建），功能不受影响，stderr 会重复出现 xcrun 缓存告警。
+  //  - 读：保留用户 temp 子树只读——getconf/confstr 解析与 xcrun 读缓存所需；
+  //    同用户可读是 macOS 既有边界，非本策略新增。
+  //  - 同树内只读区（候选/证据/覆盖层/只读 extra root）仍逐区 deny file-write*，
+  //    作为纵深防御；deny 优先于 allow。本节点写根不生成 deny。
   const coveredByWriteRoots = (zone) => normalizedWriteRoots.some((w) => isUnder(zone, w))
   const readOnlyZones = []
   const zoneOf = (zonePath, writable) => {
@@ -505,12 +504,10 @@ function toolchainExceptionRules(ctx, caps, normalizedReadRoots, normalizedWrite
   zoneOf(ctx.test_overlay_path, caps.test_overlay?.write)
   zoneOf(ctx.artifact_input_path, false)
   for (const root of normalizedReadRoots) zoneOf(root, coveredByWriteRoots(root))
-  // 别名对（/var ↔ /private/var）用于读面；写面只挂 T/ 子目录（含别名）。
+  // 别名对（/var ↔ /private/var）仅用于读面。
   const tempRead = buildTempSubpaths(tempRoot)
-  const tempWrite = buildTempSubpaths(writeTempDir)
-  const cacheRead = buildTempSubpaths(cacheTempDir)
   const deny = [...new Set(readOnlyZones)].map((zone) => `(deny file-write* (subpath ${sbplString(zone)}))`).join(' ')
-  return { tempRead, cacheRead, tempWrite, deny }
+  return { tempRead, deny }
 }
 
 // 受信宿主解析一个可执行文件的 Homebrew dyld 依赖闭包（otool -L 递归）。

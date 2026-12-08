@@ -632,15 +632,23 @@ test('A1 工具链 temp 例外：写面收窄 T/、同树只读区 deny、本节
     executable_paths: [process.execPath],
     extra_read_roots: [readOnlyInTemp],
   })
-  // 不放行共享全树；读面=用户子树（含别名），map 面不含 temp，写面=仅 T/ 子目录
+  // 不放行共享全树；读面=用户子树（含别名，只读），写面=零（临时写入由 TMPDIR
+  // 指向节点 scratch 承载；xcrun 系统级缓存写失败为已知性能损失）
   assert.doesNotMatch(profile, /\(subpath "\/private\/var\/folders"\)/, '不得放行 var/folders 全树')
   assert.doesNotMatch(profile, /\(subpath "\/var\/folders"\)/, '不得放行 /var/folders 全树')
   const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const alias = tempRoot.replace(/^\/private\//, '/')
-  assert.match(profile, new RegExp('\\(allow file-read\\* [^)]*' + esc(tempRoot)), '读面放行用户子树')
+  // 提取完整 allow file-read* 规则行（[^)]* 会在第一个 subpath 的右括号处截断），再核对其中的精确 subpath
+  const readRule = profile.split('\n').find((line) => line.startsWith('(allow file-read*'))
+  assert.ok(readRule, '存在 file-read* 规则')
+  assert.match(readRule, new RegExp('\\(subpath "' + esc(tempRoot) + '"\\)'), '读规则包含用户 temp 子树精确 subpath')
+  assert.match(readRule, new RegExp('\\(subpath "' + esc(alias) + '"\\)'), '读规则包含 /var 别名 subpath')
   assert.match(profile, new RegExp(esc(alias)), 'getconf 的 /var 形态别名需一并放行')
-  assert.match(profile, new RegExp('\\(allow file-write\\* [^)]*' + esc(join(tempRoot, 'T')) ), '写面收窄到 T/ 子目录')
-  assert.doesNotMatch(profile, new RegExp('\\(allow file-write\\* \\(subpath "' + esc(tempRoot) + '"\\)\\)'), '不得对整个用户子树开放写')
+  // var/folders 零例外写放行：用户子树前缀（含别名）不得出现在任何 file-write
+  // allow 中。节点自身写根（evidence/workers 等 realpath 落在 temp 树内）来自
+  // writable_roots 矩阵授权，属合法例外，不在此断言范围。
+  assert.doesNotMatch(profile, new RegExp('\\(allow file-write\\* [^)]*' + esc(tempRoot + '"')), '用户 temp 子树不得有任何例外写放行')
+  assert.doesNotMatch(profile, new RegExp('\\(allow file-write\\* [^)]*' + esc(alias + '"')), 'temp 子树别名不得有任何例外写放行')
   // 同树只读 extra root 必须有显式 deny 写收窄
   assert.match(profile, new RegExp('\\(deny file-write\\* \\(subpath "' + esc(readOnlyInTempReal) + '"\\)\\)'), '同树只读区必须 deny 写')
   // 本节点写根（source/evidence/workers 同在 temp 树内）不得被 deny 误伤
