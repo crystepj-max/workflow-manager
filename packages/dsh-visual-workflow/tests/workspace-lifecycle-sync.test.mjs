@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 
 import { loadHost } from './helpers/load-host.mjs'
-import { REPO, DSH_HOME, makeFs, makeIsolatedSubprocess, sandboxPolicy, USER_DIR, SKILL_ROOT } from './helpers/fake-services.mjs'
+import { REPO, DSH_HOME, asModelOnlyLlm, makeFs, makeIsolatedSubprocess, sandboxPolicy, USER_DIR, SKILL_ROOT } from './helpers/fake-services.mjs'
 
 const require = createRequire(import.meta.url)
 const here = dirname(fileURLToPath(import.meta.url))
@@ -327,19 +327,22 @@ test('WFM-654 续跑探针失败进入 BLOCKED：已有 workspace 同步推进�
   const eng = makeEngine()
   const registry = makeStatefulWorkspaceRegistry()
   let failProbe = false
-  const fakeLlm = {
-    async listModels() {
-      return [{ provider: 'p1', id: 'm1' }]
+  const fakeLlm = asModelOnlyLlm({
+    listProviders() {
+      return [{ id: 'p1', name: 'p1' }]
+    },
+    async listModels(id) {
+      return id === 'p1' ? [{ id: 'm1', name: 'm1' }] : []
     },
     async *stream() {
       if (failProbe) {
-        yield { type: 'error', error: { code: 'insufficient_quota', message: 'quota exceeded' } }
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'insufficient_quota', message: 'quota exceeded' } } }
         return
       }
-      yield { type: 'text-delta', text: 'ok' }
-      yield { type: 'finish', finishReason: 'stop' }
+      yield { type: 'text-delta', index: 0, text: 'ok' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
     },
-  }
+  })
   const { events, definedTools, fs } = setupEnv({ eng, registry, extra: { llm: fakeLlm } })
   const wfRun = definedTools.find((t) => t.name === 'wf_run')
 

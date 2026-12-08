@@ -120,6 +120,7 @@ function logicalRunPayload(rec) {
     last_engine_error: rec.last_engine_error || null,
     pause_state: rec.pause_state || null,
     pause_resume: rec.pause_resume || null,
+    ...(rec.construction_preflight ? { construction_preflight: rec.construction_preflight } : {}),
     // LOC-027：活动评价基线引用与历史版本（不可变副本审计链）
     evaluation_baseline: rec.evaluation_baseline || null,
     evaluation_baselines: rec.evaluation_baselines || [],
