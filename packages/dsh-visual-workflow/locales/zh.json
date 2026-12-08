@@ -455,6 +455,7 @@
   "rdWsRetry": "重试读取",
   "rdWsUnknown": "未知 / 不可用",
   "rdWsStaleNote": "读取失败时显示未知状态，不把过时缓存当作当前事实。",
+  "rdWsSyncError": "工作区状态同步异常（已保留权威/既有记录）：{err}",
   "rdActivityTitle": "活动记录",
   "rdActivityGuidance": "指导",
   "rdActivityControl": "控制事件",
