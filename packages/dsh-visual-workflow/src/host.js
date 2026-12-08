@@ -39,11 +39,7 @@ return {
       if (value === null || value === undefined) return value
       return typeof structuredClone === 'function' ? structuredClone(value) : JSON.parse(JSON.stringify(value))
     }
-    // 磁盘回载字段守卫（LOC-029 顺带收敛 hydrate 三元链）：类型不符取默认值
-    const asStr = (v, d) => (typeof v === 'string' ? v : d)
-    const asNum = (v, d) => (typeof v === 'number' ? v : d)
     const asObj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : null)
-    const asArr = (v, f) => (Array.isArray(v) ? v.filter(f || ((x) => x && typeof x === 'object')) : [])
     const NODE_ISOLATED_PROVIDER = 'vwf-node-isolated'
     const subagents = ctx.get('subagents')
     if (subagents && subagents.registerProvider) {
@@ -416,6 +412,25 @@ return {
       }
       return out
     }
+    // ── LOC-014 模型覆盖层 ────────────────────────────────────────────────────
+    // 覆盖只作用于 bindings.models 的 provider/model；键语义与 #79 model_overrides
+    // 对齐：节点 id 精确覆盖优先，"$default" 兜底未显式覆盖的节点（单一来源常量）。
+    const MODEL_OVERRIDE_DEFAULT_KEY = '$default'
+    // 覆盖清洗：剔除非法键值（非对象 / 缺 provider 或 model）；无效节点键在合成时忽略。
+    // 键禁路径分隔符与 '..'（防覆盖文件出现怪键；id 侧另有 safeTemplateId 双重防线）
+    function sanitizeOverride(ov, partial) {
+      const out = {}
+      for (const k of Object.keys(ov || {})) {
+        if (!safeTemplateId(k)) continue
+        const v = ov[k]
+        if (!v || typeof v !== 'object' || Array.isArray(v)) continue
+        const provider = typeof v.provider === 'string' ? v.provider.trim() : ''
+        const model = typeof v.model === 'string' ? v.model.trim() : ''
+        if (partial ? (!provider && !model) : (!provider || !model)) continue
+        out[k] = partial ? { ...(provider ? { provider } : {}), ...(model ? { model } : {}) } : { provider, model }
+      }
+      return out
+    }
     // 模板 id 字符集白名单（RPC 三端点共用）：禁路径分隔符 / '..'（防 model-overrides/<id>.json 拼接穿越）
     function safeTemplateId(id) {
       return typeof id === 'string' && id !== '' && !id.includes('/') && !id.includes('\\') && !id.includes('..') && /^[A-Za-z0-9._$-]+$/.test(id)
@@ -631,7 +646,7 @@ return {
       return {
         id: String(id), meta: { name: '', description: '' }, status: 'running', phase: '', logs: [], agents: [], formalRecords: [],
         taskId: '', workflowId: '', startedAt: Date.now(), supersededBy: '',
-        decision_id: '', reason: '', decision_package: null, control_event: null, blocked_edge: null, results: null, history: null, technical_budget: null,
+        decision_id: '', reason: '', decision_package: null, control_event: null, blocked_edge: null, results: null, history: null, technical_budget: null, recovery_seed: null,
         error_detail: '',
         isolation_guarantee: 'unknown', isolation_probe: null,
         node: '', round: null, budgetUsed: null, maxRounds: null, decisionSeq: null, updatedAt: 0,
@@ -648,6 +663,11 @@ return {
       for (const k of HD_NUMBER_KEYS) if (typeof val[k] === 'number') rec[k] = val[k]
       for (const k of HD_OBJECT_KEYS) if (val[k] && typeof val[k] === 'object') rec[k] = val[k]
       if (Array.isArray(val.history)) rec.history = val.history
+      const tv = rec.status === 'BLOCKED' && val.termination
+      if (tv && typeof tv.reason_code === 'string' && tv.reason_code) {
+        rec.reason = tv.reason_code
+        if (typeof tv.resume_node === 'string' && tv.resume_node) rec.node = tv.resume_node
+      }
     }
     const summary = (rec) => ({ id: rec.id, name: rec.meta.name, status: rec.status, phase: rec.phase, taskId: rec.taskId, workflowId: rec.workflowId, startedAt: rec.startedAt, supersededBy: rec.supersededBy, decision_id: rec.decision_id, reason: rec.reason, node: rec.node || '' })
 
@@ -980,53 +1000,24 @@ return {
     }
     // 队列实现收敛于 logicalStore（LOC-004）；保留原函数名作为薄委托，11 个调用点零改动
     function requestLogicalPersist(id) { logicalStore.persist(id) }
-    function hydrateLogicalRunFromDisk(data) {
-      if (!data || typeof data !== 'object') return false
-      const id = typeof data.logical_run_id === 'string' && data.logical_run_id ? data.logical_run_id : null
-      if (!id || logicalRuns.has(id)) return false
-      const lc = data.lifecycle && LIFECYCLE_STATES.indexOf(data.lifecycle.state) >= 0
-        ? { state: data.lifecycle.state, reason: data.lifecycle.reason || null }
-        : { state: 'FAILED', reason: logicalReason('RECORD_CORRUPTED', 'lifecycle 缺失或非法') }
-      const rec = {
-        logical_run_id: id,
-        isolation_guarantee: asStr(data.isolation_guarantee, 'unknown'),
-        isolation_probe: asObj(data.isolation_probe),
-        node_isolation: asObj(data.node_isolation) || {},
-        isolation_history: asArr(data.isolation_history),
-        schema: asNum(data.schema, LOGICAL_RUN_SCHEMA),
-        task_id: asStr(data.task_id, ''),
-        template_id: asStr(data.template_id, ''),
-        title: asStr(data.title, ''),
-        derived_from: asStr(data.derived_from, null),
-        created_at: asNum(data.created_at, null),
-        updated_at: asNum(data.updated_at, null),
-        lifecycle: lc,
-        terminal: data.terminal === true || LIFECYCLE_TERMINAL.indexOf(lc.state) >= 0,
-        completion: asObj(data.completion),
-        segments: asArr(data.segments, (s) => s && typeof s === 'object' && typeof s.run_id === 'string' && s.run_id),
-        snapshots: asArr(data.snapshots),
-        node_attempts: asArr(data.node_attempts),
-        business_outcomes: asObj(data.business_outcomes) || {},
-        artifact_manifests: asObj(data.artifact_manifests) || {},
-        guidance: asArr(data.guidance),
-        control_events: asArr(data.control_events),
-        baseline_revisions: asArr(data.baseline_revisions),
-        baseline_applied_upto: Number(data.baseline_applied_upto) || 0,
-        last_engine_error: asStr(data.last_engine_error, null),
-        pause_state: asObj(data.pause_state),
-        pause_resume: asObj(data.pause_resume),
-        construction_preflight: asObj(data.construction_preflight),
-        evaluation_baseline: asObj(data.evaluation_baseline),
-        evaluation_baselines: Array.isArray(data.evaluation_baselines) ? data.evaluation_baselines.filter((r) => r && typeof r === 'object') : [],
-        formal_records: asObj(data.formal_records),
-        workspace: asObj(data.workspace),
-        human_decisions: Array.isArray(data.human_decisions) ? data.human_decisions.filter((d) => d && typeof d === 'object') : [],
-        consumed_decisions: asObj(data.consumed_decisions) || {},
-        human_waits: Array.isArray(data.human_waits) ? data.human_waits.filter((w) => w && typeof w === 'object') : [],
-      }
-      logicalRuns.set(id, rec)
-      for (const s of rec.segments) if (s.run_id) logicalRunByEngineRun.set(s.run_id, id)
+    async function hydrateLogicalRunFromDisk(data, proj) {
+      const rec = (proj || await loadDist('dashboard-projection.cjs')).logicalRunFromDisk(data)
+      if (!rec || logicalRuns.has(rec.logical_run_id)) return false
+      logicalRuns.set(rec.logical_run_id, rec)
+      for (const s of rec.segments) if (s.run_id) logicalRunByEngineRun.set(s.run_id, rec.logical_run_id)
       return true
+    }
+    async function loadLogicalRunById(id) {
+      let rec = logicalRuns.get(id)
+      if (rec) return rec
+      const d = fs === undefined ? null : await homeDirs()
+      if (d) {
+        try {
+          await hydrateLogicalRunFromDisk(JSON.parse(await fs.readText(await fs.resolve(d.logicalRunsDir + '/' + logicalStore.fileOf(id)))))
+        } catch (e) { /* 不存在或损坏：按缺失返回 */ }
+        rec = logicalRuns.get(id)
+      }
+      return rec || null
     }
     async function loadLogicalRuns() {
       const list = await logicalStore.loadEntries()
@@ -1040,7 +1031,8 @@ return {
         } catch (e) { log('跳过损坏的逻辑运行摘要：' + name + '（' + errMsg(e) + '）') }
       }
       loaded.sort((a, b) => ((a.created_at || 0) - (b.created_at || 0)))
-      for (const data of loaded) hydrateLogicalRunFromDisk(data)
+      const proj = loaded.length ? await loadDist('dashboard-projection.cjs') : null
+      for (const data of loaded) await hydrateLogicalRunFromDisk(data, proj)
     }
     const logicalRunsHydration = loadLogicalRuns().catch((e) => log('逻辑运行摘要回载失败：' + errMsg(e)))
 
@@ -1258,25 +1250,24 @@ return {
     // 段收尾闸门：等待本段全部冻结结果。失败（缺失/不可读/摘要不符）→ 结构化 BLOCKED；
     // 成功且段被中止 → 从检查点注入已核验引用自动恢复（返回恢复段结果）。非取消段
     // （无中止能力/竞速）只入档已核验引用，本段不再恢复。
+    async function settleBaselineFreeze(lr, ebc) {
+      if (!ebc || !ebc.pending.size) return null
+      const p = ebc.pending.get(Math.max(...ebc.pending.keys()))
+      const f = await p.promise.catch((err) => ({ ok: false, code: 'FREEZE_FAILED', error: errMsg(err) }))
+      ebc.pending.clear()
+      const out = ebc.kernel.settleFreezeOf(f, p.req, ebc.decl.producerNode, ebc.taskId)
+      if (out.ref) { lr.evaluation_baseline = out.ref; lr.evaluation_baselines = (lr.evaluation_baselines || []).concat([out.ref]) }
+      controlEvent(lr, out.event, out.payload)
+      requestLogicalPersist(lr.logical_run_id)
+      return out
+    }
     async function runBaselineGate(env) {
       const { logicalRec, engineRunId, result, dsl, execScript, meta, scriptArgs, parent, segCtl, taskId, ws, wsIdentity, engine: gateEngine } = env
       const ebc = ebRuns.get(String(engineRunId || ''))
-      if (!ebc || !ebc.pending.size) return null
-      const versions = [...ebc.pending.keys()].sort((a, b) => a - b)
-      const version = versions[versions.length - 1]
-      const pending = ebc.pending.get(version)
-      const frozen = await pending.promise
-      const block = ebc.kernel.gateBlockOf(frozen, pending.req, ebc.decl.producerNode)
-      if (block) {
-        controlEvent(logicalRec, block.event, { version: version, code: String((frozen && frozen.code) || 'FREEZE_FAILED'), error: String((frozen && frozen.error) || ''), claimed: pending.req.claimed_digest, actual: frozen && frozen.digest !== undefined ? String(frozen.digest) : null })
-        requestLogicalPersist(logicalRec.logical_run_id)
-        return { handled: true, blocked: true, version: version, code: block.code, message: block.message, recovery_hint: block.recovery_hint }
-      }
-      const ref = ebc.kernel.baselineRefOf(frozen, pending.req, ebc.taskId)
-      logicalRec.evaluation_baseline = ref
-      logicalRec.evaluation_baselines = (logicalRec.evaluation_baselines || []).concat([ref])
-      controlEvent(logicalRec, 'evaluation_baseline_frozen', { version: version, digest: ref.digest, artifact_path: ref.artifact_path })
-      requestLogicalPersist(logicalRec.logical_run_id)
+      const settled = await settleBaselineFreeze(logicalRec, ebc)
+      if (!settled) return null
+      if (settled.block) return settled.block
+      const { version, ref } = settled
       if (!result || result.stopReason !== 'cancelled') return { handled: true, blocked: false, resumed: false }
       // 段被中止：从检查点重建现场，注入已核验基线引用自动恢复
       const ck = extractCheckpoint(runs.get(String(engineRunId)))
@@ -1298,7 +1289,7 @@ return {
           && logicalRec.snapshots[0].workflow && logicalRec.snapshots[0].workflow.dsl
         resumed = await startIsolatedSegment(gateEngine, resumeReq, wsIdentity, frozenDsl || dsl, scriptArgs.model_overrides, ws)
       } catch (e) {
-        return { handled: true, blocked: true, version: version, code: 'EVALUATION_BASELINE_RESUME_START_FAILED', message: '评价基线恢复段安全启动失败：' + errMsg(e) }
+        return { handled: true, blocked: true, version, code: 'EVALUATION_BASELINE_RESUME_START_FAILED', message: '评价基线恢复段安全启动失败：' + errMsg(e), resume_node: ck.entry, recovery_seed: (await uiResume()).seedFromCheckpoint(ck), target_run_id: String(engineRunId) }
       }
       const resumedId = String(resumed.id)
       const resumedRec = ensureRun(resumedId)
@@ -1315,10 +1306,17 @@ return {
       let resumedResult
       try { resumedResult = await resumed.result } catch (e) {
         segmentCtrls.delete(resumedId)
+        live.delete(resumedId)
+        endLogicalSegment(logicalRec, String(engineRunId), 'CANCELLED_BASELINE_FREEZE')
         endLogicalSegment(logicalRec, resumedId, 'ENGINE_ERROR')
-        logicalSetState(logicalRec, 'FAILED', logicalReason('ENGINE_ERROR', errMsg(e)))
+        const rSettled = await settleBaselineFreeze(logicalRec, ebRuns.get(resumedId))
+        ebRuns.delete(resumedId)
         requestLogicalPersist(logicalRec.logical_run_id)
-        return { handled: true, blocked: true, version: version, code: 'EVALUATION_BASELINE_RESUME_FAILED', message: '评价基线恢复段引擎失败：' + errMsg(e) }
+        return ebc.kernel.resumeFailureOf({
+          decl: ebc.decl, settled: rSettled, activeRef: ref,
+          resumedCk: extractCheckpoint(runs.get(resumedId)), fallbackCk: ck,
+          errMessage: errMsg(e), targetRunId: resumedId, seedFromCheckpoint: (await uiResume()).seedFromCheckpoint,
+        })
       }
       segmentCtrls.delete(resumedId)
       endLogicalSegment(logicalRec, String(engineRunId), 'CANCELLED_BASELINE_FREEZE')
@@ -1549,16 +1547,12 @@ return {
       if (m === null || s === null || c === null) return 'foreign'
       return (await kernel()).inspectSkillMeta(m, id)
     }
-    const cliResultOk = (r) => {
+    // 生成器 CLI 结果统一解析：进程成功且 stdout JSON ok:true 才算成功
+    const cliOk = (r) => {
       if (!r || !r.ok) return { ok: false, err: (r && r.detail) || '子进程执行失败' }
-      const s = String(r.stdout || '').trim()
-      if (s.startsWith('{')) {
-        try {
-          const p = JSON.parse(s)
-          if (p && p.ok === false) return { ok: false, err: p.error || s }
-        } catch (e) {}
-      }
-      return { ok: true }
+      let p
+      try { p = JSON.parse(String(r.stdout || '').trim()) } catch (e) { p = null }
+      return (p && p.ok === true) ? { ok: true, p: p } : { ok: false, err: (p && p.error) || '结果不可解析' }
     }
     registerRpc('vwf.workflows.list', () => listWorkflows())
     registerRpc('vwf.workflows.save', async (a) => {
@@ -1600,7 +1594,7 @@ return {
           const rbRaw = skillBackup
             ? await runNode([GENERATOR, 'restore-user', skillDir, id, skillBackup], { graceMs: 30000 })
             : await runNode([GENERATOR, 'remove-user', skillDir, id], { graceMs: 30000 })
-          const rb = cliResultOk(rbRaw)
+          const rb = cliOk(rbRaw)
           let tplOk = (await readTextIfExists(file)) === prevText
           let tplErr = ''
           if (!tplOk) {
@@ -1642,40 +1636,34 @@ return {
       if (prevText === null) return fail('用户模板不存在：' + id, '$.id')
       const skillDir = d.skillRoot + '/' + id
       const own = await inspectSkillDir(skillDir, id)
-      // A8：受管技能的摘除/恢复/清理全部经生成器完成「完整目录」两阶段协议。
-      // 生成器不可用时必须在任何写入之前拒绝——否则会出现「技能已永久删除、模板仍在且无从恢复」。
+      // A8：生成器不可用时必须在任何写入前拒绝（否则技能已删、模板仍在且无从恢复）
       if (own === 'managed' && !GENERATOR) {
         return fail('技能生成器不可用：无法安全删除受管技能 ' + id + '（模板保持原样）。请修复插件安装后重试。', '$.id')
       }
-      // A7：受管技能先原子摘下到同父隔离目录（内容完整），模板删除成功后再清理隔离目录。
-      // 任一步失败都以「完整」目录为恢复源，绝不让已部分清理的残件回到正式路径。
+      // A7：先原子摘下完整技能到隔离目录，模板删除后再清理；残件绝不回正式路径
       const trashDir = d.skillRoot + '/.' + id + '.rm-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
       let detached = false
       if (own === 'managed') {
         const detRaw = await runNode([GENERATOR, 'detach-user', skillDir, id, '--to', trashDir], { graceMs: 30000 })
-        const det = cliResultOk(detRaw)
-        if (!det.ok) return fail('受管技能摘除失败（模板未改动）：' + det.err)
-        // 只有明确回报 detached:true 才认为已摘下；输出不可解析按失败处理，不做乐观假设
-        let detJson = null
-        try { detJson = JSON.parse(String((detRaw && detRaw.stdout) || '').trim()) } catch (e) { detJson = null }
-        if (!detJson || detJson.ok !== true) return fail('受管技能摘除结果不可解析（模板未改动）：' + String((detRaw && detRaw.stdout) || '').slice(0, 200))
-        detached = detJson.detached === true
+        const det = cliOk(detRaw)
+        if (!det.ok) return fail('技能摘除失败（模板未改动）：' + det.err)
+        detached = det.p.detached === true
       }
       const r = await rm(file)
       if (!r.ok) {
         const parts = ['模板删除失败=' + (r.detail || '未知错误')]
         if (detached) {
-          const rb = cliResultOk(await runNode([GENERATOR, 'restore-user', skillDir, id, trashDir], { graceMs: 30000 }))
-          if (!rb.ok) parts.push('受管技能恢复失败=' + rb.err + '（完整备份保留于 ' + trashDir + '）')
+          const rb = cliOk(await runNode([GENERATOR, 'restore-user', skillDir, id, trashDir], { graceMs: 30000 }))
+          if (!rb.ok) parts.push('技能恢复失败=' + rb.err + '（备份在 ' + trashDir + '）')
         }
-        return fail('模板删除失败，删除已中止：' + parts.join('；'))
+        return fail('模板删除失败：' + parts.join('；'))
       }
       if (detached) {
-        const pg = cliResultOk(await runNode([GENERATOR, 'purge-user', trashDir], { graceMs: 30000 }))
+        const pg = cliOk(await runNode([GENERATOR, 'purge-user', trashDir], { graceMs: 30000 }))
         if (!pg.ok) {
           catalogRev.workflows++
           return {
-            ok: true, id: id, warnings: ['删除已提交；隔离目录清理未完成，残件保留待重试：' + trashDir + '（' + pg.err + '）'],
+            ok: true, id: id, warnings: ['已删除；隔离残件待重试：' + trashDir + '（' + pg.err + '）'],
           }
         }
       }
@@ -1812,25 +1800,16 @@ return {
     registerRpc('vwf.runs.list', listRunSummaries)
     registerRpc('vwf.runs.history', listRunSummaries)
     // #79：逻辑运行摘要只读取（为 #75 Run Dashboard 冻结的数据模型）
-    async function loadLogicalRec(id) {
-      let rec = logicalRuns.get(id)
-      if (!rec && fs !== undefined) {
-        const d = await homeDirs()
-        if (d) {
-          try {
-            hydrateLogicalRunFromDisk(JSON.parse(await fs.readText(await fs.resolve(d.logicalRunsDir + '/' + logicalStore.fileOf(id)))))
-          } catch (e) { /* 不存在或损坏：按缺失返回 */ }
-          rec = logicalRuns.get(id)
-        }
-      }
-      return rec
-    }
     registerRpc('vwf.logicalRuns.get', async (a) => {
       const id = String((a && a.logical_run_id) || '')
       if (!id) return { found: false, record: null }
-      const rec = await loadLogicalRec(id)
+      await runsHydration
+      const rec = await loadLogicalRunById(id)
       if (!rec) return { found: false, record: null }
-      return { found: true, record: await logicalRunPayload(rec) }
+      const record = await logicalRunPayload(rec)
+      const parked = runs.get((rec.segments[rec.segments.length - 1] || {}).run_id)
+      record.recovery = (await uiResume()).recoveryPlan(rec, parked)
+      return { found: true, record }
     })
     // LOC-008：Formal Records 单一提交/查询通道（commit 同时供 wf_run 收尾与
     // 显式调用；list/get 按 logical_run_id 查询，重启后直读磁盘 Store）。
@@ -1894,7 +1873,7 @@ return {
       graceMs: 30000, maxBytes: 1024 * 1024,
     })
     async function buildMetricsForRun(id, priceTable) {
-      const rec = await loadLogicalRec(id)
+      const rec = await loadLogicalRunById(id)
       const list = await recordsHostCall('list', { logical_run_id: id })
       if (!list.ok) return list
       return qualityCostCall('build', {
@@ -2817,6 +2796,10 @@ return {
             if (!attRerun) recordNodeAttempts(logicalRec, dsl, beforeKeys, rerunResults, rerunValue && rerunValue.control_event)
             const trans2 = logicalTransitionFor(rerunCanon, rerunResult && rerunResult.stopReason, rerunValue)
             if (trans2) logicalSetState(logicalRec, trans2.state, trans2.reason)
+            if (trans2 && trans2.state === 'BLOCKED' && trans2.reason && trans2.reason.code === 'COMPLETION_MISSING') {
+              const rn2 = rerunValue && rerunValue.termination && typeof rerunValue.termination.resume_node === 'string' ? rerunValue.termination.resume_node : ''
+              onRun(rerunRunId, (r) => { r.status = 'BLOCKED'; r.reason = 'COMPLETION_MISSING'; if (rn2) r.node = rn2 })
+            }
             if (rerunResults && !attRerun) {
               const newKeys = Object.keys(rerunResults).filter((k) => !beforeKeys.has(k))
               if (newKeys.length) {
@@ -3165,16 +3148,19 @@ return {
         }
         // #79 快照修订（R3/R4）：续跑携带 model_overrides → 追加 Rev N（仅
         // Provider/Model），旧修订保留，新修订只影响后续执行；#74 BLOCKED 恢复同理。
-        if ((isResumeLike || probeResume) && args.model_overrides && typeof args.model_overrides === 'object' && !Array.isArray(args.model_overrides) && Object.keys(args.model_overrides).length) {
-          const core = await kernel()
-          const rev = draftSnapshotRevision(logicalRec, core.sanitizeOverride(args.model_overrides))
-          if (rev) {
-            const rebound = core.composeModelBindings(v.sanitized, rev.provider_model)
-            const checks = core.validateBlueprint(core.projectToBlueprint(rebound), { requireModels: true })
-            const hetero = (checks.errors || []).filter(e => e.at === '$.bindings.models' || e.at === '$.heteroCheck')
-            if (hetero.length) return '续跑模型绑定未生效：' + JSON.stringify(hetero)
-            activateSnapshotRevision(logicalRec, rev)
-            requestLogicalPersist(wsIdentity)
+        if ((isResumeLike || probeResume) && args.model_overrides && typeof args.model_overrides === 'object' && !Array.isArray(args.model_overrides)) {
+          const cleanOv = sanitizeOverride(args.model_overrides, true)
+          if (Object.keys(cleanOv).length) {
+            const rev = draftSnapshotRevision(logicalRec, cleanOv)
+            if (rev) {
+              const core = await kernel()
+              const rebound = core.composeModelBindings(v.sanitized, rev.provider_model)
+              const checks = core.validateBlueprint(core.projectToBlueprint(rebound), { requireModels: true })
+              const hetero = (checks.errors || []).filter(e => e.at === '$.bindings.models' || e.at === '$.heteroCheck')
+              if (hetero.length) return '续跑模型绑定未生效：' + JSON.stringify(hetero)
+              activateSnapshotRevision(logicalRec, rev)
+              requestLogicalPersist(wsIdentity)
+            }
           }
         }
         // Codex R2 ①：续跑必须执行 Rev 1 冻结脚本（R3：运行中仅 Provider/Model 可改，
@@ -3300,6 +3286,10 @@ return {
           if (ui) Object.assign(hostDecisionRef, { initiator: ui.initiator, reason: args.feedback || '' })
         }
 
+        // LOC-027：续跑（人工决策/旧门禁/暂停恢复/模型恢复/受阻恢复）携带活动评价基线引用（在
+        // scriptArgs 组装前注入，恢复段节点提示与摘要闸门才能拿到已核验基线）
+        if (logicalRec && (isResumeLike || probeResume)) Object.assign(args, ebBaselineArgs(logicalRec))
+
         const scriptArgs = Object.assign({
           taskId: args.taskId, logical_run_id: logicalRec.logical_run_id, runDir: args.runDir, roleDir: args.roleDir || c.roleDir, baseBranch: effectiveBase,
           issueRef: args.issueRef, issueTitle: args.issueTitle, issueBody: args.issueBody, issueComments: args.issueComments,
@@ -3330,9 +3320,6 @@ return {
 
         // 启动引擎前先标 RUNNING：崩溃/start 抛错不得把 workspace 永久留在 READY
         if (ws) await markWorkspaceLifecycle(wsIdentity, 'RUNNING', undefined, logicalRec)
-        // LOC-027：续跑（人工决策/旧门禁/暂停恢复/模型恢复）携带活动评价基线引用（在
-        // scriptArgs 组装前注入，恢复段节点提示与摘要闸门才能拿到已核验基线）
-        if (logicalRec && (isResumeLike || probeResume)) Object.assign(args, ebBaselineArgs(logicalRec))
         // Codex R2 ①：续跑执行 Rev 1 冻结脚本（见上方 execScript 说明）
         const startReq = { script: execScript, meta: c.meta, args: scriptArgs, parent: parent, subagentProvider: NODE_ISOLATED_PROVIDER }
         // #80：段取消信号——pause/interrupt 经 vwf.run.control 中止本段（引擎在当前钩子
@@ -3410,12 +3397,6 @@ return {
           onRun(runId, (r) => {
             r.status = canon
             applyHdValue(r, result.value)
-            // LOC-030：受阻回执统一解释——运行卡片带原因码与恢复入口（看板与 Skill 同口径）
-            const tv = canon === 'BLOCKED' && result.value && result.value.termination
-            if (tv && typeof tv.reason_code === 'string' && tv.reason_code) {
-              r.reason = tv.reason_code
-              if (typeof tv.resume_node === 'string' && tv.resume_node) r.node = tv.resume_node
-            }
           })
         }
         // 诊断可追溯：引擎 error/cancelled 的渲染错误写入运行记录（此前 result.error 被丢弃，
@@ -3497,28 +3478,34 @@ return {
             if (g.seededKeys) beforeResultKeys = g.seededKeys
           }
         }
-        const finishBlockedGate = async (reason, clearHd, valueExtra, gateField, gateCode) => {
-          onRun(currentRunId, (r) => { r.status = 'BLOCKED'; r.reason = reason; if (clearHd) { r.decision_id = ''; r.decision_package = null } })
-          await syncWorkspaceLifecycle(logicalRec, wsIdentity, 'BLOCKED', !!ws)
-          requestLogicalPersist(wsIdentity)
-          return JSON.stringify({
-            runId: currentRunId,
-            stopReason: result && result.stopReason,
-            value: Object.assign({ status: 'BLOCKED' }, valueExtra),
-            agentsStarted: (result && result.agentsStarted) || 0,
-            [gateField]: { decision: 'blocked', code: gateCode },
-          })
-        }
         if (baselineGateBlocked) {
+          const targetRunId = String(baselineGateBlocked.target_run_id || currentRunId)
           logicalSetState(logicalRec, 'BLOCKED', logicalReason(baselineGateBlocked.code, baselineGateBlocked.message))
           controlEvent(logicalRec, 'evaluation_baseline_gate', { decision: 'blocked', code: baselineGateBlocked.code, message: baselineGateBlocked.message, version: baselineGateBlocked.version === undefined ? null : baselineGateBlocked.version })
           endLogicalSegment(logicalRec, currentRunId, result && result.stopReason === 'cancelled' ? 'CANCELLED_BASELINE_FREEZE' : (canon || String((result && result.stopReason) || '')))
-          return finishBlockedGate(baselineGateBlocked.code, false, {
-            code: baselineGateBlocked.code,
-            message: baselineGateBlocked.message,
-            recovery_hint: baselineGateBlocked.recovery_hint || null,
-            evaluation_baseline_version: baselineGateBlocked.version === undefined ? null : baselineGateBlocked.version,
-          }, 'evaluation_baseline_gate', baselineGateBlocked.code)
+          onRun(targetRunId, (r) => {
+            r.status = 'BLOCKED'
+            r.reason = baselineGateBlocked.code
+            r.node = baselineGateBlocked.resume_node || ''
+            r.decision_id = ''
+            r.decision_package = null
+            r.recovery_seed = baselineGateBlocked.recovery_seed || null
+          })
+          await syncWorkspaceLifecycle(logicalRec, wsIdentity, 'BLOCKED', !!ws)
+          requestLogicalPersist(wsIdentity)
+          return JSON.stringify({
+            runId: targetRunId,
+            stopReason: result && result.stopReason,
+            value: {
+              status: 'BLOCKED',
+              code: baselineGateBlocked.code,
+              message: baselineGateBlocked.message,
+              recovery_hint: baselineGateBlocked.recovery_hint || null,
+              evaluation_baseline_version: baselineGateBlocked.version === undefined ? null : baselineGateBlocked.version,
+            },
+            agentsStarted: (result && result.agentsStarted) || 0,
+            evaluation_baseline_gate: { decision: 'blocked', code: baselineGateBlocked.code },
+          })
         }
         if (currentRunId !== runId) {
           // 基线恢复段接管：权威终态回写到恢复段运行记录
@@ -3567,6 +3554,10 @@ return {
           }
           const trans = evidenceFailed ? null : logicalTransitionFor(canon, result && result.stopReason, value)
           if (trans) logicalSetState(logicalRec, trans.state, trans.reason)
+          if (trans && trans.state === 'BLOCKED' && trans.reason && trans.reason.code === 'COMPLETION_MISSING') {
+            const rn = value && value.termination && typeof value.termination.resume_node === 'string' ? value.termination.resume_node : ''
+            onRun(currentRunId, (r) => { r.status = 'BLOCKED'; r.reason = 'COMPLETION_MISSING'; if (rn) r.node = rn })
+          }
           // #80：基线修订在恢复段正常收束（脚本权威终态，含 WAITING_HUMAN）时消费——
           // ENGINE_ERROR/取消不消费，回跳会在下次恢复时重新发生
           if (isPauseResume && canon) {
@@ -3592,7 +3583,8 @@ return {
           if (canon && logicalRec.evaluation_baseline && logicalRec.evaluation_baseline.status === 'verified') {
             const ebkV = await ebKernel()
             const vb = ebkV ? await verifyBaselineOriginal(ebkV, logicalRec) : null
-            const conflict = ebkV ? ebkV.conflictOf(vb, logicalRec.evaluation_baseline, ebDecl ? ebDecl.producerNode : 'confirm') : null
+            const ebProducer = (ebDecl && ebDecl.producerNode) || (v.sanitized.nodes.some((n) => n && n.id === 'confirm') ? 'confirm' : '')
+            const conflict = ebkV ? ebkV.conflictOf(vb, logicalRec.evaluation_baseline, ebProducer || 'confirm') : null
             if (conflict) {
               const conflictCode = conflict.detail_code
               const conflictVersion = logicalRec.evaluation_baseline.version
@@ -3602,12 +3594,22 @@ return {
               })
               controlEvent(logicalRec, 'evaluation_baseline_conflict', { version: conflictVersion, code: conflictCode, expected: conflict.expected, observed: conflict.observed })
               logicalSetState(logicalRec, 'BLOCKED', logicalReason('EVALUATION_BASELINE_CONFLICT', conflict.message))
-              return finishBlockedGate('EVALUATION_BASELINE_CONFLICT', true, {
-                code: conflict.code,
-                message: conflict.message,
-                recovery_hint: conflict.recovery_hint,
-                evaluation_baseline: { version: conflictVersion, artifact_path: logicalRec.evaluation_baseline.artifact_path, digest: logicalRec.evaluation_baseline.digest, conflict_code: conflictCode },
-              }, 'evaluation_baseline_gate', conflict.code)
+              onRun(currentRunId, (r) => { r.status = 'BLOCKED'; r.reason = 'EVALUATION_BASELINE_CONFLICT'; r.node = ebProducer; r.decision_id = ''; r.decision_package = null })
+              await syncWorkspaceLifecycle(logicalRec, wsIdentity, 'BLOCKED', !!ws)
+              requestLogicalPersist(wsIdentity)
+              return JSON.stringify({
+                runId: currentRunId,
+                stopReason: result && result.stopReason,
+                value: {
+                  status: 'BLOCKED',
+                  code: conflict.code,
+                  message: conflict.message,
+                  recovery_hint: conflict.recovery_hint,
+                  evaluation_baseline: { version: conflictVersion, artifact_path: logicalRec.evaluation_baseline.artifact_path, digest: logicalRec.evaluation_baseline.digest, conflict_code: conflictCode },
+                },
+                agentsStarted: (result && result.agentsStarted) || 0,
+                evaluation_baseline_gate: { decision: 'blocked', code: conflict.code },
+              })
             }
           }
           // LOC-035：材料就绪闸门——WAITING_HUMAN 前检查节点产物 manifest；必需缺失
@@ -3617,14 +3619,24 @@ return {
             if (ag) {
               logicalSetState(logicalRec, 'BLOCKED', logicalReason(ag.code, ag.message))
               controlEvent(logicalRec, ag.event, { node: value.node, code: ag.code, manifest_revision: ag.manifest_revision })
-              return finishBlockedGate(ag.code, false, {
-                code: ag.code,
-                message: ag.message,
-                recovery_hint: ag.recovery_hint || null,
-                node: value.node,
-                results: value.results,
-                artifact_manifest: ag.entries || null,
-              }, 'artifact_manifest_gate', ag.code)
+              onRun(currentRunId, (r) => { r.status = 'BLOCKED'; r.reason = ag.code; r.node = String(value.node); r.decision_id = ''; r.decision_package = null })
+              await syncWorkspaceLifecycle(logicalRec, wsIdentity, 'BLOCKED', !!ws)
+              requestLogicalPersist(wsIdentity)
+              return JSON.stringify({
+                runId: currentRunId,
+                stopReason: result && result.stopReason,
+                value: {
+                  status: 'BLOCKED',
+                  code: ag.code,
+                  message: ag.message,
+                  recovery_hint: ag.recovery_hint || null,
+                  node: value.node,
+                  results: value.results,
+                  artifact_manifest: ag.entries || null,
+                },
+                agentsStarted: (result && result.agentsStarted) || 0,
+                artifact_manifest_gate: { decision: 'blocked', code: ag.code },
+              })
             }
           }
           // LOC-017 集成闸门（B2）：Git ISOLATED_WRITE 运行在人工等待结算前自动执行。
@@ -3635,7 +3647,11 @@ return {
             if (gateOutcome && gateOutcome.blocked) {
               logicalSetState(logicalRec, 'BLOCKED', logicalReason(gateOutcome.code, gateOutcome.message))
               controlEvent(logicalRec, 'integration_gate', { decision: 'blocked', code: gateOutcome.code, message: gateOutcome.message, iterations: gateOutcome.trace ? gateOutcome.trace.iterations : 0, observed_head: gateOutcome.trace ? gateOutcome.trace.observed_head : null })
-              onRun(currentRunId, (r) => { r.status = 'BLOCKED'; r.reason = gateOutcome.code; r.decision_id = ''; r.decision_package = null; r.results = null })
+              const gateNode = (value && typeof value.node === 'string' && value.node) || (v.sanitized.nodes.some((n) => n && n.id === 'uat') ? 'uat' : '')
+              const gateRunId = String((logicalRec.segments.at(-1) || {}).run_id || currentRunId)
+              const gateSeed = (await uiResume()).seedFromGate(gateNode, runs.get(gateRunId) || runs.get(currentRunId), value, resultsNow)
+              onRun(gateRunId, (r) => { r.status = 'BLOCKED'; r.reason = gateOutcome.code; r.node = gateNode; r.decision_id = ''; r.decision_package = null; r.results = null; r.recovery_seed = gateSeed })
+              if (gateRunId !== currentRunId) onRun(currentRunId, (r) => { r.decision_id = ''; r.decision_package = null; r.results = null })
             } else if (gateOutcome && gateOutcome.trace) {
               controlEvent(logicalRec, 'integration_gate', {
                 decision: gateOutcome.trace.decision,

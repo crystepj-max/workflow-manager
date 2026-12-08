@@ -156,6 +156,8 @@ const runState = {
   logical: {},
   records: {},
   logicalUnavailable: '',
+  logicalReject: '',
+  logicalDeferred: {},
   recordsFail: false,
   controlCalls: [],
   controlFail: false,
@@ -239,6 +241,7 @@ runState.runs.push({ id: 'run-c2', taskId: 'T-C2', name: '完整功能开发', w
 runState.logical['lr-c'] = {
   logical_run_id: 'lr-c', schema: 1, task_id: 'T-C2', template_id: 'wf-runs', title: '受阻任务', created_at: 3400, updated_at: 3600,
   lifecycle: { state: 'BLOCKED', reason: { code: 'EVALUATION_BASELINE_CONFLICT' } }, terminal: false, completion: null,
+  recovery: { resumable: true, requires_model_override: false, allow_model_override: true, entry_node: 'dev', reason_code: 'EVALUATION_BASELINE_CONFLICT', blocked_reason: null },
   segments: [{ index: 1, run_id: 'run-c2', trigger: 'start', started_at: 3500, status: 'running', active: true }],
   snapshots: [{ revision: 1, created_at: 3400, active: true, workflow: { id: 'wf-runs', name: '完整功能开发', dsl: RUN_DSL }, provider_model: { dev: { provider: 'deepseek-official', model: 'deepseek-v4-pro' }, review: { provider: 'deepseek-official', model: 'deepseek-v4-flash' } } }],
   node_attempts: [], business_outcomes: {}, guidance: [], control_events: [], baseline_revisions: [], baseline_applied_upto: 0,
@@ -551,6 +554,8 @@ function makeRuntime() {
         return { runs: runState.runs }
       case 'vwf.logicalRuns.get': {
         const id = String((args && args.logical_run_id) || '')
+        if (runState.logicalDeferred[id]) return runState.logicalDeferred[id]
+        if (runState.logicalReject === id) return Promise.reject(new Error('rpc timeout'))
         if (runState.logicalUnavailable === id) return { found: false, record: null }
         const rec = runState.logical[id]
         return rec ? { found: true, record: rec } : { found: false, record: null }
@@ -2653,7 +2658,7 @@ test('WFM-67 界面决策提交：选择后可用，真实错误可见且可重�
   runState.controlCalls.length = 0
 })
 
-test('FEAT-85 详情：BLOCKED 恢复卡（原因 / 服务商·模型前后值 / 新版本与旧版本保留）', async () => {
+test('FEAT-85 详情：BLOCKED 恢复卡（非模型受阻可直接恢复 + 可选改模型 + 新旧版本说明）', async () => {
   await openRunsTab()
   await openTask('T-C2')
   const card = Array.from(container.querySelectorAll('.vwf-card')).find((c) => (c.textContent || '').includes('阻塞原因'))
@@ -2663,9 +2668,10 @@ test('FEAT-85 详情：BLOCKED 恢复卡（原因 / 服务商·模型前后值 /
   assert.ok(text.includes('恢复入口：dev'), '恢复卡显示恢复入口节点')
   assert.ok(text.includes('deepseek-official / deepseek-v4-pro'), '恢复卡显示当前服务商 / 模型')
   assert.ok(card.querySelectorAll('select').length >= 2, '恢复卡提供服务商 / 模型修改入口')
-  assert.ok(text.includes('恢复后会生成新的版本存档，历史版本仍可查'), '恢复卡说明新版本与旧版本保留')
+  assert.ok(text.includes('可直接恢复并继续'), '非模型受阻提示可直接恢复')
+  assert.ok(!text.includes('恢复后会生成新的版本存档，历史版本仍可查'), '未修改模型覆盖时不误导提示生成新版本存档')
   const submit = Array.from(card.querySelectorAll('button')).find((b) => (b.textContent || '').includes('恢复并继续'))
-  assert.ok(submit && submit.disabled, '未变更模型前保持不可提交')
+  assert.ok(submit && !submit.disabled, '非模型受阻未变更模型即可直接提交恢复')
   assert.ok(!text.includes('DT-01-ui-resume-attribution'), '恢复卡不显示旧归属阻塞')
   // 版本表同时保留旧版本（按卡片标题定位，避免与恢复卡里的同词说明混淆）
   const snaps = Array.from(container.querySelectorAll('.vwf-card')).find((c) => {
@@ -2673,28 +2679,182 @@ test('FEAT-85 详情：BLOCKED 恢复卡（原因 / 服务商·模型前后值 /
     return title && (title.textContent || '').trim() === '历史版本'
   })
   assert.ok(snaps && snaps.textContent.includes('第 1 版'), '历史版本表可查')
+  runState.controlHandler = () => ({ ok: true, state: 'RUNNING', run_id: 'run-c3' })
+  try {
+    await clickEl(submit)
+    const request = runState.controlCalls.at(-1)
+    assert.equal(request.action, 'recover')
+    assert.equal(request.logical_run_id, 'lr-c')
+    assert.equal(request.run_id, 'run-c2')
+    assert.equal(request.model_overrides, undefined, '直接恢复不强塞空 model_overrides')
+  } finally { runState.controlHandler = null; runState.controlCalls.length = 0 }
 })
 
-test('建设资格受阻仅引导修资格或新建，不展示模型恢复控件', async () => {
+test('BLOCKED 恢复卡：模型受阻必选模型；不可恢复态不渲染提交与模型表', async () => {
+  const prev = runState.logical['lr-c']
+  try {
+    runState.logical['lr-c'] = {
+      ...prev,
+      lifecycle: { state: 'BLOCKED', reason: { code: 'PROBE_FAILED' } },
+      recovery: { resumable: true, requires_model_override: true, allow_model_override: true, entry_node: 'dev', reason_code: 'PROBE_FAILED', blocked_reason: null },
+    }
+    await openRunsTab(); await openTask('T-C2')
+    let card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
+    let submit = Array.from(card.querySelectorAll('button')).find(b => b.textContent.includes('恢复并继续'))
+    assert.ok(submit && submit.disabled, 'PROBE_FAILED 未变更模型前禁用提交')
+    assert.ok(!card.textContent.includes('恢复后会生成新的版本存档，历史版本仍可查'), '未填写模型覆盖前不提示生成新版本存档')
+    await selectValue(card.querySelectorAll('select')[1], 'deepseek-v4-flash')
+    assert.equal(submit.disabled, false, '变更模型后允许提交')
+    assert.ok(card.textContent.includes('恢复后会生成新的版本存档，历史版本仍可查'), '存在模型覆盖时提示将生成新版本存档')
+
+    runState.logical['lr-c'] = {
+      ...prev,
+      lifecycle: { state: 'BLOCKED', reason: { code: 'NEEDS_REDEFINE' } },
+      recovery: { resumable: false, requires_model_override: false, allow_model_override: false, entry_node: null, reason_code: 'NEEDS_REDEFINE', blocked_reason: 'NEEDS_REDEFINE：须重定义基线，不能从原运行恢复。' },
+    }
+    await openRunsTab(); await openTask('T-C2')
+    card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
+    assert.ok(card.textContent.includes('受阻（不可直接恢复）'), '标题标明不可直接恢复')
+    assert.ok(card.textContent.includes('须重定义基线'), '展示宿主 blocked_reason')
+    assert.equal(card.querySelectorAll('select').length, 0, '不可恢复态不展示模型选择器')
+    assert.equal(Array.from(card.querySelectorAll('button')).some(b => b.textContent.includes('恢复并继续')), false, '不可恢复态不展示恢复按钮')
+
+    // 缺少宿主权威 recovery 计划时一律保持只读，不按原因码猜测恢复态
+    const noPlan = { ...prev }
+    delete noPlan.recovery
+    runState.logical['lr-c'] = noPlan
+    await openRunsTab(); await openTask('T-C2')
+    card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
+    assert.ok(card.textContent.includes('受阻（只读）'), '缺少 recovery 计划时保持只读')
+    assert.ok(card.textContent.includes('宿主未返回权威恢复计划'), '缺计划时明确提示')
+    assert.equal(card.querySelectorAll('select').length, 0, '缺计划时不渲染模型表单')
+    assert.equal(Array.from(card.querySelectorAll('button')).some(b => b.textContent.includes('恢复并继续')), false, '缺计划时不渲染恢复按钮')
+
+    // 宿主 logicalRuns.get 返回 found:false 与 RPC 抛错时均保持只读
+    runState.logical['lr-c'] = prev
+    runState.logicalUnavailable = 'lr-c'
+    await openRunsTab(); await openTask('T-C2')
+    card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
+    assert.ok(card.textContent.includes('受阻（只读）'), '宿主查询未找到时保持只读')
+    assert.ok(card.textContent.includes('读取宿主恢复计划失败'), '宿主查询未找到时明确提示')
+    assert.equal(card.querySelectorAll('select').length, 0, '宿主查询未找到时不渲染模型表单')
+    assert.equal(Array.from(card.querySelectorAll('button')).some(b => b.textContent.includes('恢复并继续')), false, '宿主查询未找到时不渲染恢复按钮')
+
+    runState.logicalUnavailable = ''
+    runState.logicalReject = 'lr-c'
+    await openRunsTab(); await openTask('T-C2')
+    card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
+    assert.ok(card.textContent.includes('受阻（只读）'), '宿主 RPC 失败时保持只读')
+    assert.ok(card.textContent.includes('rpc timeout'), '宿主 RPC 失败时展示真实错误')
+    assert.equal(card.querySelectorAll('select').length, 0, '宿主 RPC 失败时不渲染模型表单')
+    assert.equal(Array.from(card.querySelectorAll('button')).some(b => b.textContent.includes('恢复并继续')), false, '宿主 RPC 失败时不渲染恢复按钮')
+
+    // 详情延迟（logicalRuns.get 尚未返回）时，连普通受阻记录也保持只读
+    runState.logicalReject = ''
+    let resolveDeferred
+    runState.logicalDeferred['lr-pend'] = new Promise((r) => { resolveDeferred = r })
+    runState.runs.push({ id: 'run-pend', taskId: 'T-PEND', name: '延迟详情任务', workflowId: 'wf-runs', status: 'BLOCKED', phase: '实现', startedAt: 3550, reason: 'BUSINESS_BLOCKED', logical_run_id: 'lr-pend', segment: 1, segment_count: 1, logical_state: 'BLOCKED' })
+    await closeWorkspace()
+    await clickEl(container.querySelector('[data-vwf-nav="templates"]'), 4)
+    await openRunsTab(); await openTask('T-PEND')
+    card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
+    assert.ok(card.textContent.includes('受阻（只读）'), '详情延迟期间保持只读')
+    assert.ok(card.textContent.includes('正在读取宿主恢复计划'), '详情延迟期间展示加载只读提示')
+    assert.equal(card.querySelectorAll('select').length, 0, '详情延迟期间不渲染模型表单')
+    assert.equal(Array.from(card.querySelectorAll('button')).some(b => b.textContent.includes('恢复并继续')), false, '详情延迟期间不渲染恢复按钮')
+    await act(async () => {
+      resolveDeferred({ found: true, record: { ...noPlan, logical_run_id: 'lr-pend', task_id: 'T-PEND' } })
+      await flush(); await flush()
+    })
+    card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
+    assert.ok(card.textContent.includes('宿主未返回权威恢复计划'), '延迟返回空计划后仍保持只读')
+    assert.equal(Array.from(card.querySelectorAll('button')).some(b => b.textContent.includes('恢复并继续')), false, '延迟返回空计划后仍无恢复按钮')
+  } finally {
+    runState.logicalUnavailable = ''
+    runState.logicalReject = ''
+    delete runState.logicalDeferred['lr-pend']
+    const pendIdx = runState.runs.findIndex(r => r.id === 'run-pend')
+    if (pendIdx >= 0) runState.runs.splice(pendIdx, 1)
+    runState.logical['lr-c'] = prev
+    await closeWorkspace()
+    await clickEl(container.querySelector('[data-vwf-nav="templates"]'), 4)
+  }
+})
+
+test('建设资格受阻：保留资格说明并按宿主恢复计划决定直接恢复、缺计划只读、不可恢复与旧机械快照引导', async () => {
   const run = runState.logical['lr-c']
-  const saved = { lifecycle: run.lifecycle, segments: run.segments }
+  const saved = { lifecycle: run.lifecycle, segments: run.segments, recovery: run.recovery }
   try {
     await mountPage(root, container)
     run.segments = []
-    for (const code of ['PREFLIGHT_BLOCKED', 'PREFLIGHT_GATE_FAILED', 'LEGACY_MECHANICAL_SNAPSHOT']) {
+    for (const code of ['PREFLIGHT_BLOCKED', 'PREFLIGHT_GATE_FAILED']) {
+      // 1. 有效宿主计划：保留资格提示并允许直接提交 recover（无空 model_overrides）
       run.lifecycle = { state: 'BLOCKED', reason: { code, message: '宿主资格原因' } }
+      run.recovery = { resumable: true, requires_model_override: false, allow_model_override: true, entry_node: 'preflight', reason_code: code, blocked_reason: null }
+      runState.controlCalls.length = 0
+      await openRunsTab()
+      await openTask('T-C2')
+      let card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
+      assert.ok(card)
+      assert.ok(card.textContent.includes(code))
+      assert.ok(card.textContent.includes('宿主资格原因'))
+      assert.match(card.textContent, /修正 Multica 任务、依赖或权限/)
+      assert.ok(card.textContent.includes('恢复入口：preflight'), `${code} 展示权威恢复入口 preflight`)
+      assert.ok(card.textContent.includes('可直接恢复并继续'), `${code} 展示直接恢复说明`)
+      const submit = Array.from(card.querySelectorAll('button')).find(b => b.textContent.includes('恢复并继续'))
+      assert.ok(submit, `${code} 在有效宿主计划下提供恢复并继续按钮`)
+      assert.equal(submit.disabled, false, `${code} 无需修改模型即可直接提交恢复`)
+      await clickEl(submit)
+      const req = runState.controlCalls.at(-1)
+      assert.equal(req.action, 'recover', `${code} 提交 recover 动作`)
+      assert.equal(req.logical_run_id, 'lr-c')
+      assert.equal(req.run_id, '', '未开段资格受阻 run_id 为空串')
+      assert.equal(req.snapshot_revision, 1)
+      assert.equal(req.model_overrides, undefined, `${code} 直接恢复不发送空 model_overrides`)
+
+      // 2. 缺宿主计划：保留资格说明并保持只读
+      delete run.recovery
+      await openRunsTab()
+      await openTask('T-C2')
+      card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
+      assert.ok(card.textContent.includes(code))
+      assert.match(card.textContent, /修正 Multica 任务、依赖或权限/)
+      assert.ok(card.textContent.includes('受阻（只读）'), `${code} 缺计划时保持只读`)
+      assert.ok(card.textContent.includes('宿主未返回权威恢复计划'), `${code} 缺计划时展示权威计划缺失提示`)
+      assert.equal(card.querySelector('select'), null, `${code} 缺计划时不渲染模型表单`)
+      assert.equal(Array.from(card.querySelectorAll('button')).some(b => b.textContent.includes('恢复并继续')), false, `${code} 缺计划时不渲染恢复按钮`)
+
+      // 3. 宿主计划明确不可恢复：保留资格说明并展示不可恢复引导
+      run.recovery = { resumable: false, requires_model_override: false, allow_model_override: false, entry_node: null, reason_code: code, blocked_reason: '缺少可核验的恢复入口，请在原会话确认后恢复。' }
+      await openRunsTab()
+      await openTask('T-C2')
+      card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
+      assert.ok(card.textContent.includes(code))
+      assert.match(card.textContent, /修正 Multica 任务、依赖或权限/)
+      assert.ok(card.textContent.includes('受阻（不可直接恢复）'), `${code} 不可恢复时展示不可恢复标题`)
+      assert.ok(card.textContent.includes('缺少可核验的恢复入口'), `${code} 展示宿主不可恢复原因`)
+      assert.equal(card.querySelector('select'), null, `${code} 不可恢复时不渲染模型表单`)
+      assert.equal(Array.from(card.querySelectorAll('button')).some(b => b.textContent.includes('恢复并继续')), false, `${code} 不可恢复时不渲染恢复按钮`)
+    }
+
+    // 4. 旧机械快照：无论是否携带计划均保留新建引导，不渲染表单或恢复按钮
+    for (const plan of [undefined, { resumable: false, requires_model_override: false, allow_model_override: false, entry_node: null, reason_code: 'LEGACY_MECHANICAL_SNAPSHOT', blocked_reason: '冻结定义缺少机械资格节点，请用当前建设模板另起运行。' }]) {
+      run.lifecycle = { state: 'BLOCKED', reason: { code: 'LEGACY_MECHANICAL_SNAPSHOT', message: '宿主资格原因' } }
+      if (plan) run.recovery = plan
+      else delete run.recovery
       await openRunsTab()
       await openTask('T-C2')
       const card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
       assert.ok(card)
-      assert.ok(card.textContent.includes(code))
+      assert.ok(card.textContent.includes('LEGACY_MECHANICAL_SNAPSHOT'))
       assert.ok(card.textContent.includes('宿主资格原因'))
-      assert.match(card.textContent, code === 'LEGACY_MECHANICAL_SNAPSHOT' ? /当前模板新建/ : /修正 Multica 任务、依赖或权限/)
+      assert.match(card.textContent, /当前模板新建/)
       assert.equal(card.querySelector('select'), null)
-      assert.ok(!card.textContent.includes('恢复并继续'))
+      assert.equal(Array.from(card.querySelectorAll('button')).some(b => b.textContent.includes('恢复并继续')), false)
     }
   } finally {
     Object.assign(run, saved)
+    runState.controlCalls.length = 0
     await closeWorkspace()
   }
 })
@@ -3601,6 +3761,173 @@ test('FIX-224 扫描摘要以段末扫描记录呈现，序号与逐次记录可
   } finally {
     runState.logical['lr-a'] = original
     runState.records['lr-a'] = records
+  }
+})
+
+test('WFM-606 fmtAt 日期解析：覆盖正式 ISO（含毫秒与时区偏移）、正数字毫秒，并拒绝非法日期与非正值', () => {
+  const match = src.match(/const ISO_TS_RE = [\s\S]*?function fmtAt\(ts\) \{[\s\S]*?\n    \}/)
+  assert.ok(match, '未能从 src/client.js 提取 ISO_TS_RE 与 fmtAt 定义')
+  const fmtAt = new Function(match[0] + '\nreturn fmtAt')()
+  const expectLocal = (v) => new Date(v).toLocaleString()
+
+  assert.equal(fmtAt('2026-10-26T07:02:42.650Z'), expectLocal('2026-10-26T07:02:42.650Z'), '解析宿主标准 toISOString() 时间')
+  assert.equal(fmtAt('2026-09-17T10:00:00Z'), expectLocal('2026-09-17T10:00:00Z'), '解析无毫秒 UTC ISO 时间')
+  assert.equal(fmtAt('2026-10-26T15:02:42.65+08:00'), expectLocal('2026-10-26T07:02:42.650Z'), '解析带冒号时区偏移与两位小数秒')
+  assert.equal(fmtAt('2026-10-26T02:02:42.650999-0500'), expectLocal('2026-10-26T07:02:42.650Z'), '解析无冒号负偏移与微秒截断')
+  assert.equal(fmtAt('2024-02-29T12:00:00Z'), expectLocal('2024-02-29T12:00:00Z'), '闰年 2 月 29 日合法')
+  assert.equal(fmtAt('0099-01-01T00:00:00Z'), expectLocal('0099-01-01T00:00:00Z'), '支持 0000–0099 四位年份（不被 Date.UTC 映射到 19xx）')
+  assert.equal(fmtAt('0000-01-01T00:00:00Z'), expectLocal('0000-01-01T00:00:00Z'), '支持 0000 年四位 ISO 年份')
+  assert.equal(fmtAt('0099-01-01T08:00:00+08:00'), expectLocal('0099-01-01T00:00:00Z'), '支持 0000–0099 年份带时区偏移')
+  assert.equal(fmtAt(2800), expectLocal(2800), '兼容已有正数字毫秒')
+  assert.equal(fmtAt(1761462162650), expectLocal(1761462162650), '兼容现代 epoch 毫秒')
+  assert.equal(fmtAt('1761462162650'), expectLocal(1761462162650), '兼容正数字毫秒字符串')
+
+  for (const bad of [
+    null, undefined, '', '   ', 0, -1, '0', '-100', NaN, Infinity, -Infinity, true, false, {}, [],
+    'not-a-date', '2026-10-26', '2026-02-29T10:00:00Z', '2026-02-30T10:00:00Z', '0099-02-29T00:00:00Z',
+    '2026-13-01T00:00:00Z', '2026-10-26T24:00:00Z', '2026-10-26T10:00:00+25:00', '99999999999999999999',
+  ]) {
+    assert.equal(fmtAt(bad), '—', `非法或未知时间 ${JSON.stringify(bad)} 必须如实显示 —`)
+  }
+})
+
+test('WFM-606 活动页人工决定摘要：按正式 choice/decided_at 呈现并明确兼容旧档，不改写原记录', async () => {
+  const original = runState.logical['lr-a']
+  const isoFormal = '2026-10-26T07:02:42.650Z'
+  const isoPrio = '2026-10-26T08:00:00.000Z'
+  const decisions = [
+    {
+      decision_id: 'wfm67-recovery-r3:uat:1:1',
+      logical_run_id: 'lr-a',
+      checkpoint_id: 'wfm67-recovery-r3:uat:1:1',
+      candidate_ref: { version: { content_sha256: 'abc123' } },
+      choice: 'ACCEPT',
+      actor_source: 'host_ui',
+      decided_at: isoFormal,
+      initiator: { source: 'ui', execution_session_id: 'sess-1' },
+      reason: '恢复后验收夹具确认',
+    },
+    {
+      decision_id: 'd-prio',
+      choice: 'ACCEPT',
+      user_choice: 'STOP',
+      decided_at: isoPrio,
+      at: 2800,
+      created_at: 3000,
+    },
+    {
+      decision_id: 'd-legacy-at',
+      user_choice: 'ADD_BUDGET',
+      at: 2800,
+    },
+    {
+      decision_id: 'd-legacy-created',
+      choice: '   ',
+      user_choice: 'REJECT',
+      decided_at: '',
+      at: 0,
+      created_at: 9700,
+    },
+    {
+      decision_id: 'd-legacy-at-false',
+      user_choice: 'ACCEPT',
+      at: false,
+      created_at: 1761462162650,
+    },
+    {
+      decision_id: 'd-legacy-at-space-zero',
+      user_choice: 'ACCEPT',
+      at: ' 0 ',
+      created_at: 1761462162650,
+    },
+    {
+      decision_id: 'd-legacy-at-float-zero',
+      user_choice: 'ACCEPT',
+      at: '0.0',
+      created_at: 1761462162650,
+    },
+    {
+      decision_id: 'd-legacy-at-blank',
+      user_choice: 'ACCEPT',
+      at: '   ',
+      created_at: 1761462162650,
+    },
+    {
+      decision_id: 'd-bad-iso',
+      choice: 'ACCEPT',
+      decided_at: '2026-02-30T07:02:42.650Z',
+      at: 2800,
+    },
+    {
+      decision_id: 'd-empty',
+    },
+  ]
+  runState.logical['lr-a'] = { ...original, human_decisions: decisions }
+  const persisted = JSON.stringify(runState.logical['lr-a'])
+  try {
+    await clickEl(container.querySelector('[data-vwf-nav="templates"]'))
+    await openRunsTab()
+    await openTask('T-A1')
+    await clickEl(nodeDirRows().find((r) => r.textContent.includes('实现')))
+    // 节点执行时间（ISO ended_at）与其他卡片时间不回退
+    const detail = container.querySelector('.vwf-rd-body')
+    assert.ok(detail.textContent.includes(new Date('2026-09-17T10:00:00Z').toLocaleString()), '节点 ended_at ISO 时间正常显示')
+
+    await clickEl(detailTabs().find((t) => t.textContent.trim() === '活动'))
+    const tabPanel = container.querySelector('.vwf-tab-panel')
+    const lines = Array.from(tabPanel.querySelectorAll('.vwf-muted-sm')).map((el) => el.textContent)
+
+    assert.ok(
+      lines.includes('wfm67-recovery-r3:uat:1:1 · ACCEPT · ' + new Date(isoFormal).toLocaleString()),
+      '正式宿主同形决定记录显示 choice 与 decided_at，不漏显为 — · —'
+    )
+    assert.ok(
+      lines.includes('d-prio · ACCEPT · ' + new Date(isoPrio).toLocaleString()),
+      '新旧字段并存时 choice / decided_at 优先于 user_choice / at / created_at'
+    )
+    assert.ok(
+      lines.includes('d-legacy-at · ADD_BUDGET · ' + new Date(2800).toLocaleString()),
+      '旧档 user_choice + 数字毫秒 at 保持兼容'
+    )
+    assert.ok(
+      lines.includes('d-legacy-created · REJECT · ' + new Date(9700).toLocaleString()),
+      'choice 空白且 decided_at 空、at=0 时回退 user_choice 与 created_at'
+    )
+    const legacyCreatedLocal = new Date(1761462162650).toLocaleString()
+    assert.ok(
+      lines.includes('d-legacy-at-false · ACCEPT · ' + legacyCreatedLocal),
+      '旧档 at: false 时按原有空值回退 created_at'
+    )
+    assert.ok(
+      lines.includes('d-legacy-at-space-zero · ACCEPT · ' + legacyCreatedLocal),
+      '旧档 at: " 0 " 归一化为零值并回退 created_at'
+    )
+    assert.ok(
+      lines.includes('d-legacy-at-float-zero · ACCEPT · ' + legacyCreatedLocal),
+      '旧档 at: "0.0" 归一化为零值并回退 created_at'
+    )
+    assert.ok(
+      lines.includes('d-legacy-at-blank · ACCEPT · ' + legacyCreatedLocal),
+      '旧档 at 仅空白字符串时回退 created_at'
+    )
+    assert.ok(
+      lines.includes('d-bad-iso · ACCEPT · —'),
+      '正式 decided_at 非法时如实显示 —，不静默回退伪造时间'
+    )
+    assert.ok(
+      lines.includes('d-empty · — · —'),
+      '缺失选项与时间时如实显示 —'
+    )
+    assert.ok(
+      lines.some((l) => l.includes('pause_requested') && l.includes(new Date(4300).toLocaleString())),
+      '活动页控制事件时间（数字毫秒）不回退'
+    )
+    assert.equal(JSON.stringify(runState.logical['lr-a']), persisted, '活动页渲染只读，不改写 human_decisions 等落盘记录')
+
+    await clickEl(detailTabs().find((t) => t.textContent.trim() === '结果'))
+    await backToList()
+  } finally {
+    runState.logical['lr-a'] = original
   }
 })
 

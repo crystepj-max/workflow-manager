@@ -160,6 +160,84 @@ function conflictOf(vb, ref, producerNode) {
   return null
 }
 
+// 单次冻结结果结算：统一产出 controlEvent 载荷与 block / ref，供宿主首段及自动恢复段抛错收尾共用
+function settleFreezeOf(frozen, req, producerNode, taskId) {
+  const version = req.version
+  const block = gateBlockOf(frozen, req, producerNode)
+  if (block) {
+    return {
+      version,
+      event: block.event,
+      payload: {
+        version,
+        code: String((frozen && frozen.code) || 'FREEZE_FAILED'),
+        error: String((frozen && frozen.error) || ''),
+        claimed: req.claimed_digest,
+        actual: frozen && frozen.digest !== undefined ? String(frozen.digest) : null,
+      },
+      block: {
+        handled: true,
+        blocked: true,
+        version,
+        code: block.code,
+        message: block.message,
+        recovery_hint: block.recovery_hint,
+        resume_node: producerNode,
+      },
+    }
+  }
+  const ref = baselineRefOf(frozen, req, taskId)
+  return {
+    version,
+    event: 'evaluation_baseline_frozen',
+    payload: { version, digest: ref.digest, artifact_path: ref.artifact_path },
+    ref,
+  }
+}
+
+// 自动基线恢复段引擎抛错后的受阻结果与恢复检查点裁决：
+// 若该段待处理的新版冻结结算失败，返回对应冻结阻断（回退确认节点，不采纳脏检查点）；
+// 若新版冻结成功，仅当检查点有效且与新版已核验摘要一致时采纳，否则回到确认节点（防新旧基线错配）；
+// 若无新版冻结请求，优先采纳与活动基线一致的恢复段检查点，否则回退进入恢复段前的检查点。
+function resumeFailureOf({ decl, settled, activeRef, resumedCk, fallbackCk, errMessage, targetRunId, seedFromCheckpoint }) {
+  if (settled && settled.block) return Object.assign({}, settled.block, { target_run_id: targetRunId })
+  const ref = (settled && settled.ref) || activeRef
+  const producer = (decl && decl.producerNode) || ''
+  const ok = !!(resumedCk && !resumedCk.degraded && resumedCk.entry)
+  const df = decl && decl.digestField
+  const prod = ok && resumedCk.results && producer ? resumedCk.results[producer] : null
+  const ckDigest = df && prod && typeof prod[df] === 'string' && prod[df].trim() ? prod[df].trim().toLowerCase() : null
+  const refDigest = ref && typeof ref.digest === 'string' ? ref.digest.toLowerCase() : ''
+  const hasDigestCheck = !!(df && refDigest)
+  const matches = ok && (
+    settled
+      ? (resumedCk.entry === producer || !hasDigestCheck || ckDigest === refDigest)
+      : (!hasDigestCheck || !ckDigest || ckDigest === refDigest)
+  )
+  if (settled && !matches) {
+    return {
+      handled: true,
+      blocked: true,
+      version: settled.version,
+      code: 'EVALUATION_BASELINE_RESUME_FAILED',
+      message: '评价基线恢复段引擎失败：' + errMessage,
+      resume_node: producer,
+      target_run_id: targetRunId,
+    }
+  }
+  const effCk = matches ? resumedCk : fallbackCk
+  return {
+    handled: true,
+    blocked: true,
+    version: ref ? ref.version : null,
+    code: 'EVALUATION_BASELINE_RESUME_FAILED',
+    message: '评价基线恢复段引擎失败：' + errMessage,
+    resume_node: effCk && effCk.entry ? effCk.entry : producer,
+    recovery_seed: effCk && typeof seedFromCheckpoint === 'function' ? seedFromCheckpoint(effCk) : null,
+    target_run_id: targetRunId,
+  }
+}
+
 module.exports = {
   snippetSource,
   parseFreezeRequest,
@@ -170,4 +248,6 @@ module.exports = {
   resumeArgsOf,
   verifyPayloadOf,
   conflictOf,
+  settleFreezeOf,
+  resumeFailureOf,
 }

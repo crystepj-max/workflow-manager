@@ -164,7 +164,7 @@ test('AC-02：M2 额度耗尽受阻原因码（AUTO_REWORK_EXHAUSTED）保真落
 
 test('AC-03：DONE 但无有效业务完成映射 → 不记 COMPLETED（降级可恢复受阻）', async () => {
   const eng = makeEngine()
-  const { definedTools, events, fs } = engineEnv(eng)
+  const { definedTools, events, fs, handlers } = engineEnv(eng)
   const wfRun = definedTools.find((t) => t.name === 'wf_run')
   const p = (await runOnce(eng, events, wfRun, { taskId: 'issue-nomap' })).promise
   settleRun(eng, events, 'run-1', 'completed', {
@@ -177,6 +177,10 @@ test('AC-03：DONE 但无有效业务完成映射 → 不记 COMPLETED（降级�
   assert.equal(rec.lifecycle.state, 'BLOCKED', '无有效完成映射不记 COMPLETED')
   assert.equal(rec.terminal, false)
   assert.equal(rec.lifecycle.reason.code, 'COMPLETION_MISSING')
+  const got = await handlers.get('vwf.logicalRuns.get')({ logical_run_id: 'issue-nomap' })
+  assert.equal(got.record.recovery.resumable, true)
+  assert.equal(got.record.recovery.requires_model_override, false)
+  assert.equal(got.record.recovery.entry_node, 'closeout')
 })
 
 test('AC-03：带完成映射的 DONE 记 COMPLETED；历史无描述 DONE 保留 legacy 标记', async () => {

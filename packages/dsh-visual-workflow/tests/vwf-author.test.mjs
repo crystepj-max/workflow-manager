@@ -1058,7 +1058,7 @@ test('PR#393 R2 审查回归 A1/A7：最终模板写盘失败按原始备份逐�
     detachFail = true
     const rmFail0 = await invoke({ op: 'remove_workflow', id: 'rm-atomic' })
     assert.equal(rmFail0.ok, false)
-    assert.match(rmFail0.errors[0].message, /受管技能摘除失败（模板未改动）/)
+    assert.match(rmFail0.errors[0].message, /技能摘除失败（模板未改动）/)
     assert.equal(fs._files.get(USER_DIR + '/rm-atomic.json'), tplBefore, '摘下失败不得删除模板')
     assert.equal(fs._files.has(SKILL_ROOT + '/rm-atomic/SKILL.md'), true, '摘下失败不得影响技能')
     assert.equal((await handlers.get('vwf.catalog.version')({})).workflows, revBefore.workflows)
@@ -1068,7 +1068,7 @@ test('PR#393 R2 审查回归 A1/A7：最终模板写盘失败按原始备份逐�
     tplDeleteFail = true
     const rmFail1 = await invoke({ op: 'remove_workflow', id: 'rm-atomic' })
     assert.equal(rmFail1.ok, false)
-    assert.match(rmFail1.errors[0].message, /模板删除失败，删除已中止/)
+    assert.match(rmFail1.errors[0].message, /模板删除失败/)
     assert.equal(fs._files.has(SKILL_ROOT + '/rm-atomic/SKILL.md'), true, '模板删除失败时技能必须恢复')
     assert.ok(sub._calls.some((c) => c.join(' ').includes('restore-user')), '模板删除失败应经 restore-user 从完整备份恢复')
     assert.equal((await handlers.get('vwf.catalog.version')({})).workflows, revBefore.workflows)
@@ -1083,7 +1083,8 @@ test('PR#393 R2 审查回归 A1/A7：最终模板写盘失败按原始备份逐�
       assert.match(guard, /own === 'managed' && !GENERATOR/, '受管技能删除前必须校验生成器可用')
       assert.match(guard, /技能生成器不可用[\s\S]{0,80}模板保持原样/, '拒绝时必须说明模板未改动')
       assert.doesNotMatch(guard, /: await rm\(skillDir\)/, '不得保留「无生成器时直接递归删技能」的裸回退')
-      assert.match(guard, /JSON\.parse\(String\(\(detRaw && detRaw\.stdout\)/, '摘下结果必须解析校验，不得把空 stdout 当已摘除')
+      assert.match(guard, /cliOk\(detRaw\)/, '摘下结果必须经统一解析校验，不得把空 stdout 当已摘除')
+      assert.match(hostSrc, /const cliOk = \(r\) => \{[\s\S]{0,260}p\.ok === true/, '解析器必须要求 stdout JSON ok:true 才算成功')
       // 守卫必须位于任何写入动作之前：否则仍会先删技能、再删模板失败而无从恢复
       const guardAt = guard.indexOf("own === 'managed' && !GENERATOR")
       const firstWriteAt = Math.min(
@@ -1098,7 +1099,7 @@ test('PR#393 R2 审查回归 A1/A7：最终模板写盘失败按原始备份逐�
     const rmOk = await invoke({ op: 'remove_workflow', id: 'rm-atomic' })
     assert.equal(rmOk.ok, true, JSON.stringify(rmOk))
     assert.ok(Array.isArray(rmOk.warnings) && rmOk.warnings.length === 1, '清理未完成必须以 warnings 如实告知')
-    assert.match(rmOk.warnings[0], /隔离目录清理未完成.*残件保留待重试/)
+    assert.match(rmOk.warnings[0], /隔离残件待重试/)
     assert.equal(fs._files.has(USER_DIR + '/rm-atomic.json'), false, '模板已删除')
     assert.ok(sub._calls.some((c) => c.join(' ').includes('purge-user')), '提交后应调用 purge-user 清理隔离目录')
     assert.equal((await handlers.get('vwf.catalog.version')({})).workflows, revBefore.workflows + 1, '成功删除推进修订号')
