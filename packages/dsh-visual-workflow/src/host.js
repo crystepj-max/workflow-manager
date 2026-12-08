@@ -1550,25 +1550,24 @@ return {
     // 段收尾闸门：等待本段全部冻结结果。失败（缺失/不可读/摘要不符）→ 结构化 BLOCKED；
     // 成功且段被中止 → 从检查点注入已核验引用自动恢复（返回恢复段结果）。非取消段
     // （无中止能力/竞速）只入档已核验引用，本段不再恢复。
+    async function settleBaselineFreeze(lr, ebc) {
+      if (!ebc || !ebc.pending.size) return null
+      const p = ebc.pending.get(Math.max(...ebc.pending.keys()))
+      const f = await p.promise.catch((err) => ({ ok: false, code: 'FREEZE_FAILED', error: errMsg(err) }))
+      ebc.pending.clear()
+      const out = ebc.kernel.settleFreezeOf(f, p.req, ebc.decl.producerNode, ebc.taskId)
+      if (out.ref) { lr.evaluation_baseline = out.ref; lr.evaluation_baselines = (lr.evaluation_baselines || []).concat([out.ref]) }
+      controlEvent(lr, out.event, out.payload)
+      requestLogicalPersist(lr.logical_run_id)
+      return out
+    }
     async function runBaselineGate(env) {
       const { logicalRec, engineRunId, result, dsl, execScript, meta, scriptArgs, parent, segCtl, taskId, ws, wsIdentity, engine: gateEngine } = env
       const ebc = ebRuns.get(String(engineRunId || ''))
-      if (!ebc || !ebc.pending.size) return null
-      const versions = [...ebc.pending.keys()].sort((a, b) => a - b)
-      const version = versions[versions.length - 1]
-      const pending = ebc.pending.get(version)
-      const frozen = await pending.promise
-      const block = ebc.kernel.gateBlockOf(frozen, pending.req, ebc.decl.producerNode)
-      if (block) {
-        controlEvent(logicalRec, block.event, { version: version, code: String((frozen && frozen.code) || 'FREEZE_FAILED'), error: String((frozen && frozen.error) || ''), claimed: pending.req.claimed_digest, actual: frozen && frozen.digest !== undefined ? String(frozen.digest) : null })
-        requestLogicalPersist(logicalRec.logical_run_id)
-        return { handled: true, blocked: true, version: version, code: block.code, message: block.message, recovery_hint: block.recovery_hint, resume_node: ebc.decl.producerNode }
-      }
-      const ref = ebc.kernel.baselineRefOf(frozen, pending.req, ebc.taskId)
-      logicalRec.evaluation_baseline = ref
-      logicalRec.evaluation_baselines = (logicalRec.evaluation_baselines || []).concat([ref])
-      controlEvent(logicalRec, 'evaluation_baseline_frozen', { version: version, digest: ref.digest, artifact_path: ref.artifact_path })
-      requestLogicalPersist(logicalRec.logical_run_id)
+      const settled = await settleBaselineFreeze(logicalRec, ebc)
+      if (!settled) return null
+      if (settled.block) return settled.block
+      const { version, ref } = settled
       if (!result || result.stopReason !== 'cancelled') return { handled: true, blocked: false, resumed: false }
       // 段被中止：从检查点重建现场，注入已核验基线引用自动恢复
       const ck = extractCheckpoint(runs.get(String(engineRunId)))
@@ -1610,10 +1609,14 @@ return {
         live.delete(resumedId)
         endLogicalSegment(logicalRec, String(engineRunId), 'CANCELLED_BASELINE_FREEZE')
         endLogicalSegment(logicalRec, resumedId, 'ENGINE_ERROR')
+        const rSettled = await settleBaselineFreeze(logicalRec, ebRuns.get(resumedId))
+        ebRuns.delete(resumedId)
         requestLogicalPersist(logicalRec.logical_run_id)
-        const rCk = extractCheckpoint(runs.get(resumedId))
-        const effCk = rCk && !rCk.degraded && rCk.entry ? rCk : ck
-        return { handled: true, blocked: true, version, code: 'EVALUATION_BASELINE_RESUME_FAILED', message: '评价基线恢复段引擎失败：' + errMsg(e), resume_node: effCk.entry, recovery_seed: (await uiResume()).seedFromCheckpoint(effCk), target_run_id: resumedId }
+        return ebc.kernel.resumeFailureOf({
+          decl: ebc.decl, settled: rSettled, activeRef: ref,
+          resumedCk: extractCheckpoint(runs.get(resumedId)), fallbackCk: ck,
+          errMessage: errMsg(e), targetRunId: resumedId, seedFromCheckpoint: (await uiResume()).seedFromCheckpoint,
+        })
       }
       segmentCtrls.delete(resumedId)
       endLogicalSegment(logicalRec, String(engineRunId), 'CANCELLED_BASELINE_FREEZE')
@@ -3683,7 +3686,7 @@ return {
             r.node = baselineGateBlocked.resume_node || ''
             r.decision_id = ''
             r.decision_package = null
-            if (baselineGateBlocked.recovery_seed) r.recovery_seed = baselineGateBlocked.recovery_seed
+            r.recovery_seed = baselineGateBlocked.recovery_seed || null
           })
           if (ws) await markWorkspaceLifecycle(wsIdentity, 'BLOCKED')
           return JSON.stringify({

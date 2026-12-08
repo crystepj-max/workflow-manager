@@ -501,13 +501,128 @@ test('EB10 评价基线自动恢复段引擎失败（EVALUATION_BASELINE_RESUME_
   rmSync(wsx.tmp, { recursive: true, force: true })
 })
 
+test('EB11 评价基线自动恢复段发出新版冻结请求（v2 成功）+ 新检查点后引擎抛错：先结算 v2，再以一致的 v2 基线与检查点续跑', async () => {
+  const wsx = workspaceFixture('# 契约 v1\n判据：A\n')
+  const v1 = createHash('sha256').update(readFileSync(wsx.contractPath)).digest('hex')
+  const eng = makeEngine()
+  const { handlers, events, definedTools, fs } = env({ workspaceSource: wsx.wsSource, execCwd: wsx.execDir, engine: eng })
+  const wfRun = definedTools.find((t) => t.name === 'wf_run')
+  const p = wfRun.execute({ templateId: 'eb-spec', taskId: 't-eb', runDir: '.agent-runs/t-eb' })
+  await until(() => eng.starts.length >= 1, '首段启动')
+  events.get('workflow/start')({ id: 'run-1', meta: { name: 'eb' } })
+  events.get('workflow/log')({ id: 'run-1' }, freezeLine(1, v1))
+  ckptLog(events, 'run-1', 'execute', { confirm: { route: 'READY', contract_digest: v1 } }, { h: [{ round: 1, stage: 'execute' }], rd: 1 })
+  settle(eng, events, 'run-1', 'cancelled')
+  await until(() => eng.starts.length >= 2, '自动基线恢复段启动')
+  events.get('workflow/start')({ id: 'run-2', meta: { name: 'eb' } })
+  // 第 2 段重确认生成 v2 契约、发出 v2 冻结请求并写出确认后检查点，随后引擎抛错
+  writeFileSync(wsx.contractPath, '# 契约 v2\n判据：A + B\n')
+  const v2 = createHash('sha256').update(readFileSync(wsx.contractPath)).digest('hex')
+  assert.notEqual(v2, v1)
+  events.get('workflow/log')({ id: 'run-2' }, freezeLine(2, v2, { version: 1, digest: v1 }))
+  ckptLog(events, 'run-2', 'execute', { confirm: { route: 'READY', contract_digest: v2 } }, { h: [{ round: 1, stage: 'confirm' }, { round: 2, stage: 'execute' }], rd: 2 })
+  eng.reject('run-2', new Error('engine crash after v2 freeze request'))
+  const out = JSON.parse(await p)
+  assert.equal(out.value.status, 'BLOCKED')
+  assert.equal(out.value.code, 'EVALUATION_BASELINE_RESUME_FAILED')
+  assert.equal(out.value.evaluation_baseline_version, 2, '受阻版本必须为已结算的 v2')
+  assert.equal(out.runId, 'run-2')
+  const lrBlocked = readLogical(fs, 't-eb')
+  assert.equal(lrBlocked.lifecycle.state, 'BLOCKED')
+  assert.equal(lrBlocked.evaluation_baseline.version, 2, '活动评价基线必须在抛错收尾时已结算为 v2')
+  assert.equal(lrBlocked.evaluation_baseline.digest, v2)
+  const got = await handlers.get('vwf.logicalRuns.get')({ logical_run_id: 't-eb' })
+  assert.deepEqual(got.record.recovery, {
+    resumable: true, requires_model_override: false, allow_model_override: true,
+    entry_node: 'execute', reason_code: 'EVALUATION_BASELINE_RESUME_FAILED', blocked_reason: null,
+  })
+  const ctrl = await handlers.get('vwf.run.control')({
+    action: 'recover', logical_run_id: 't-eb', run_id: 'run-2', snapshot_revision: 1,
+  })
+  assert.equal(ctrl.ok, true, JSON.stringify(ctrl))
+  await until(() => eng.starts.length >= 3, '第 3 段人工恢复启动')
+  const seg3Args = eng.starts[2].args
+  assert.equal(seg3Args.entry, 'execute', '沿 v2 确认后检查点入口继续')
+  assert.equal(seg3Args.results.confirm.contract_digest, v2, '恢复种子必须携带 v2 confirm 摘要')
+  assert.equal(resumeArgsDigest(eng.starts[2]), v2, '注入执行器的活动评价基线必须是已核验的 v2，不得混用 v1')
+  assert.equal(seg3Args.evaluation_baseline_version, 2)
+  assert.equal(seg3Args.startRound, 2)
+  settle(eng, events, 'run-3', 'completed', {
+    status: 'DONE',
+    results: { confirm: { route: 'READY', contract_digest: v2 }, evaluate: { route: 'PASS', contract_digest: v2 }, closeout: { status: 'DELIVERED' } },
+    completion: { type: 'EVALUATION_PASSED', node: 'closeout', path: '$.status' },
+  })
+  await until(() => readLogical(fs, 't-eb').lifecycle.state === 'COMPLETED', '第 3 段完成')
+  rmSync(wsx.tmp, { recursive: true, force: true })
+})
+
+test('EB12 评价基线自动恢复段发出新版冻结请求（v2 摘要不符失败）+ 新检查点后引擎抛错：阻断为冻结失败并回退确认节点', async () => {
+  const wsx = workspaceFixture('# 契约 v1\n判据：A\n')
+  const v1 = createHash('sha256').update(readFileSync(wsx.contractPath)).digest('hex')
+  const eng = makeEngine()
+  const { handlers, events, definedTools, fs } = env({ workspaceSource: wsx.wsSource, execCwd: wsx.execDir, engine: eng })
+  const wfRun = definedTools.find((t) => t.name === 'wf_run')
+  const p = wfRun.execute({ templateId: 'eb-spec', taskId: 't-eb', runDir: '.agent-runs/t-eb' })
+  await until(() => eng.starts.length >= 1, '首段启动')
+  events.get('workflow/start')({ id: 'run-1', meta: { name: 'eb' } })
+  events.get('workflow/log')({ id: 'run-1' }, freezeLine(1, v1))
+  ckptLog(events, 'run-1', 'execute', { confirm: { route: 'READY', contract_digest: v1 } }, { h: [{ round: 1, stage: 'execute' }], rd: 1 })
+  settle(eng, events, 'run-1', 'cancelled')
+  await until(() => eng.starts.length >= 2, '自动基线恢复段启动')
+  events.get('workflow/start')({ id: 'run-2', meta: { name: 'eb' } })
+  writeFileSync(wsx.contractPath, '# 契约 v2\n判据：A + B\n')
+  const fakeDigest = '0'.repeat(64)
+  events.get('workflow/log')({ id: 'run-2' }, freezeLine(2, fakeDigest, { version: 1, digest: v1 }))
+  ckptLog(events, 'run-2', 'execute', { confirm: { route: 'READY', contract_digest: fakeDigest } }, { rd: 2 })
+  eng.reject('run-2', new Error('engine crash after mismatched v2 freeze'))
+  const out = JSON.parse(await p)
+  assert.equal(out.value.status, 'BLOCKED')
+  assert.equal(out.value.code, 'EVALUATION_BASELINE_DIGEST_MISMATCH', '冻结失败必须阻断为摘要不符，不得采用 execute 检查点')
+  assert.equal(out.runId, 'run-2')
+  const lrBlocked = readLogical(fs, 't-eb')
+  assert.equal(lrBlocked.lifecycle.state, 'BLOCKED')
+  assert.equal(lrBlocked.evaluation_baseline.version, 1, '冻结失败不得覆盖已核验的 v1 基线')
+  assert.equal(lrBlocked.evaluation_baseline.digest, v1)
+  const got = await handlers.get('vwf.logicalRuns.get')({ logical_run_id: 't-eb' })
+  assert.deepEqual(got.record.recovery, {
+    resumable: true, requires_model_override: false, allow_model_override: true,
+    entry_node: 'confirm', reason_code: 'EVALUATION_BASELINE_DIGEST_MISMATCH', blocked_reason: null,
+  })
+  const ctrl = await handlers.get('vwf.run.control')({
+    action: 'recover', logical_run_id: 't-eb', run_id: 'run-2', snapshot_revision: 1,
+  })
+  assert.equal(ctrl.ok, true, JSON.stringify(ctrl))
+  await until(() => eng.starts.length >= 3, '第 3 段回到确认节点启动')
+  const seg3Args = eng.starts[2].args
+  assert.equal(seg3Args.entry, 'confirm', '冻结失败后恢复必须回到确认节点 confirm')
+  assert.equal(seg3Args.results, undefined, '不得把未通过核验的 confirm 脏结果带给确认节点')
+  rmSync(wsx.tmp, { recursive: true, force: true })
+})
+
+test('resumeFailureOf：新版冻结成功但检查点仍停留在旧版摘要时回到确认节点，避免新旧基线错配', () => {
+  const out = ebKernel.resumeFailureOf({
+    decl: { producerNode: 'confirm', digestField: 'contract_digest' },
+    settled: { version: 2, ref: { version: 2, digest: 'b'.repeat(64) } },
+    activeRef: { version: 1, digest: 'a'.repeat(64) },
+    resumedCk: { degraded: false, entry: 'evaluate', results: { confirm: { contract_digest: 'a'.repeat(64) } } },
+    fallbackCk: { degraded: false, entry: 'execute', results: { confirm: { contract_digest: 'a'.repeat(64) } } },
+    errMessage: 'boom',
+    targetRunId: 'run-2',
+    seedFromCheckpoint: (ck) => ({ entry: ck.entry }),
+  })
+  assert.equal(out.code, 'EVALUATION_BASELINE_RESUME_FAILED')
+  assert.equal(out.version, 2)
+  assert.equal(out.resume_node, 'confirm')
+  assert.equal(out.recovery_seed, undefined)
+})
+
 function resumeArgsDigest(req) {
   return req.args && req.args.evaluation_baseline ? req.args.evaluation_baseline.digest : null
 }
 
 // 引用内核冒烟：宿主经 dist 加载的内核必须与仓库源同源（防分发缺件）
 test('内核可加载且导出完整（宿主 dist 加载契约）', () => {
-  for (const k of ['snippetSource', 'parseFreezeRequest', 'freezePayload', 'parseSubprocessJson', 'gateBlockOf', 'baselineRefOf', 'resumeArgsOf', 'verifyPayloadOf', 'conflictOf']) {
+  for (const k of ['snippetSource', 'parseFreezeRequest', 'freezePayload', 'parseSubprocessJson', 'gateBlockOf', 'baselineRefOf', 'resumeArgsOf', 'verifyPayloadOf', 'conflictOf', 'settleFreezeOf', 'resumeFailureOf']) {
     assert.equal(typeof ebKernel[k], 'function', '缺导出：' + k)
   }
 })
