@@ -870,53 +870,94 @@ test('PR#393 R4 A7：detach-user 只做原子摘下（内容完整），purge �
     assert.equal(pg.purged, true)
     assert.equal(fs.existsSync(trashDir), false)
 
-    // 3) 模拟「隔离目录清理时单文件 unlink 失败」：残件只能留在隔离路径，正式路径绝不被残缺目录占回
+    // 3) 注入「单次 unlink 失败」：残件只能留在隔离路径，正式路径绝不被残缺目录占回
+    //    用进程级 fs hook 命中 geteuid==0 / Windows 上 chmod 不生效的环境也无所谓：
+    //    直接改写 js 层的 unlinkSync 行为，跨平台稳定命中目标分支。
     const r2 = writeUserSkill(bp, skillOut, realIo, undefined, { isNew: true })
     assert.equal(r2.ok, true, r2.error)
     const trash2 = path.join(skillOut, '.detached-2')
     execFileSync(process.execPath, [genCli, 'detach-user', r2.dir, bp.id, '--to', trash2], { encoding: 'utf8' })
-    // 构造 unlink 失败：把隔离目录内某文件设为只读目录名占位（用不可删的目录项模拟 EACCES）
-    const blocked = path.join(trash2, 'blocked-dir')
-    fs.mkdirSync(blocked, { recursive: true })
-    fs.writeFileSync(path.join(blocked, 'inner.txt'), 'x', 'utf8')
-    fs.chmodSync(blocked, 0o500)   // 去掉写权限 → 内部 unlink/rmdir 失败
-    let purgeFailed = false
-    try {
-      execFileSync(process.execPath, [genCli, 'purge-user', trash2], { encoding: 'utf8' })
-    } catch (e) {
-      purgeFailed = true
-    }
-    fs.chmodSync(blocked, 0o700)
-    assert.equal(purgeFailed, true, '清理不完整必须返回非零退出码')
+    const hookDir = path.join(tmp, 'hook')
+    fs.mkdirSync(hookDir, { recursive: true })
+    const hookFile = path.join(hookDir, 'fail-unlink.cjs')
+    fs.writeFileSync(hookFile, [
+      "const fs = require('fs');",
+      "const target = process.env.FAIL_UNLINK_TARGET;",
+      "const orig = fs.unlinkSync;",
+      "fs.unlinkSync = function (p) {",
+      "  if (String(p) === target) { const e = new Error('simulated EACCES unlink'); e.code = 'EACCES'; throw e; }",
+      "  return orig.apply(fs, arguments);",
+      "};",
+    ].join('\n'), 'utf8')
+    const blockedRel = path.join(trash2, 'script.mjs')
+    const res = spawnSync(process.execPath, ['-r', hookFile, genCli, 'purge-user', trash2], {
+      encoding: 'utf8',
+      env: { ...process.env, FAIL_UNLINK_TARGET: blockedRel },
+    })
+    assert.notEqual(res.status, 0, '清理不完整必须返回非零退出码：' + (res.stderr || ''))
     assert.equal(fs.existsSync(r2.dir), false, '清理失败时正式路径必须保持已摘除状态，不得被残缺目录占回')
-    assert.equal(fs.existsSync(path.join(trash2, 'SKILL.md')), false, '残件保留在隔离路径（部分已删）')
+    assert.ok(fs.existsSync(blockedRel), '未被删除的残件留在隔离路径')
+    assert.equal(fs.existsSync(path.join(trash2, 'SKILL.md')), false, '其余文件已删——正因如此绝不可移回正式路径')
   } finally { rmTmp(tmp) }
 })
 
-test('PR#393 R4 A6：首次安装发布用 mkdir 独占声明，目标已被占用时失败且不覆盖，发布原子性不依赖检查窗口', () => {
+test('PR#393 R5 A6：首次安装以单次原子拒绝覆盖发布，中断任何时刻都不留空占位，能力缺失时在创建入口前失败', () => {
   const tmp = makeTmp()
   try {
     const installer = path.join(here, '..', '..', 'dsh', 'install-workflow-authoring.sh')
     const src = readFileSync(installer, 'utf8')
-    // 源码不变量：不得再有「先 lstat/lexists 检查、再普通 rename」的回退，也不得用 mv 发布
-    assert.doesNotMatch(src, /lexists\(dst\)[\s\S]{0,200}os\.rename\(/, '不得保留 lexists+os.rename 的检查窗口回退')
-    assert.doesNotMatch(src, /lstatSync\(dst\); exists = true[\s\S]{0,200}renameSync/, '不得保留 lstatSync+renameSync 的检查窗口回退')
-    assert.match(src, /if ! mkdir "\$dst" 2>\/dev\/null; then/, '首次发布必须以 mkdir 原子独占声明目标名')
-    assert.doesNotMatch(src, /mv "\$src" "\$dst"/, '不得用 mv 发布（目标已存在目录时 mv 是移入而非替换）')
 
-    // 行为：目标已存在（模拟并发入口）时安装失败且保留原目标
-    const fakeHome = path.join(tmp, 'home')
-    const dest = path.join(fakeHome, '.dsh', 'skills', 'workflow-authoring')
-    fs.mkdirSync(dest, { recursive: true })
-    fs.writeFileSync(path.join(dest, 'CONCURRENT.txt'), 'keep\n', 'utf8')
-    const r = spawnSync('bash', [installer], {
-      env: { PATH: process.env.PATH, HOME: fakeHome, WORKFLOW_AUTHORING_BACKUP_ROOT: path.join(tmp, 'bk') },
-      encoding: 'utf8',
-    })
-    // 已存在走原子交换路径（本机支持），交换成功后旧目录内容进入备份；此处只断言并发文件不丢失
-    const keptSomewhere = fs.existsSync(path.join(dest, 'CONCURRENT.txt')) ||
-      (fs.existsSync(path.join(tmp, 'bk')) && fs.readdirSync(path.join(tmp, 'bk')).some((n) => fs.existsSync(path.join(tmp, 'bk', n, 'CONCURRENT.txt'))))
-    assert.equal(keptSomewhere, true, '并发出现的入口内容必须被保留（不静默覆盖）')
-    assert.equal(r.status === 0 || /原子/.test(r.stderr), true, '失败时必须是明确的原子能力结论，不得静默成功')
+    // 源码不变量
+    assert.match(src, /atomic_publish_exclusive\(\)/, '必须使用单次原子拒绝覆盖发布原语')
+    assert.match(src, /RENAME_EXCL|renameatx_np/, 'macOS 走 renameatx_np(RENAME_EXCL)')
+    assert.match(src, /RENAME_NOREPLACE|renameat2/, 'Linux 走 renameat2(RENAME_NOREPLACE)')
+    assert.doesNotMatch(src, /atomic_publish_new_dir/, '不得保留 mkdir 占位 + 二次 rename 的中间态实现')
+    assert.doesNotMatch(src, /lexists\(dst\)[\s\S]{0,200}os\.rename\(/, '不得保留 lexists+os.rename 检查窗口')
+    assert.doesNotMatch(src, /mv "\$src" "\$dst"/, '不得用 mv 发布（目标为目录时是移入而非替换）')
+
+    // 行为 1：目标不存在 → 单次发布成功，正式入口一次成型（无空目录中间态可观察）
+    const bin = path.join(tmp, 'bin')
+    fs.mkdirSync(bin, { recursive: true })
+    const fakePy = path.join(bin, 'python3')
+    // 用真实 python3 的 ctypes 原语不方便注入中断，这里直接抽取 shell 函数独立驱动
+    const driver = path.join(tmp, 'drive.sh')
+    const fnSrc = src.slice(src.indexOf('atomic_publish_exclusive() {'), src.indexOf('\n}', src.indexOf('atomic_publish_exclusive() {')) + 2)
+    fs.writeFileSync(driver, 'set -uo pipefail\n' + fnSrc + '\natomic_publish_exclusive "$1" "$2"\necho "rc=$?"\n', 'utf8')
+
+    const okStage = path.join(tmp, 'ok/.stage')
+    fs.mkdirSync(okStage, { recursive: true })
+    fs.writeFileSync(path.join(okStage, 'SKILL.md'), '# v1\n', 'utf8')
+    const okDest = path.join(tmp, 'ok/workflow-authoring')
+    const r1 = spawnSync('bash', [driver, okStage, okDest], { encoding: 'utf8' })
+    assert.match(r1.stdout, /rc=0/)
+    assert.equal(readFileSync(path.join(okDest, 'SKILL.md'), 'utf8'), '# v1\n')
+    assert.equal(fs.existsSync(okStage), false, '暂存目录已被整体重命名，不留残壳')
+
+    // 行为 2：目标已被占用（含「他进程刚建的空目录」）→ rc=2，双方都保持原样
+    const concurrent = path.join(tmp, 'occupied/workflow-authoring')
+    fs.mkdirSync(concurrent, { recursive: true })
+    const s2 = path.join(tmp, 'occupied/.stage')
+    fs.mkdirSync(s2, { recursive: true })
+    fs.writeFileSync(path.join(s2, 'SKILL.md'), '# v2\n', 'utf8')
+    const r2 = spawnSync('bash', [driver, s2, concurrent], { encoding: 'utf8' })
+    assert.match(r2.stdout, /rc=2/, '目标已存在必须返回 2（保留现场失败）')
+    assert.equal(fs.existsSync(path.join(s2, 'SKILL.md')), true, '失败时暂存目录必须完整保留')
+    assert.equal(fs.readdirSync(concurrent).length, 0, '并发出现的空目录不得被替换成安装内容')
+
+    // 行为 3：能力不可用（无 python3）→ rc=1，且在创建正式入口前失败（目标始终不存在）
+    const noPyBin = path.join(tmp, 'nopy')
+    fs.mkdirSync(noPyBin, { recursive: true })
+    for (const tool of ['bash']) {
+      const resolved = spawnSync('which', [tool], { encoding: 'utf8' }).stdout.trim()
+      if (resolved && fs.existsSync(resolved)) fs.symlinkSync(resolved, path.join(noPyBin, tool))
+    }
+    const s3 = path.join(tmp, 'nopy-case/.stage')
+    fs.mkdirSync(s3, { recursive: true })
+    fs.writeFileSync(path.join(s3, 'SKILL.md'), '# v3\n', 'utf8')
+    const noPyDest = path.join(tmp, 'nopy-case/workflow-authoring')
+    const r3 = spawnSync('bash', [driver, s3, noPyDest], { encoding: 'utf8', env: { PATH: noPyBin } })
+    assert.match(r3.stdout, /rc=1/, '能力不可用必须返回 1')
+    assert.equal(fs.existsSync(noPyDest), false, '能力不可用时绝不在正式路径留下任何东西')
+    assert.equal(fs.existsSync(path.join(s3, 'SKILL.md')), true, '暂存目录保持完整')
   } finally { rmTmp(tmp) }
 })

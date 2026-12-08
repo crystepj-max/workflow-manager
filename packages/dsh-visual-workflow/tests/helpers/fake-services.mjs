@@ -183,6 +183,54 @@ export function makeSubprocess({ failPattern = null, fs = null, compileScript = 
         ;({ stdout, exitCode } = hostCall(nodeIsolationHost, spec))
       } else if (argvStr.includes('rmSync')) {
         if (fs) fs._files.delete(spec.argv[spec.argv.length - 1])
+      } else if (argvStr.includes('generate.mjs') && spec.argv.includes('detach-user')) {
+        // A7/A8 两阶段协议：detach 只做原子摘下（不删除内容），真实 CLI 返回 JSON 契约
+        const toIdx = spec.argv.indexOf('--to')
+        const trash = toIdx >= 0 ? spec.argv[toIdx + 1] : null
+        const idIdx = spec.argv.indexOf('detach-user') + 1
+        const dir = spec.argv[idIdx]
+        if (fs) {
+          const prefix = dir + '/'
+          const moved = [...fs._files.keys()].filter((k) => k === dir || k.startsWith(prefix))
+          if (prefix && trash && moved.length) {
+            for (const k of moved) {
+              const rel = k.slice(prefix.length)
+              fs._files.set(rel ? trash + '/' + rel : (trash + '/' + String(dir).split('/').pop()), fs._files.get(k))
+              fs._files.delete(k)
+            }
+            stdout = JSON.stringify({ ok: true, detached: true, dir, trash })
+          } else {
+            stdout = JSON.stringify({ ok: true, detached: false, reason: 'missing', dir })
+          }
+        } else {
+          stdout = JSON.stringify({ ok: true, detached: false, reason: 'missing', dir })
+        }
+      } else if (argvStr.includes('generate.mjs') && spec.argv.includes('purge-user')) {
+        const dir = spec.argv[spec.argv.indexOf('purge-user') + 1]
+        if (fs && dir) {
+          const prefix = dir + '/'
+          for (const k of [...fs._files.keys()]) if (k === dir || k.startsWith(prefix)) fs._files.delete(k)
+        }
+        stdout = JSON.stringify({ ok: true, purged: true, dir })
+      } else if (argvStr.includes('generate.mjs') && spec.argv.includes('restore-user')) {
+        // A1/A7 回滚：把隔离备份原样换回正式技能目录
+        const i = spec.argv.indexOf('restore-user')
+        const dir = spec.argv[i + 1]
+        const id = spec.argv[i + 2]
+        const trash = spec.argv[i + 3]
+        let restored = false
+        if (fs && dir && trash) {
+          const prefix = trash + '/'
+          const moved = [...fs._files.keys()].filter((k) => k === trash || k.startsWith(prefix))
+          for (const k of moved) {
+            const rel = k.slice(prefix.length)
+            const base = String(dir).split('/').pop()
+            fs._files.set(rel ? dir + '/' + rel : (dir + '/' + base), fs._files.get(k))
+            fs._files.delete(k)
+            restored = true
+          }
+        }
+        stdout = JSON.stringify({ ok: true, restored, dir, id })
       } else if (failPattern && failPattern.test(argvStr)) {
         exitCode = 1
         stderr = '❌ 蓝图校验失败：$.id 测试错误'

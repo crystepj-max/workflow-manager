@@ -100,7 +100,7 @@ function makeLlm({ fail = {}, noStream = false, internalError = false } = {}) {
   return llm
 }
 
-function setup({ failPattern, withLlm = true, llmOpts = {}, withFs = true, withSubprocess = true, withAgents = true, extraFiles = {}, subOpts = {}, sessionCwd = null } = {}) {
+function setup({ failPattern, withLlm = true, llmOpts = {}, withFs = true, withSubprocess = true, withAgents = true, extraFiles = {}, subOpts = {}, sessionCwd = null, repoRoot = undefined } = {}) {
   const seed = {
     [REPO + '/.generated/official-builtin/vwf-dsl.json']: OFFICIAL_BUILTIN,
     [REPO + '/scripts/validate-core.cjs']: validatorCoreSrc,
@@ -117,6 +117,7 @@ function setup({ failPattern, withLlm = true, llmOpts = {}, withFs = true, withS
     fs,
     subprocess: sub,
     sandboxPolicy,
+    ...(repoRoot === undefined ? {} : { repoRoot }),
     agents: withAgents ? { currentInitiator: () => initiator, requireInitiator: () => (initiator || {}) } : undefined,
     ...(llm ? { llm } : {}),
   })
@@ -351,6 +352,9 @@ test('WFM-1330：save_workflow 新建、防撞名、更新、内置只读与 For
   assert.equal(rmMissing.ok, false)
 
   // 6. 删除自定义模板，清理 JSON 与 Skill 目录并从清单消失
+  fs._files.set(SKILL_ROOT + '/official-builtin-fork/SKILL.md', '# fork\n')
+  fs._files.set(SKILL_ROOT + '/official-builtin-fork/script.mjs', '// fork\n')
+  fs._files.set(SKILL_ROOT + '/official-builtin-fork/meta.json', JSON.stringify({ managedBy: 'dsh-visual-workflow', templateId: 'official-builtin-fork', name: 'vwf-official-builtin-fork' }))
   const rmOk = await invoke({ op: 'remove_workflow', id: 'official-builtin-fork' })
   assert.equal(rmOk.ok, true, JSON.stringify(rmOk.errors))
   assert.ok(!fs._files.has(USER_DIR + '/official-builtin-fork.json'))
@@ -1069,6 +1073,25 @@ test('PR#393 R2 审查回归 A1/A7：最终模板写盘失败按原始备份逐�
     assert.ok(sub._calls.some((c) => c.join(' ').includes('restore-user')), '模板删除失败应经 restore-user 从完整备份恢复')
     assert.equal((await handlers.get('vwf.catalog.version')({})).workflows, revBefore.workflows)
     tplDeleteFail = false
+
+    // 2a-bis) A8：生成器未配置时，删除必须在任何写入之前被拒绝。
+    //   GENERATOR 由 CODE_ROOT 派生且 loadHost 不支持置空，这里直接对宿主源码做守卫断言，
+    //   并用「删除路径不含任何裸递归删除技能」的结构性检查防止回退。
+    {
+      const hostSrc = readFileSync(join(here, '..', 'src', 'host.js'), 'utf8')
+      const guard = hostSrc.slice(hostSrc.indexOf("registerRpc('vwf.workflows.remove'"))
+      assert.match(guard, /own === 'managed' && !GENERATOR/, '受管技能删除前必须校验生成器可用')
+      assert.match(guard, /技能生成器不可用[\s\S]{0,80}模板保持原样/, '拒绝时必须说明模板未改动')
+      assert.doesNotMatch(guard, /: await rm\(skillDir\)/, '不得保留「无生成器时直接递归删技能」的裸回退')
+      assert.match(guard, /JSON\.parse\(String\(\(detRaw && detRaw\.stdout\)/, '摘下结果必须解析校验，不得把空 stdout 当已摘除')
+      // 守卫必须位于任何写入动作之前：否则仍会先删技能、再删模板失败而无从恢复
+      const guardAt = guard.indexOf("own === 'managed' && !GENERATOR")
+      const firstWriteAt = Math.min(
+        ...['detach-user', 'restore-user', 'purge-user'].map((s) => { const i = guard.indexOf(s); return i < 0 ? Infinity : i }),
+        guard.indexOf('await rm(file)'),
+      )
+      assert.ok(guardAt >= 0 && guardAt < firstWriteAt, '生成器守卫必须先于摘除/删除/清理动作')
+    }
 
     // 2c) 清理失败 → 删除已提交，返回 ok:true + 明确 warnings，残件留在隔离路径
     purgeFail = true

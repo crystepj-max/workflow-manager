@@ -241,10 +241,10 @@ test('WFM-1330：install-workflow-authoring.sh 默认安装、幂等备份切换
   assert.equal(fs.readdirSync(path.dirname(defaultDest)).some((n) => n.includes('.stage.')), false, '失败后不得残留暂存目录')
   fs.unlinkSync(keepMarker)
 
-  // 10. A6 R2：无 python3 时（仅提供基础工具 + node），首次安装与共享软链替换走针对目标路径本身的原语，不跟随旧软链也不误删实体目录
+  // 10. A6 R5：无 python3（缺少 renameatx_np/renameat2 原语）时，必须在写入任何东西之前
+  //     失败，且正式入口始终不存在——不得降级到普通 rename 去冒并发覆盖风险。
   const noPyHome = path.join(tmp, 'nopy-home')
   const noPyAgents = path.join(noPyHome, '.agents', 'skills')
-  const noPyAgentsLink = path.join(noPyAgents, 'workflow-authoring')
   const noPyDest = path.join(noPyHome, '.dsh', 'skills', 'workflow-authoring')
   const noPyBin = path.join(tmp, 'nopy-bin')
   fs.mkdirSync(noPyAgents, { recursive: true })
@@ -254,7 +254,6 @@ test('WFM-1330：install-workflow-authoring.sh 默认安装、幂等备份切换
     if (resolved && fs.existsSync(resolved)) fs.symlinkSync(resolved, path.join(noPyBin, tool))
   }
   fs.symlinkSync(process.execPath, path.join(noPyBin, 'node'))
-  fs.symlinkSync(oldTarget, noPyAgentsLink)
   const r10 = spawnSync('bash', [INSTALLER], {
     env: {
       PATH: noPyBin,
@@ -263,12 +262,10 @@ test('WFM-1330：install-workflow-authoring.sh 默认安装、幂等备份切换
     },
     encoding: 'utf8',
   })
-  assert.equal(r10.status, 0, r10.stderr)
-  assert.ok(fs.existsSync(path.join(noPyDest, 'SKILL.md')))
-  assert.ok(fs.lstatSync(noPyAgentsLink).isSymbolicLink())
-  assert.equal(fs.readlinkSync(noPyAgentsLink), noPyDest, '无 python3 时旧软链仍须被直接替换到新真源')
-  assert.equal(fs.existsSync(path.join(oldTarget, 'workflow-authoring')), false, '无 python3 时绝不可把新软链移入旧软链指向的目录')
-  assert.equal(fs.readdirSync(noPyAgents).some((n) => n.includes('.link')), false, '无 python3 时不得残留独占暂存目录')
+  assert.notEqual(r10.status, 0, '原子拒绝覆盖能力不可用时必须明确失败')
+  assert.match(r10.stderr, /原子拒绝覆盖发布不可用|目标路径已被占用/)
+  assert.equal(fs.existsSync(noPyDest), false, '能力不可用时不得在正式路径留下任何东西（含空占位）')
+  assert.equal(fs.readdirSync(path.dirname(noPyDest)).some((n) => n.includes('.stage.')), false, '失败后不得残留暂存目录')
 
   // 源码不变量：禁止先移走正式目录的回退路径、禁止 mv -f 覆盖软链、禁止 mktemp -u 未独占路径、禁止失败删 $host_entry
   const installerSrc = fs.readFileSync(INSTALLER, 'utf8')

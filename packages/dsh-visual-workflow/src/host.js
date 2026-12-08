@@ -1642,19 +1642,24 @@ return {
       if (prevText === null) return fail('用户模板不存在：' + id, '$.id')
       const skillDir = d.skillRoot + '/' + id
       const own = await inspectSkillDir(skillDir, id)
+      // A8：受管技能的摘除/恢复/清理全部经生成器完成「完整目录」两阶段协议。
+      // 生成器不可用时必须在任何写入之前拒绝——否则会出现「技能已永久删除、模板仍在且无从恢复」。
+      if (own === 'managed' && !GENERATOR) {
+        return fail('技能生成器不可用：无法安全删除受管技能 ' + id + '（模板保持原样）。请修复插件安装后重试。', '$.id')
+      }
       // A7：受管技能先原子摘下到同父隔离目录（内容完整），模板删除成功后再清理隔离目录。
       // 任一步失败都以「完整」目录为恢复源，绝不让已部分清理的残件回到正式路径。
       const trashDir = d.skillRoot + '/.' + id + '.rm-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
       let detached = false
-      if (own !== 'foreign') {
-        const detRaw = GENERATOR
-          ? await runNode([GENERATOR, 'detach-user', skillDir, id, '--to', trashDir], { graceMs: 30000 })
-          : await rm(skillDir)
+      if (own === 'managed') {
+        const detRaw = await runNode([GENERATOR, 'detach-user', skillDir, id, '--to', trashDir], { graceMs: 30000 })
         const det = cliResultOk(detRaw)
         if (!det.ok) return fail('受管技能摘除失败（模板未改动）：' + det.err)
-        // detached 仅当 CLI 确实摘下了目录（missing 时返回 detached:false，无需恢复/清理）
-        const detJson = String((detRaw && detRaw.stdout) || '').trim()
-        try { detached = JSON.parse(detJson).detached === true } catch (e) { detached = true }
+        // 只有明确回报 detached:true 才认为已摘下；输出不可解析按失败处理，不做乐观假设
+        let detJson = null
+        try { detJson = JSON.parse(String((detRaw && detRaw.stdout) || '').trim()) } catch (e) { detJson = null }
+        if (!detJson || detJson.ok !== true) return fail('受管技能摘除结果不可解析（模板未改动）：' + String((detRaw && detRaw.stdout) || '').slice(0, 200))
+        detached = detJson.detached === true
       }
       const r = await rm(file)
       if (!r.ok) {
