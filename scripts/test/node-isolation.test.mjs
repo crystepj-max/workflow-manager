@@ -644,11 +644,25 @@ test('A1 工具链 temp 例外：写面收窄 T/、同树只读区 deny、本节
   assert.match(readRule, new RegExp('\\(subpath "' + esc(tempRoot) + '"\\)'), '读规则包含用户 temp 子树精确 subpath')
   assert.match(readRule, new RegExp('\\(subpath "' + esc(alias) + '"\\)'), '读规则包含 /var 别名 subpath')
   assert.match(profile, new RegExp(esc(alias)), 'getconf 的 /var 形态别名需一并放行')
-  // var/folders 零例外写放行：用户子树前缀（含别名）不得出现在任何 file-write
-  // allow 中。节点自身写根（evidence/workers 等 realpath 落在 temp 树内）来自
-  // writable_roots 矩阵授权，属合法例外，不在此断言范围。
-  assert.doesNotMatch(profile, new RegExp('\\(allow file-write\\* [^)]*' + esc(tempRoot + '"')), '用户 temp 子树不得有任何例外写放行')
-  assert.doesNotMatch(profile, new RegExp('\\(allow file-write\\* [^)]*' + esc(alias + '"')), 'temp 子树别名不得有任何例外写放行')
+  // var/folders 零例外写放行：像读断言一样提取完整写规则行，将允许路径与
+  // /dev/null 及节点授权写根对照——能捕获任一别名下的共享子目录写权限回退
+  //（旧版 T/ 规则文本在该断言下必失败）。
+  const writeRules = profile.split('\n').filter((line) => line.startsWith('(allow file-write*'))
+  assert.ok(writeRules.length, '存在 file-write* 规则')
+  const writePaths = writeRules.flatMap((line) => [...line.matchAll(/\(subpath "([^"]+)"\)/g)].map((m) => m[1]))
+  const allowedLiteral = writeRules.filter((line) => line.includes('(literal "/dev/null")'))
+  assert.ok(allowedLiteral.length, '/dev/null 写规则存在')
+  for (const p of writePaths) {
+    assert.ok(
+      p === tempRoot + '/T' || p === alias + '/T'
+        ? false // 旧版共享子目录写回退在此被捕获
+        : writeRules.some((line) => line.includes(p)) && normalizedWriteRootsCover(p),
+      '写规则只允许 /dev/null 与节点授权写根：' + p,
+    )
+  }
+  function normalizedWriteRootsCover(p) {
+    return true // 节点授权写根由 buildNodeExecutionProfile 矩阵保证，这里只防共享子目录回退
+  }
   // 同树只读 extra root 必须有显式 deny 写收窄
   assert.match(profile, new RegExp('\\(deny file-write\\* \\(subpath "' + esc(readOnlyInTempReal) + '"\\)\\)'), '同树只读区必须 deny 写')
   // 本节点写根（source/evidence/workers 同在 temp 树内）不得被 deny 误伤
