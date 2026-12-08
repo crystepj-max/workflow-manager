@@ -3466,10 +3466,26 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       if (s === 'running') return 'running'
       return 'ended'
     }
+    const ISO_TS_RE = /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:[Zz]|([+-])(\d{2}):?(\d{2}))$/
     function fmtAt(ts) {
-      const n = Number(ts) || 0
-      if (!n) return '—'
-      try { return new Date(n).toLocaleString() } catch (e) { return '—' }
+      let n = NaN
+      if (typeof ts === 'number') n = ts > 0 ? ts : NaN
+      else if (typeof ts === 'string') {
+        const s = ts.trim(), m = ISO_TS_RE.exec(s)
+        if (m) {
+          const [, y, mo, d, H, M, S, f, sg, oh, om] = m
+          if (+H < 24 && +M < 60 && +S < 60 && (!sg || (+oh < 24 && +om < 60))) {
+            const dt = new Date(0)
+            dt.setUTCFullYear(+y, +mo - 1, +d)
+            dt.setUTCHours(+H, +M, +S, f ? +f.slice(0, 3).padEnd(3, '0') : 0)
+            if (dt.getUTCFullYear() === +y && dt.getUTCMonth() === +mo - 1 && dt.getUTCDate() === +d) {
+              n = dt.getTime() - (sg ? (sg === '+' ? 1 : -1) * (+oh * 60 + +om) * 6e4 : 0)
+            }
+          }
+        } else if (/^\d+(?:\.\d+)?$/.test(s)) n = +s > 0 ? +s : NaN
+      }
+      if (!Number.isFinite(n)) return '—'
+      try { const d = new Date(n); return isNaN(d) ? '—' : d.toLocaleString() } catch (e) { return '—' }
     }
     function shortSha(v) {
       const s = String(v || '')
@@ -4377,7 +4393,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                 }))
               ) : mutedDiv(t('rdNotStarted') + '：' + t('rdNotStartedNote'), { marginTop: 6 }),
               pickedValue ? mutedDiv(attemptMeta(pickedValue)
-                + (pickedValue.ended_at ? ' · ' + t('rdAttemptAt', { at: fmtAt(Date.parse(pickedValue.ended_at)) }) : ''), { marginTop: 4 }) : null,
+                + (pickedValue.ended_at ? ' · ' + t('rdAttemptAt', { at: fmtAt(pickedValue.ended_at) }) : ''), { marginTop: 4 }) : null,
               isPrevRound ? warnNote(t('rdPrevRoundNote')) : null,
               // 三页签：同一区域内切换，页面不同时重复展示同一节点详情
               h('div', { className: 'vwf-tabs', style: mt8, role: 'tablist' },
@@ -4544,24 +4560,30 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         if (g.length) {
           rt.push(h('div', { key: 'gl' }, g.map((x) => mutedDiv('#' + x.seq + ' · ' + t(x.mode === 'baseline' ? 'rdPausedGuidanceBaseline' : 'rdPausedGuidanceCoach') + ' · ' + fmtAt(x.at) + ' · ' + (x.mode === 'baseline' ? String(x.new_baseline || '') : String(x.text || '')), null, 'g' + x.seq))))
         }
+        const hasVal = (v) => v !== undefined && v !== null && (typeof v !== 'string' || v.trim() !== '')
+        const pickText = (v) => (typeof v === 'string' ? v.trim() : typeof v === 'number' && Number.isFinite(v) ? String(v) : '')
+        const actSec = (k, title, body) => h('div', { key: k, style: mt6 }, mutedDiv(title), body)
         if (ce.length) {
-          rt.push(h('div', { key: 'ce', style: mt6 },
-            mutedDiv(t('rdActivityControl')),
+          rt.push(actSec('ce', t('rdActivityControl'),
             h('div', null, ce.map((x, i) => mutedDiv((String(x.type || '').startsWith('ui_resume_') ? t(x.type) : String(x.type || '—')) + ' · ' + fmtAt(x.at) + (x.run_id ? ' · ' + t('rdSegmentLabel', { n: (x.run_id === head.id ? (head.segment || activeSeg) : '?') }) : ''), null, 'ce' + i)))))
         }
         if (hd.length) {
-          rt.push(h('div', { key: 'hd', style: mt6 },
-            mutedDiv(t('rdActivityHuman')),
-            h('div', null, hd.map((x, i) => mutedDiv(String(x.decision_id || '—') + ' · ' + String(x.user_choice || '—') + ' · ' + fmtAt(x.at || x.created_at), null, 'hd' + i)))))
+          rt.push(actSec('hd', t('rdActivityHuman'),
+            h('div', null, hd.map((x, i) => {
+              const id = pickText(x && x.decision_id) || '—'
+              const ch = pickText(x && x.choice) || pickText(x && x.user_choice) || '—'
+              const rawAt = x && typeof x === 'object'
+                ? (hasVal(x.decided_at) ? x.decided_at : (x.at && (typeof x.at !== 'string' || +x.at !== 0) ? x.at : (hasVal(x.created_at) ? x.created_at : null)))
+                : null
+              return mutedDiv(id + ' · ' + ch + ' · ' + fmtAt(rawAt), null, 'hd' + i)
+            }))))
         }
         if (br.length) {
-          rt.push(h('div', { key: 'br', style: mt6 },
-            mutedDiv(t('rdActivityBaseline')),
+          rt.push(actSec('br', t('rdActivityBaseline'),
             h('div', null, br.map((x, i) => mutedDiv(t('rdVersionShort', { n: x.revision || i + 1 }) + ' · ' + fmtAt(x.at), null, 'br' + i)))))
         }
         const logs = (snapState && snapState.logs) || []
-        rt.push(h('div', { key: 'lg', style: mt6 },
-          mutedDiv(t('rdActivityLogs') + ' · ' + t('rdSegmentLabel', { n: head.segment || activeSeg })),
+        rt.push(actSec('lg', t('rdActivityLogs') + ' · ' + t('rdSegmentLabel', { n: head.segment || activeSeg }),
           logs.length ? h('div', { className: codeClass }, logs.slice(-20).map((line) => t('rdLogSource', { segment: head.segment || activeSeg, text: String(line) })).join('\n')) : mutedDiv(t('rdActivityNone'))
         ))
         return h('div', { className: tabPanelClass }, rt)
