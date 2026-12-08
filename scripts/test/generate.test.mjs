@@ -915,34 +915,49 @@ test('PR#393 R5 A6：首次安装以单次原子拒绝覆盖发布，中断任�
     assert.doesNotMatch(src, /lexists\(dst\)[\s\S]{0,200}os\.rename\(/, '不得保留 lexists+os.rename 检查窗口')
     assert.doesNotMatch(src, /mv "\$src" "\$dst"/, '不得用 mv 发布（目标为目录时是移入而非替换）')
 
-    // 行为 1：目标不存在 → 单次发布成功，正式入口一次成型（无空目录中间态可观察）
-    const bin = path.join(tmp, 'bin')
-    fs.mkdirSync(bin, { recursive: true })
-    const fakePy = path.join(bin, 'python3')
+    // 该原语依赖 renameatx_np(RENAME_EXCL) / renameat2(RENAME_NOREPLACE)，仅 Darwin/Linux 可用。
+    // Windows（含 Git Bash）上能力缺失，按脚本契约只应「创建正式入口前失败」——
+    // 成功路径与占用路径只在支持原语的平台断言，避免平台差异导致用例失真。
+    const supportsExclusiveRename = process.platform === 'darwin' || process.platform === 'linux'
+
     // 用真实 python3 的 ctypes 原语不方便注入中断，这里直接抽取 shell 函数独立驱动
     const driver = path.join(tmp, 'drive.sh')
     const fnSrc = src.slice(src.indexOf('atomic_publish_exclusive() {'), src.indexOf('\n}', src.indexOf('atomic_publish_exclusive() {')) + 2)
     fs.writeFileSync(driver, 'set -uo pipefail\n' + fnSrc + '\natomic_publish_exclusive "$1" "$2"\necho "rc=$?"\n', 'utf8')
+    const runDriver = (stage, dest, env) => spawnSync('bash', [driver, stage, dest], { encoding: 'utf8', ...(env ? { env } : {}) })
 
-    const okStage = path.join(tmp, 'ok/.stage')
-    fs.mkdirSync(okStage, { recursive: true })
-    fs.writeFileSync(path.join(okStage, 'SKILL.md'), '# v1\n', 'utf8')
-    const okDest = path.join(tmp, 'ok/workflow-authoring')
-    const r1 = spawnSync('bash', [driver, okStage, okDest], { encoding: 'utf8' })
-    assert.match(r1.stdout, /rc=0/)
-    assert.equal(readFileSync(path.join(okDest, 'SKILL.md'), 'utf8'), '# v1\n')
-    assert.equal(fs.existsSync(okStage), false, '暂存目录已被整体重命名，不留残壳')
+    if (supportsExclusiveRename) {
+      // 行为 1：目标不存在 → 单次发布成功，正式入口一次成型（无空目录中间态可观察）
+      const okStage = path.join(tmp, 'ok/.stage')
+      fs.mkdirSync(okStage, { recursive: true })
+      fs.writeFileSync(path.join(okStage, 'SKILL.md'), '# v1\n', 'utf8')
+      const okDest = path.join(tmp, 'ok/workflow-authoring')
+      const r1 = runDriver(okStage, okDest)
+      assert.match(r1.stdout, /rc=0/)
+      assert.equal(readFileSync(path.join(okDest, 'SKILL.md'), 'utf8'), '# v1\n')
+      assert.equal(fs.existsSync(okStage), false, '暂存目录已被整体重命名，不留残壳')
 
-    // 行为 2：目标已被占用（含「他进程刚建的空目录」）→ rc=2，双方都保持原样
-    const concurrent = path.join(tmp, 'occupied/workflow-authoring')
-    fs.mkdirSync(concurrent, { recursive: true })
-    const s2 = path.join(tmp, 'occupied/.stage')
-    fs.mkdirSync(s2, { recursive: true })
-    fs.writeFileSync(path.join(s2, 'SKILL.md'), '# v2\n', 'utf8')
-    const r2 = spawnSync('bash', [driver, s2, concurrent], { encoding: 'utf8' })
-    assert.match(r2.stdout, /rc=2/, '目标已存在必须返回 2（保留现场失败）')
-    assert.equal(fs.existsSync(path.join(s2, 'SKILL.md')), true, '失败时暂存目录必须完整保留')
-    assert.equal(fs.readdirSync(concurrent).length, 0, '并发出现的空目录不得被替换成安装内容')
+      // 行为 2：目标已被占用（含「他进程刚建的空目录」）→ rc=2，双方都保持原样
+      const concurrent = path.join(tmp, 'occupied/workflow-authoring')
+      fs.mkdirSync(concurrent, { recursive: true })
+      const s2 = path.join(tmp, 'occupied/.stage')
+      fs.mkdirSync(s2, { recursive: true })
+      fs.writeFileSync(path.join(s2, 'SKILL.md'), '# v2\n', 'utf8')
+      const r2 = runDriver(s2, concurrent)
+      assert.match(r2.stdout, /rc=2/, '目标已存在必须返回 2（保留现场失败）')
+      assert.equal(fs.existsSync(path.join(s2, 'SKILL.md')), true, '失败时暂存目录必须完整保留')
+      assert.equal(fs.readdirSync(concurrent).length, 0, '并发出现的空目录不得被替换成安装内容')
+    } else {
+      // 不支持原语的平台：任何一次发布都必须失败，且正式路径不得被创建
+      const stage = path.join(tmp, 'nonsup/.stage')
+      fs.mkdirSync(stage, { recursive: true })
+      fs.writeFileSync(path.join(stage, 'SKILL.md'), '# non\n', 'utf8')
+      const dest = path.join(tmp, 'nonsup/workflow-authoring')
+      const r = runDriver(stage, dest)
+      assert.match(r.stdout, /rc=1/, '不支持原子拒绝覆盖时必须返回 1')
+      assert.equal(fs.existsSync(dest), false, '能力缺失时不得创建正式入口')
+      assert.equal(fs.existsSync(path.join(stage, 'SKILL.md')), true, '暂存目录保持完整')
+    }
 
     // 行为 3：能力不可用（无 python3）→ rc=1，且在创建正式入口前失败（目标始终不存在）
     const noPyBin = path.join(tmp, 'nopy')
@@ -955,7 +970,7 @@ test('PR#393 R5 A6：首次安装以单次原子拒绝覆盖发布，中断任�
     fs.mkdirSync(s3, { recursive: true })
     fs.writeFileSync(path.join(s3, 'SKILL.md'), '# v3\n', 'utf8')
     const noPyDest = path.join(tmp, 'nopy-case/workflow-authoring')
-    const r3 = spawnSync('bash', [driver, s3, noPyDest], { encoding: 'utf8', env: { PATH: noPyBin } })
+    const r3 = runDriver(s3, noPyDest, { PATH: noPyBin })
     assert.match(r3.stdout, /rc=1/, '能力不可用必须返回 1')
     assert.equal(fs.existsSync(noPyDest), false, '能力不可用时绝不在正式路径留下任何东西')
     assert.equal(fs.existsSync(path.join(s3, 'SKILL.md')), true, '暂存目录保持完整')
