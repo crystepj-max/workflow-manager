@@ -133,7 +133,10 @@ test('冻结基线输入缺失或摘要变化时，节点启动前拒绝交接',
   assert.throws(() => prepareNodeArtifacts(f.workspace, f.context('evaluate', 'evaluator'), binding, node), /冻结基线.*摘要/)
 })
 
-test('真实 macOS 沙箱允许读取声明输入，拒绝改写输入和 canonical 产物', { skip: process.platform !== 'darwin' }, (t) => {
+const seatbeltApplicable = process.platform === 'darwin'
+  && spawnSync('/usr/bin/sandbox-exec', ['-p', '(version 1)', '/bin/true'], { encoding: 'utf8' }).status === 0
+
+test('真实 macOS 沙箱允许读取声明输入，拒绝改写输入和 canonical 产物', { skip: !seatbeltApplicable ? '真实 Seatbelt 仅支持 macOS 且要求本进程可 sandbox_apply；本环境未验证隔离保证' : false }, (t) => {
   const f = fixture(t)
   mkdirSync(join(f.project, f.binding.runDir), { recursive: true })
   writeFileSync(join(f.project, f.binding.runDir, 'evaluation-contract.md'), '冻结输入\n')

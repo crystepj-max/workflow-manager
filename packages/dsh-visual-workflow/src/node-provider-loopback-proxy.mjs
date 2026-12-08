@@ -1,219 +1,148 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto'
+import dgram from 'node:dgram'
 import http from 'node:http'
 import net from 'node:net'
-import tls from 'node:tls'
+import { once } from 'node:events'
+import { BRIDGE_MAX_LINE, encodeBridgeLine } from './node-provider-bridge-protocol.mjs'
 
-const MODEL_HOST = 'api.deepseek.com'
-const MODEL_PORT = 443
-const MAX_OPEN_SOCKETS = 16
-const CONNECT_TIMEOUT_MS = 15000
-const MAX_PROXY_RESPONSE_BYTES = 16 * 1024
+const HOST = '127.0.0.1'
+const MAX_REQUEST_MS = 300000
 
-function proxyValue(env, lower, upper) {
-  const lowercase = typeof env[lower] === 'string' ? env[lower].trim() : ''
-  if (lowercase) return lowercase
-  const uppercase = typeof env[upper] === 'string' ? env[upper].trim() : ''
-  return uppercase || ''
-}
-
-function noProxyMatches(host, port, value) {
-  const entries = String(value || '').split(',').map((entry) => entry.trim().toLowerCase()).filter(Boolean)
-  return entries.some((entry) => {
-    if (entry === '*') return true
-    const normalized = entry.startsWith('.') ? entry.slice(1) : entry
-    const colon = normalized.lastIndexOf(':')
-    const entryPort = colon > 0 ? normalized.slice(colon + 1) : ''
-    const entryHost = colon > 0 ? normalized.slice(0, colon) : normalized
-    if (entryPort && entryPort !== String(port)) return false
-    return host === entryHost || host.endsWith('.' + entryHost)
+function bindLocal(owner, listen) {
+  return new Promise((resolve, reject) => {
+    owner.once('error', reject)
+    listen(() => { owner.off('error', reject); resolve() })
   })
 }
 
-export function resolveModelUpstreamProxy(env = process.env) {
-  const noProxy = proxyValue(env, 'no_proxy', 'NO_PROXY')
-  if (noProxyMatches(MODEL_HOST, MODEL_PORT, noProxy)) return null
-  const raw = proxyValue(env, 'https_proxy', 'HTTPS_PROXY')
-    || proxyValue(env, 'http_proxy', 'HTTP_PROXY')
-    || proxyValue(env, 'all_proxy', 'ALL_PROXY')
-  if (!raw) return null
-  let url
-  try { url = new URL(raw) } catch { throw new Error('configured outbound proxy URL is invalid') }
-  if (!['http:', 'https:'].includes(url.protocol) || !url.hostname) {
-    throw new Error('configured outbound proxy must use HTTP or HTTPS')
+function closeLocal(owner) {
+  return new Promise(resolve => {
+    try { owner.close(resolve) } catch { resolve() }
+  })
+}
+
+async function reserveOtherTransports(port, reserved) {
+  // SBPL `remote ip "localhost:…"` 不能细分 IPv6/UDP。同端口其余本地传输必须被占用，
+  // 但不提供任何功能，避免节点意外连接碰巧占用同端口的其他本地进程。
+  const specs = [
+    [net.createServer(socket => socket.destroy()), (owner, ready) => owner.listen({ port, host: '::1', ipv6Only: true }, ready), true],
+    [dgram.createSocket('udp4'), (owner, ready) => owner.bind(port, HOST, ready), false],
+    [dgram.createSocket({ type: 'udp6', ipv6Only: true }), (owner, ready) => owner.bind(port, '::1', ready), true],
+  ]
+  for (const [owner, bind, ipv6] of specs) {
+    try {
+      await bindLocal(owner, ready => bind(owner, ready))
+      reserved.push(owner)
+    } catch (error) {
+      await closeLocal(owner)
+      if (!ipv6 || !['EAFNOSUPPORT', 'EADDRNOTAVAIL', 'EPROTONOSUPPORT'].includes(error?.code)) throw error
+    }
   }
-  return url
 }
 
-function connectSocket(url) {
-  return new Promise((resolve, reject) => {
-    const socket = url.protocol === 'https:'
-      ? tls.connect({ host: url.hostname, port: Number(url.port || 443), servername: url.hostname })
-      : net.connect({ host: url.hostname, port: Number(url.port || 80) })
-    let settled = false
-    const readyEvent = url.protocol === 'https:' ? 'secureConnect' : 'connect'
-    const timer = setTimeout(() => finish(new Error('outbound proxy connection timed out')), CONNECT_TIMEOUT_MS)
-    const finish = (error) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      socket.off(readyEvent, onReady)
-      socket.off('error', onError)
-      if (error) {
-        socket.destroy()
-        reject(error)
-      } else {
-        resolve(socket)
-      }
+function reject(response, status) {
+  if (response.headersSent) return response.destroy()
+  response.writeHead(status, { connection: 'close', 'content-length': '0', 'cache-control': 'no-store' })
+  response.end()
+}
+
+async function readInvocation(request) {
+  const chunks = []
+  let size = 0
+  for await (const chunk of request) {
+    size += chunk.length
+    if (size > BRIDGE_MAX_LINE) {
+      // Iteration normally destroys the socket on early exit; either way no host call occurs.
+      return null
     }
-    const onReady = () => finish(null)
-    const onError = () => finish(new Error('outbound proxy connection failed'))
-    socket.once(readyEvent, onReady)
-    socket.once('error', onError)
-  })
+    chunks.push(chunk)
+  }
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { return null }
 }
 
-function proxyAuthorization(url) {
-  if (!url.username && !url.password) return ''
-  const user = decodeURIComponent(url.username)
-  const password = decodeURIComponent(url.password)
-  return 'Proxy-Authorization: Basic ' + Buffer.from(user + ':' + password).toString('base64') + '\r\n'
-}
-
-async function openUpstreamTunnel(proxyUrl) {
-  const socket = await connectSocket(proxyUrl)
-  const authority = MODEL_HOST + ':' + MODEL_PORT
-  const request = 'CONNECT ' + authority + ' HTTP/1.1\r\n'
-    + 'Host: ' + authority + '\r\n'
-    + proxyAuthorization(proxyUrl)
-    + 'Proxy-Connection: keep-alive\r\n\r\n'
-
-  return new Promise((resolve, reject) => {
-    let response = Buffer.alloc(0)
-    let settled = false
-    const timer = setTimeout(() => finish(new Error('outbound proxy CONNECT timed out')), CONNECT_TIMEOUT_MS)
-    const finish = (error, remainder) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      socket.off('data', onData)
-      socket.off('error', onError)
-      if (error) {
-        socket.destroy()
-        reject(error)
-      } else {
-        socket.setTimeout(0)
-        socket.pause()
-        resolve({ socket, remainder })
-      }
-    }
-    const onError = () => finish(new Error('outbound proxy CONNECT failed'))
-    const onData = (chunk) => {
-      response = Buffer.concat([response, chunk])
-      if (response.length > MAX_PROXY_RESPONSE_BYTES) return finish(new Error('outbound proxy response headers exceeded limit'))
-      const boundary = response.indexOf('\r\n\r\n')
-      if (boundary < 0) return
-      const header = response.subarray(0, boundary).toString('latin1')
-      const status = /^HTTP\/\d(?:\.\d)?\s+(\d{3})\b/i.exec(header)
-      if (!status || status[1] !== '200') return finish(new Error('outbound proxy refused the model connection'))
-      finish(null, response.subarray(boundary + 4))
-    }
-    socket.once('error', onError)
-    socket.on('data', onData)
-    socket.write(request)
-  })
-}
-
-function parseConnectAuthority(value) {
-  const match = /^([a-z0-9.-]+):(\d{1,5})$/i.exec(String(value || ''))
-  if (!match) return null
-  return { host: match[1].toLowerCase().replace(/\.$/, ''), port: Number(match[2]) }
-}
-
-function rejectConnect(socket, status, message) {
-  if (socket.destroyed) return
-  socket.end('HTTP/1.1 ' + status + ' ' + message + '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
-}
-
-export async function createDeepSeekApiLoopbackProxy(options = {}) {
-  const env = options.env || process.env
-  const upstreamProxy = resolveModelUpstreamProxy(env)
+/** Narrow per-invocation model RPC, not an outbound proxy. */
+export async function createNodeModelLoopback(route, carrier) {
+  if (typeof route?.provider !== 'string' || !route.provider || typeof route.model !== 'string' || !route.model
+    || typeof carrier?.call !== 'function') throw new Error('节点模型桥缺少固定路由或受信输送通道')
+  const secret = randomBytes(32).toString('hex')
+  const authorization = Buffer.from('Bearer ' + secret)
   const sockets = new Set()
-  let closed = false
-  const server = http.createServer((_request, response) => {
-    response.writeHead(405, { connection: 'close', 'content-length': '0' })
-    response.end()
+  let closing
+  let active = 0
+  let activeStream = false
+  const server = http.createServer((request, response) => {
+    const handler = async () => {
+      const address = `${HOST}:${server.address()?.port}`
+      if (request.socket.remoteAddress !== HOST || request.headers.host !== address
+        || request.headers.origin !== undefined || request.headers.upgrade !== undefined) return reject(response, 403)
+      const claimed = Buffer.from(request.headers.authorization || '')
+      if (claimed.length !== authorization.length || !timingSafeEqual(claimed, authorization)) return reject(response, 403)
+      if (request.method !== 'POST') return reject(response, 405)
+      const op = request.url === '/v1/model' ? 'resolve' : request.url === '/v1/stream' ? 'stream' : null
+      if (!op) return reject(response, 404)
+      if (request.headers['content-type'] !== 'application/json') return reject(response, 415)
+      const length = Number(request.headers['content-length'])
+      if (Number.isFinite(length) && length > BRIDGE_MAX_LINE) return reject(response, 413)
+      if (active >= 2 || (op === 'stream' && activeStream)) return reject(response, 429)
+      active++
+      if (op === 'stream') activeStream = true
+      const controller = new AbortController()
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(MAX_REQUEST_MS)])
+      const cancel = () => { if (!response.writableFinished) controller.abort() }
+      const destroy = () => response.destroy()
+      response.once('close', cancel)
+      signal.addEventListener('abort', destroy, { once: true })
+      try {
+        const body = await readInvocation(request)
+        if (!body || Array.isArray(body) || typeof body !== 'object') return reject(response, 400)
+        if (body.provider !== route.provider || body.model !== route.model) return reject(response, 403)
+        const allowed = op === 'resolve' ? ['provider', 'model'] : ['provider', 'model', 'request']
+        if (Object.keys(body).some((key) => !allowed.includes(key)) || (op === 'stream' && (!body.request || typeof body.request !== 'object' || Array.isArray(body.request)))) return reject(response, 400)
+        signal.throwIfAborted()
+        response.writeHead(200, { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store', connection: 'close' })
+        try {
+          for await (const item of carrier.call(op, body.request, signal)) {
+            if (!response.write(encodeBridgeLine({ type: 'item', value: item }))) await once(response, 'drain', { signal })
+          }
+          response.end(encodeBridgeLine({ type: 'end' }))
+        } catch (error) {
+          if (!signal.aborted && !response.destroyed) response.end(encodeBridgeLine({ type: 'error', failure: error?.failure ?? { code: 'MODEL_BRIDGE_FAILED', message: '节点模型桥调用失败' } }))
+        }
+      } finally {
+        active--
+        if (op === 'stream') activeStream = false
+        response.off('close', cancel)
+        signal.removeEventListener('abort', destroy)
+      }
+    }
+    void handler().catch(() => reject(response, 502))
   })
-  server.maxConnections = MAX_OPEN_SOCKETS
-  server.on('connection', (socket) => {
+  server.maxConnections = 8
+  server.headersTimeout = 10000
+  server.requestTimeout = 10000
+  server.on('connection', socket => {
     sockets.add(socket)
     socket.once('close', () => sockets.delete(socket))
   })
-  server.on('connect', async (request, client, head) => {
-    const target = parseConnectAuthority(request.url)
-    if (!target || target.host !== MODEL_HOST || target.port !== MODEL_PORT) {
-      rejectConnect(client, 403, 'Forbidden')
-      return
-    }
-    let upstream
-    try {
-      if (upstreamProxy) {
-        const opened = await openUpstreamTunnel(upstreamProxy)
-        upstream = opened.socket
-        client.write('HTTP/1.1 200 Connection Established\r\n\r\n')
-        if (opened.remainder.length) client.write(opened.remainder)
-      } else {
-        upstream = net.connect({ host: MODEL_HOST, port: MODEL_PORT })
-        await new Promise((resolve, reject) => {
-          const timer = setTimeout(() => finish(new Error('DeepSeek API connection timed out')), CONNECT_TIMEOUT_MS)
-          const finish = (error) => {
-            clearTimeout(timer)
-            upstream.off('connect', onConnect)
-            upstream.off('error', onError)
-            if (error) reject(error)
-            else resolve()
-          }
-          const onConnect = () => finish(null)
-          const onError = () => finish(new Error('DeepSeek API connection failed'))
-          upstream.once('connect', onConnect)
-          upstream.once('error', onError)
-        })
-        client.write('HTTP/1.1 200 Connection Established\r\n\r\n')
-      }
-      if (head.length) upstream.write(head)
-      sockets.add(upstream)
-      upstream.once('close', () => sockets.delete(upstream))
-      upstream.on('error', () => client.destroy())
-      client.on('error', () => upstream.destroy())
-      client.pipe(upstream)
-      upstream.pipe(client)
-    } catch {
-      upstream?.destroy()
-      rejectConnect(client, 502, 'Bad Gateway')
-    }
-  })
-
-  await new Promise((resolve, reject) => {
-    const onError = (error) => reject(error)
-    server.once('error', onError)
-    server.listen(0, '127.0.0.1', () => {
-      server.off('error', onError)
-      resolve()
-    })
-  })
-  const address = server.address()
-  if (!address || typeof address === 'string' || !Number.isInteger(address.port)) {
-    server.close()
-    throw new Error('loopback proxy did not receive a local port')
+  server.on('connect', (_request, socket) => { socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n') })
+  server.on('upgrade', (_request, socket) => socket.destroy())
+  server.on('checkContinue', (_request, response) => reject(response, 417))
+  const reserved = []
+  try {
+    await bindLocal(server, ready => server.listen(0, HOST, ready))
+    await reserveOtherTransports(server.address().port, reserved)
+  } catch (error) {
+    await Promise.all([closeLocal(server), ...reserved.map(closeLocal)])
+    throw error
   }
-
-  return {
-    host: '127.0.0.1',
-    port: address.port,
-    proxyUrl: 'http://127.0.0.1:' + address.port,
-    async close() {
-      if (closed) return
-      closed = true
+  const port = server.address().port
+  const close = () => {
+    if (!closing) {
       for (const socket of sockets) socket.destroy()
-      await new Promise((resolve) => server.close(resolve))
-    },
+      closing = Promise.all([closeLocal(server), ...reserved.map(closeLocal)]).then(() => undefined)
+    }
+    return closing
   }
+  for (const owner of [server, ...reserved]) owner.on('error', () => { void close() })
+  return { host: HOST, port, token: secret, close }
 }

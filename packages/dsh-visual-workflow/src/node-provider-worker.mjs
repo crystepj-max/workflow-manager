@@ -1,14 +1,17 @@
 #!/usr/bin/env node
 import { DeepSeekHarness } from '@deepseek-ai/dsh-sdk-client'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { createDeepSeekApiLoopbackProxy } from './node-provider-loopback-proxy.mjs'
+import { createNodeModelLoopback } from './node-provider-loopback-proxy.mjs'
+import { openWorkerModelCarrier } from './node-provider-bridge-protocol.mjs'
 import { buildStructuredOutputPatch, extractStructuredOutput } from './structured-output.mjs'
 
 const MAX_INPUT_BYTES = 4 * 1024 * 1024
+const PROBE_TIMEOUT_MS = 110000
 const require = createRequire(import.meta.url)
 let workerInterrupted = false
 
@@ -52,12 +55,32 @@ export function encodeProtocolLine(value) {
 // 真实 DSH 入口只能经 node-isolation-launcher 启动；它在加载本补丁前
 // 已把整个进程树放进节点 Seatbelt。macOS 不允许再叠加 sandbox-exec，
 // 因此工具继承外层限制。此处不关闭工具，也不改变外层文件和网络授权。
-export function buildIsolatedNodeProfilePatch(payload, modulePath) {
+export function buildIsolatedNodeProfilePatch(payload, modulePath, bridge) {
   validateNodeProviderPayload(payload)
+  if (typeof bridge?.modulePath !== 'string' || !isAbsolute(bridge.modulePath) || bridge.modulePath.includes('\0')
+    || !Number.isInteger(bridge.port) || bridge.port < 1 || bridge.port > 65535 || !/^[a-f0-9]{64}$/.test(bridge.token || '')) {
+    throw new Error('隔离节点模型桥配置无效')
+  }
   return [
     '- id: sandbox-policy',
     '  config:',
     '    mode: danger-full-access',
+    '- id: approval',
+    '  config:',
+    '    policy: never',
+    '- id: permission',
+    '  config:',
+    '    defaultPreset: danger-full-access',
+    // Only the registered bridge is allowed to perform model calls in this SDK.
+    ...['llm-deepseek', 'llm-deepseek-account', 'llm-pi-ai', 'session-title-llm', 'llm-retry'].flatMap(id => ['- id: ' + id, '  disabled: true']),
+    '- insert:',
+    '    - id: vwf-host-model-bridge',
+    '      name: ' + JSON.stringify(bridge.modulePath),
+    '      config:',
+    '        provider: ' + JSON.stringify(payload.route.provider),
+    '        model: ' + JSON.stringify(payload.route.model),
+    '        port: ' + bridge.port,
+    '        token: ' + JSON.stringify(bridge.token),
     '',
     ...(payload.outputSchema === undefined ? [] : [buildStructuredOutputPatch(modulePath, payload.outputSchema)]),
   ].join('\n')
@@ -167,7 +190,6 @@ export function createSdkOptions(payload, files, loopbackPort) {
     model: payload.route.model,
     env: {
       WFM_NODE_ISOLATION_LAUNCH_SPEC: JSON.stringify(launchSpec),
-      DEEPSEEK_API_KEY: process.env.DEEPSEEK_API_KEY,
     },
   }
   if (typeof payload.agentOptions?.reasoningEffort === 'string') sdkOptions.reasoningEffort = payload.agentOptions.reasoningEffort
@@ -177,39 +199,49 @@ export function createSdkOptions(payload, files, loopbackPort) {
   return sdkOptions
 }
 
-export function sanitizeWorkerDiagnostic(error, secret = process.env.DEEPSEEK_API_KEY) {
+export function sanitizeWorkerDiagnostic(error, secret) {
   let diagnostic = String(error && error.message || error || 'node provider worker failed')
   if (typeof secret === 'string' && secret) diagnostic = diagnostic.split(secret).join('[redacted]')
-  return diagnostic.slice(0, 2000)
+  return diagnostic.replace(/\b[a-f0-9]{64}\b/gi, '[redacted]').slice(0, 2000)
 }
 
 function errorResult(error, stopReason = 'error') {
+  const failure = modelFailure(error?.failure ?? error)
   return {
     output: [],
     diagnostic: sanitizeWorkerDiagnostic(error),
+    ...failure,
     stopReason,
   }
 }
 
-async function execute(payload, onAccepted) {
+function modelFailure(value) {
+  return {
+    ...(typeof value?.code === 'string' && /^[A-Z][A-Z0-9_/-]{0,59}$/.test(value.code) ? { code: value.code } : {}),
+    ...(Number.isSafeInteger(value?.status) && value.status >= 400 && value.status < 600 ? { status: value.status } : {}),
+  }
+}
+
+async function execute(payload, carrier, onAccepted) {
   validateNodeProviderPayload(payload)
   if (process.platform !== 'darwin') throw new Error('node provider worker requires macOS Seatbelt')
-  if (typeof process.env.DEEPSEEK_API_KEY !== 'string' || !process.env.DEEPSEEK_API_KEY.trim()) {
-    throw new Error('DeepSeek API credential is unavailable; isolated DSH was not started')
-  }
   const dist = dirname(fileURLToPath(import.meta.url))
   const launcher = join(dist, 'node-isolation-launcher.mjs')
   const outputPlugin = join(dist, 'structured-output.mjs')
+  const bridgePlugin = join(dist, 'node-provider-bridge-adapter.mjs')
   if (!existsSync(launcher)) throw new Error('packaged node isolation launcher is missing')
+  if (!existsSync(bridgePlugin)) throw new Error('packaged node model bridge adapter is missing')
   if (payload.outputSchema !== undefined && !existsSync(outputPlugin)) throw new Error('packaged structured-output plugin is missing')
 
-  const proxy = await createDeepSeekApiLoopbackProxy()
+  const proxy = await createNodeModelLoopback(payload.route, carrier)
   const suffix = randomUUID().replaceAll('-', '')
   let dshHome = null
   let patchPath = null
   let harness
   let closeTask
   let interrupted = false
+  let timedOut = false
+  const timeoutError = () => Object.assign(new Error('隔离模型探针超时'), { code: 'TIMEOUT' })
   const close = () => {
     if (!harness) return Promise.resolve()
     if (!closeTask) closeTask = harness.close()
@@ -218,25 +250,32 @@ async function execute(payload, onAccepted) {
   const onSignal = () => {
     interrupted = true
     workerInterrupted = true
+    carrier.close()
+    void proxy.close().catch(() => {})
     void close().catch(() => {})
   }
   process.once('SIGINT', onSignal)
   process.once('SIGTERM', onSignal)
+  const probeTimer = payload.probeOnly ? setTimeout(() => {
+    timedOut = true
+    onSignal()
+  }, PROBE_TIMEOUT_MS) : null
+  probeTimer?.unref()
   try {
     dshHome = mkdtempSync(join(payload.context.scratch_path, 'vwf-dsh-home-'))
     patchPath = join(payload.context.scratch_path, '.vwf-node-profile-' + suffix + '.yml')
-    writeFileSync(patchPath, buildIsolatedNodeProfilePatch(payload, outputPlugin), { flag: 'wx', mode: 0o600 })
+    writeFileSync(patchPath, buildIsolatedNodeProfilePatch(payload, outputPlugin, { modulePath: bridgePlugin, port: proxy.port, token: proxy.token }), { flag: 'wx', mode: 0o600 })
     if (interrupted) throw new Error('node provider worker was interrupted before DSH startup')
     harness = new DeepSeekHarness(createSdkOptions(payload, { dshHome, patchPath }, proxy.port))
     const session = harness.session(payload.sessionId)
-    const result = await session.run([
+    const result = await session.run(payload.probeOnly ? payload.prompt : [
       { type: 'text', text: '本节点的 DSH 进程及其全部子进程已经由外层 Seatbelt 强制隔离。DSH 内部的 danger-full-access 仅避免重复套用文件沙箱，不代表拥有主仓库、其他节点或任意网络访问权限。继续遵守节点上下文声明的可读区域和 writable_roots；工具命令直接继承这些限制，不能申请绕过。' },
       ...payload.prompt,
     ], {
       onNotification() {
         onAccepted()
       },
-    })
+    }).catch(error => { throw timedOut ? timeoutError() : error })
     const stopReason = mapStopReason(result.events)
     const structured = payload.outputSchema === undefined
       ? undefined
@@ -244,7 +283,10 @@ async function execute(payload, onAccepted) {
     if (payload.outputSchema !== undefined && stopReason === 'completed' && structured === undefined) {
       return errorResult('DSH turn completed without a validated structured_output result')
     }
+    if (timedOut) return errorResult(timeoutError())
     if (interrupted) return errorResult('node provider worker was interrupted', 'aborted')
+    const end = [...result.events].reverse().find((event) => event?.type === 'turn/end')?.data?.reason
+    const failure = end?.failure ?? end?.error
     const output = typeof result.finalResponse === 'string' && result.finalResponse.length
       ? [{ type: 'text', text: result.finalResponse }]
       : []
@@ -252,9 +294,11 @@ async function execute(payload, onAccepted) {
       output,
       ...(structured === undefined ? {} : { structured }),
       ...(stopReason === 'error' ? { diagnostic: 'DSH node turn ended with an error' } : {}),
+      ...modelFailure(failure),
       stopReason,
     }
   } finally {
+    if (probeTimer !== null) clearTimeout(probeTimer)
     process.off('SIGINT', onSignal)
     process.off('SIGTERM', onSignal)
     try { await close() } finally {
@@ -266,12 +310,44 @@ async function execute(payload, onAccepted) {
   }
 }
 
+function prepareProbePayload(payload, root) {
+  if (typeof payload?.sessionId !== 'string' || !/^vwf-node-probe-[a-z0-9-]+$/i.test(payload.sessionId) || !payload.route) throw new Error('节点模型桥探针身份无效')
+  const scratch = join(root, 'scratch')
+  const evidence = join(root, 'evidence')
+  mkdirSync(scratch)
+  mkdirSync(evidence)
+  return {
+    sessionId: payload.sessionId,
+    probeOnly: true,
+    route: { provider: payload.route.provider, model: payload.route.model, logicalRunId: payload.sessionId, nodeId: 'model-probe', profile: 'researcher', isolationGuarantee: 'enforced' },
+    context: {
+      node_id: 'model-probe', profile: 'researcher', isolation_guarantee: 'enforced',
+      candidate_path: '', evidence_path: evidence, test_overlay_path: '', scratch_path: scratch, agent_cwd: evidence,
+      capabilities: {
+        candidate: { read: false, write: false }, source: { read: false, write: false },
+        evidence: { read: true, write: true }, test_overlay: { read: false, write: false },
+        publish: false, independent_proof: false,
+      },
+      writable_roots: [scratch, evidence],
+    },
+    prompt: [{ type: 'text', text: 'Reply with only: pong' }],
+    agentOptions: { ...payload.agentOptions, maxTokens: payload.agentOptions?.maxTokens ?? 16 },
+  }
+}
+
 async function main() {
   let accepted = false
+  let probeRoot
+  let carrier
   workerInterrupted = false
   try {
-    const payload = validateNodeProviderPayload(await readRequest())
-    const result = await execute(payload, () => {
+    let payload = await readRequest()
+    if (payload?.probeOnly === true) {
+      probeRoot = mkdtempSync(join(tmpdir(), 'vwf-model-probe-'))
+      payload = prepareProbePayload(payload, probeRoot)
+    }
+    carrier = openWorkerModelCarrier()
+    const result = await execute(payload, carrier, () => {
       if (accepted) return
       accepted = true
       send({ type: 'accepted' })
@@ -279,11 +355,14 @@ async function main() {
     if (!accepted) throw new Error('DSH SDK run completed without confirming prompt acceptance')
     send({ type: 'result', result })
   } catch (error) {
-    if (accepted) send({ type: 'result', result: errorResult(error, workerInterrupted ? 'aborted' : 'error') })
+    if (accepted) send({ type: 'result', result: errorResult(error, workerInterrupted && error?.code !== 'TIMEOUT' ? 'aborted' : 'error') })
     else {
-      send({ type: 'error', message: sanitizeWorkerDiagnostic(error) })
+      send({ type: 'error', message: sanitizeWorkerDiagnostic(error), ...modelFailure(error?.failure ?? error) })
       process.exitCode = 78
     }
+  } finally {
+    carrier?.close()
+    if (probeRoot) rmSync(probeRoot, { recursive: true, force: true })
   }
 }
 

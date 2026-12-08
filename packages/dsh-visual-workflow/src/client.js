@@ -80,9 +80,11 @@ return {
     const fieldLabelClass = 'vwf-field-label', rowClass = 'vwf-row', badgeClass = 'vwf-badge'
     const inputClass = 'vwf-input', cardClass = 'vwf-card', cardTitleClass = 'vwf-card-title'
     const btnClass = 'vwf-btn', primaryBtnClass = 'vwf-btn primary', mutedSmClass = 'vwf-muted-sm'
-    const fieldClass = 'vwf-field', codeClass = 'vwf-code', accentBadgeClass = 'vwf-badge accent'
-    const tableClass = 'vwf-table', cardHeadClass = 'vwf-card-head', noteClass = 'vwf-note'
-    const kvClass = 'vwf-rd-kv', tabPanelClass = 'vwf-tab-panel'
+    const fieldClass = 'vwf-field', codeClass = 'vwf-code'
+    const accentBadgeClass = 'vwf-badge accent', tableClass = 'vwf-table', cardHeadClass = 'vwf-card-head'
+    const noteClass = 'vwf-note', kvClass = 'vwf-rd-kv', tabPanelClass = 'vwf-tab-panel', mt6 = { marginTop: 6 }
+    const dangerBtnClass = 'vwf-btn danger', smPrimaryBtnClass = 'vwf-btn sm primary', smDangerBtnClass = 'vwf-btn sm danger'
+    const spacerClass = 'vwf-spacer', rootClass = 'vwf-root', mt4 = { marginTop: 4 }, mt8 = { marginTop: 8 }
 
     // ── i18n：文案不进闭包。启动时按当前语言向宿主拉取 locales/<locale>.json ──
     let localeService
@@ -1010,7 +1012,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
     function VwfSelect(props) {
       // 支持分组选项：option 带 group 时按连续 group 渲染 <optgroup>（角色选择区分
       // 内置/自定义；无 group 的选项（占位、兜底值）平铺在 optgroup 之外）。
-      const renderOpt = (o) => h('option', { key: o.value, value: o.value, title: o.title || '' }, o.label)
+      const renderOpt = (o) => h('option', { key: o.value, value: o.value, title: o.title || '', disabled: o.disabled === true }, o.label)
       const groups = []
       const flat = []
       let cur = null
@@ -1030,6 +1032,18 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         title: props.title || '',
         onChange: (ev) => props.onChange(ev.target.value),
       }, flat.map(renderOpt).concat(groups.map(g => h('optgroup', { key: g.group, label: g.group }, g.items.map(renderOpt)))))
+    }
+
+    // 宿主目录只列出可用于隔离执行的路由。已保存但缺席的值仅作当前值展示。
+    const modelChoices = (ids, current) => ids.map(id => ({ value: id, label: id })).concat(
+      current && !ids.includes(current) ? [{ value: current, label: current, disabled: true }] : [])
+    function modelNotice(catalog, provider, model) {
+      if (!provider || !Array.isArray(catalog?.providers)) return null
+      const reason = (catalog.unavailable || []).find(p => p.id === provider)
+      const available = catalog.providers.find(p => p.id === provider)
+      if (reason || !available) return warnNote(reason?.message || t('modelProviderNotListed', { provider }))
+      if (model && available.models?.length && !available.models.includes(model)) return warnNote(t('modelNotListed', { model, provider }))
+      return null
     }
 
     // ── SVG 画布（编辑态与运行看板共用）────────────────────────────────────
@@ -1502,9 +1516,9 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               options: ARTIFACT_KINDS.map((k) => ({ value: k, label: k })),
               onChange: (v) => updateEntry(path, path, v),
             }),
-            props.readOnly ? null : h('button', { className: 'vwf-btn sm danger', type: 'button', onClick: () => removeEntry(path) }, t('removeArtifact'))
+            props.readOnly ? null : h('button', { className: smDangerBtnClass, type: 'button', onClick: () => removeEntry(path) }, t('removeArtifact'))
           )) : mutedDiv('—'),
-          props.readOnly ? null : h('button', { className: smallButtonClass, type: 'button', style: { marginTop: 6 }, onClick: addEntry }, t('addArtifact'))
+          props.readOnly ? null : h('button', { className: smallButtonClass, type: 'button', style: mt6, onClick: addEntry }, t('addArtifact'))
         )
       )
     }
@@ -1740,7 +1754,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             const st = status.values.find(x => x.value === v)
             const state = st ? st.state : 'missing'
             const dest = completion ? [] : (dsl.edges || []).filter(e => e && e.from === node.id && String(e.outcome == null ? '' : e.outcome) === String(v).trim())
-            return h('div', { key: i, className: 'vwf-row ' + (completion ? 'vwf-completion-row' : 'vwf-routing-row'), style: { marginTop: 4 } },
+            return h('div', { key: i, className: 'vwf-row ' + (completion ? 'vwf-completion-row' : 'vwf-routing-row'), style: mt4 },
               ro ? h('span', { className: 'vwf-mono' }, v) : h('input', {
                 className: monoInputClass, value: v, placeholder: 'pass', disabled: !!isBoolean,
                 onChange: (ev) => { const next = values.slice(); next[i] = ev.target.value; setValues(next); setDirty(true); props.onDirty(true) },
@@ -1755,7 +1769,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               } }, '−')
             )
           }),
-          ro || isBoolean ? null : h('button', { className: smallButtonClass, style: { marginTop: 6 }, onClick: () => { setValues(values.concat([''])); setDirty(true); props.onDirty(true) } }, '＋ ' + t('routingAddValue')),
+          ro || isBoolean ? null : h('button', { className: smallButtonClass, style: mt6, onClick: () => { setValues(values.concat([''])); setDirty(true); props.onDirty(true) } }, '＋ ' + t('routingAddValue')),
           !values.length ? mutedDiv(t(completion ? 'completionNoValues' : 'routingValuesEmpty')) : null,
           isBoolean && !completion ? mutedDiv(t('routingBooleanUnsupported')) : null,
           status.undeclared.length ? errLine(t('routingUndeclaredEdges') + status.undeclared.map(x => x.value + ' → ' + x.to).join('、')) : null
@@ -1942,13 +1956,11 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       }
 
       // provider/model 选项（vwf.models 数据源；当前值不在列表时保留显示）
-      const providers = props.providers || []
+      const providers = props.modelCatalog?.providers || []
       const curProv = node.model && node.model.provider ? node.model.provider : ''
       const curModel = node.model && node.model.model ? node.model.model : ''
       const provOpts = providers.map(p => p.id)
-      if (curProv && provOpts.indexOf(curProv) < 0) provOpts.push(curProv)
-      const modelOpts = ((providers.find(p => p.id === curProv) || {}).models || []).slice()
-      if (curModel && modelOpts.indexOf(curModel) < 0) modelOpts.push(curModel)
+      const modelOpts = (providers.find(p => p.id === curProv) || {}).models || []
 
       const roles = props.roles || []
       // 角色选择区分内置/自定义（issue-58）：分组下拉 + 空自定义提示 + 管理入口。
@@ -1972,7 +1984,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const roDis = ro ? { disabled: true, title: t('wbBuiltinStructureReadonly') } : {}
       const basicFields = ['label', 'goal', 'profile', 'output.files']
       const outcomeFields = isFanout ? ['failOn'] : ['output.outcomePath', 'output.completionPath', 'output.successCondition']
-      const advancedFields = ['id', 'kind', 'items', 'failOn', 'model.provider', 'model.model', 'output.schema', 'output.outcomePath']
+      const advancedFields = ['id', 'kind', 'items', 'failOn', 'output.schema', 'output.outcomePath']
+      if (!node.mechanical) advancedFields.push('model.provider', 'model.model')
       const nodeLabelOf = (id) => {
         if (id === END_NODE) return t('endNode')
         const n = (dsl.nodes || []).find(x => x.id === id)
@@ -2085,7 +2098,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           resultMode === 'ai' ? mutedDiv(t('outputValidationDescription'), { marginTop: 6 }) : null,
           resultMode === 'manual' ? mutedDiv(t('manualCheckDescription'), { marginTop: 6 }) : null,
           resultMode === 'routing' ? mutedDiv(t('resultModeRoutingDescription'), { marginTop: 6 }) : null,
-          resultMode === 'routing' && !ro ? h('div', { className: fieldClass, style: { marginTop: 6 } },
+          resultMode === 'routing' && !ro ? h('div', { className: fieldClass, style: mt6 },
             h('div', { className: fieldLabelClass }, t('presetSelectorLabel')),
             presets === null
               ? mutedDiv(t('presetUnavailable'))
@@ -2101,7 +2114,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               const edgeDetail = conflict && Array.isArray(conflict.detail)
                 ? conflict.detail.map((d) => d.from + ' → ' + d.to + ' (' + d.outcome + ')').join('、')
                 : null
-              return h('div', { style: { marginTop: 4 } },
+              return h('div', { style: mt4 },
                 presetById ? mutedDiv(t('presetSource') + ':' + srcLabel + ' · ' + (presetById.outcomePath || '')) : null,
                 presetById ? presetById.values.map((v) => h('div', { key: v, className: mutedSmClass },
                   v + (presetById.labelsZh && presetById.labelsZh[v] ? '　' + presetById.labelsZh[v] : ''))) : null,
@@ -2113,7 +2126,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                 presetPlan.warnings.length ? mutedDiv(t('presetMissingEdge') + ':' + presetPlan.warnings.map((w) => w.value).join('、'), { marginTop: 4 }) : null,
                 presetPlan.status === 'DIRECT' || presetPlan.status === 'CONFIRM'
                   ? (presetConfirming
-                    ? h('div', { style: { marginTop: 6 } },
+                    ? h('div', { style: mt6 },
                       h('div', { className: fieldLabelClass }, t('presetConfirmTitle')),
                       mutedDiv(t('presetConfirmBody', {
                         before: (diff && diff.before) || '—', after: (diff && diff.after) || '—',
@@ -2122,13 +2135,13 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                       })),
                       mutedDiv(t('presetEdgesUntouched')),
                       mutedDiv(t('presetCompletionUntouched')),
-                      h('div', { className: 'vwf-confirm-actions', style: { marginTop: 6 } },
+                      h('div', { className: 'vwf-confirm-actions', style: mt6 },
                         h('button', { className: smallButtonClass, onClick: () => setPresetConfirming(false) }, t('presetCancel')),
-                        h('button', { className: 'vwf-btn sm primary', onClick: applyPresetPlan }, t('presetConfirmOk'))))
-                    : h('button', { className: smallButtonClass, style: { marginTop: 6 }, onClick: () => { if (presetPlan.status === 'CONFIRM') setPresetConfirming(true); else applyPresetPlan() } },
+                        h('button', { className: smPrimaryBtnClass, onClick: applyPresetPlan }, t('presetConfirmOk'))))
+                    : h('button', { className: smallButtonClass, style: mt6, onClick: () => { if (presetPlan.status === 'CONFIRM') setPresetConfirming(true); else applyPresetPlan() } },
                       presetPlan.status === 'CONFIRM' ? t('presetApplyConfirm') : t('presetApply')))
                   : null,
-                presetId ? h('div', { style: { marginTop: 6 } },
+                presetId ? h('div', { style: mt6 },
                   h('button', { className: 'vwf-btn sm ghost', onClick: () => { setPresetId(''); setPresetConfirming(false) } }, t('presetDismiss'))) : null,
               )
             })() : null,
@@ -2176,27 +2189,26 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           })
         ) : null,
         // AI 服务与模型：技术信息按契约收进高级层；内置模板的默认 / 覆盖入口在流程库侧
-        h(Field, { label: t('agent'), required: true, help: t('wbAgentHelp'), errors: errorsFor('model.provider') },
-          provOpts.length
-            ? h(VwfSelect, {
-                value: curProv,
-                options: [{ value: '', label: t('selectAgent') }].concat(provOpts.map(id => ({ value: id, label: id }))),
-                disabled: ro, title: ro ? t('wbBuiltinStructureReadonly') : '',
-                onChange: (v) => { if (!ro) props.onUpdate(node.id, { model: { provider: v || undefined, model: undefined } }) },
-              })
-            : h('input', { className: inputClass, value: curProv, placeholder: 'deepseek-official', ...roDis, onChange: (ev) => { if (!ro) props.onUpdate(node.id, { model: { provider: ev.target.value, model: curModel || undefined } }) } })
+        node.mechanical ? mutedDiv(t('mechanicalNoModel')) : h(React.Fragment, null,
+          h(Field, { label: t('agent'), required: true, help: t('wbAgentHelp'), errors: errorsFor('model.provider') },
+            h(VwfSelect, {
+              value: curProv,
+              options: [{ value: '', label: t('selectAgent') }].concat(modelChoices(provOpts, curProv)),
+              disabled: ro || !provOpts.length, title: ro ? t('wbBuiltinStructureReadonly') : '',
+              onChange: (v) => { if (!ro) props.onUpdate(node.id, { model: { provider: v || undefined, model: undefined } }) },
+            })
+          ),
+          h(Field, { label: t('model'), required: true, errors: errorsFor('model.model') },
+            h(VwfSelect, {
+              value: curModel,
+              options: [{ value: '', label: t('selectModel') }].concat(modelChoices(modelOpts, curModel)),
+              disabled: ro || !modelOpts.length, title: ro ? t('wbBuiltinStructureReadonly') : '',
+              onChange: (v) => { if (!ro) props.onUpdate(node.id, { model: { provider: curProv || undefined, model: v || undefined } }) },
+            })
+          ),
+          modelNotice(props.modelCatalog, curProv, curModel),
+          mutedDiv(t('wbModelScopeNote'), { marginTop: 2 })
         ),
-        h(Field, { label: t('model'), required: true, errors: errorsFor('model.model') },
-          providers.length
-            ? h(VwfSelect, {
-                value: curModel,
-                options: [{ value: '', label: t('selectModel') }].concat(modelOpts.map(id => ({ value: id, label: id }))),
-                disabled: ro, title: ro ? t('wbBuiltinStructureReadonly') : '',
-                onChange: (v) => { if (!ro) props.onUpdate(node.id, { model: { provider: curProv || undefined, model: v || undefined } }) },
-              })
-            : h('input', { className: inputClass, value: curModel, placeholder: 'deepseek-v4-flash', ...roDis, onChange: (ev) => { if (!ro) props.onUpdate(node.id, { model: { provider: curProv || undefined, model: ev.target.value || undefined } }) } })
-        ),
-        mutedDiv(t('wbModelScopeNote'), { marginTop: 2 }),
         isFanout
           ? schemaField({ label: t('outputSchema'), help: t('perItemSchemaHelp') })
           : h('div', null,
@@ -2216,7 +2228,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       return h('div', { className: 'vwf-section' },
         h('div', { className: rowClass },
           h('strong', null, t('nodeConfig')),
-          h('span', { className: 'vwf-spacer' }),
+          h('span', { className: spacerClass }),
           h('span', { className: badgeClass }, isFanout ? 'fanout' : 'worker'),
           props.readOnlyStructure ? h('span', { className: accentBadgeClass }, t('builtinBadge')) : null
         ),
@@ -2264,8 +2276,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       return h('div', { className: 'vwf-section' },
         h('div', { className: rowClass },
           h('strong', null, t('edgeConfig')),
-          h('span', { className: 'vwf-spacer' }),
-          ro ? null : h('button', { className: 'vwf-btn sm danger', onClick: props.onDelete }, t('deleteEdge'))
+          h('span', { className: spacerClass }),
+          ro ? null : h('button', { className: smDangerBtnClass, onClick: props.onDelete }, t('deleteEdge'))
         ),
         ro ? h('div', { className: 'vwf-wb-readonly' }, t('wbBuiltinStructureReadonly')) : null,
         h(Field, { label: t('edgeOutcome'), required: true, errors: errorsFor('on') },
@@ -2557,7 +2569,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               onClick: () => { if (origin.builtin) openView(role.id); else openEdit(role.id) },
             }, origin.builtin ? t('viewRole') : t('editRole')),
             h('button', { className: smallButtonClass, onClick: () => openCloneCustom(role) }, t('createFromRole')),
-            origin.builtin ? null : h('button', { className: 'vwf-btn sm danger', onClick: () => askDelete(role) }, t('deleteRole'))
+            origin.builtin ? null : h('button', { className: smDangerBtnClass, onClick: () => askDelete(role) }, t('deleteRole'))
           )
         )
       }
@@ -2589,14 +2601,14 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           ),
           showBuiltin ? h('div', null,
             sectionTitle(t('builtinRoles')),
-            h('div', { className: 'vwf-list', style: { marginTop: 6 } },
+            h('div', { className: 'vwf-list', style: mt6 },
               builtinRows.map(roleRow),
               !builtinRows.length ? h('div', { className: 'vwf-role-empty' }, t('noBuiltinRoles')) : null
             )
           ) : null,
           showCustom ? h('div', null,
             sectionTitle(t('customRoles')),
-            h('div', { className: 'vwf-list', style: { marginTop: 6 } },
+            h('div', { className: 'vwf-list', style: mt6 },
               customRows.map(roleRow),
               !customRows.length ? h('div', { className: 'vwf-role-empty' }, t('noCustomRoles')) : null
             )
@@ -2671,7 +2683,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             desc: t('roleDeleteDesc'),
             footer: [
               h('button', { className: btnClass, onClick: closeConfirm }, t('cancelRole')),
-              h('button', { className: 'vwf-btn danger', disabled: saving, onClick: doDelete }, t('deleteRole'))
+              h('button', { className: dangerBtnClass, disabled: saving, onClick: doDelete }, t('deleteRole'))
             ]
           })
         } else if (confirm.kind === 'blocked') {
@@ -2719,7 +2731,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               ),
               h('div', { className: rowClass, style: { gap: 6 } },
                 h('button', {
-                  className: 'vwf-btn sm primary', ref: newBtnRef,
+                  className: smPrimaryBtnClass, ref: newBtnRef,
                   onClick: () => openCreate(null),
                 }, '＋ ' + t('newRole')),
                 h('button', { className: smallButtonClass, onClick: refetch }, t('refresh'))
@@ -2744,7 +2756,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                   h('div', { className: 'vwf-dialog-title' }, view === 'view'
                     ? t('builtinRoleBadge') + (current ? ' · ' + (current.name || current.id) : '')
                     : (formMode === 'edit' ? t('editRole') + ' · ' + (current ? current.id : '') : t('newRole'))),
-                  h('span', { className: 'vwf-spacer' }),
+                  h('span', { className: spacerClass }),
                   h('button', { className: smallButtonClass, onClick: backToList }, t('close'))
                 ),
                 h('div', { className: 'vwf-role-mgr-body' }, body),
@@ -3282,7 +3294,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                   }, props.probing ? t('oneClickCheckRunning') : t('probeForceRerun')),
                   idChanged ? h('button', { className: smallButtonClass, onClick: () => { void handleSave() } }, t('saveAs')) : null,
                   h('button', {
-                    className: 'vwf-btn sm primary',
+                    className: smPrimaryBtnClass,
                     disabled: props.saving || !(wf.nodes || []).length || idChanged || readOnlyStructure,
                     title: readOnlyStructure ? t('wbBuiltinSaveDisabled') : '',
                     onClick: () => { if (!readOnlyStructure) { void handleSave() } },
@@ -3342,7 +3354,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                     jsonError ? errLine(jsonError) : null
                   )
             ),
-            h('div', { className: 'vwf-status ' + (liveErrors.length ? 'err' : 'ok'), style: { marginTop: 6 } },
+            h('div', { className: 'vwf-status ' + (liveErrors.length ? 'err' : 'ok'), style: mt6 },
               liveErrors.length ? liveErrors.length + ' ' + t('validIssues') + '：' + liveErrors[0].message + (liveErrors.length > 1 ? ' …' : '') : t('validOk')
             ),
             // 校验警示（LOC-021）：非阻断提示（如强档缺配对、弱异源）与错误同区展示，
@@ -3355,7 +3367,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           h('div', { className: 'vwf-card vwf-inspector' },
             h('div', { className: cardTitleClass, style: { marginBottom: 4 } }, t('inspector')),
             selectedNode ? h(NodeInspector, {
-              node: selectedNode, dsl: wf, fieldErrors, liveErrors, providers: props.providers, roles: props.roles,
+              node: selectedNode, dsl: wf, fieldErrors, liveErrors, modelCatalog: props.modelCatalog, roles: props.roles,
               readOnlyStructure, orderOf: rankOf, onPickEdge: pickEdge,
               onUpdate: updateNode, onAddOutcomeEdge: addOutcomeEdge,
             }) : null,
@@ -3506,7 +3518,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
     const attemptText = (v, n, state) => isSegmentScan(v)
       ? t('rdScanEntry', { n: String(v.attempt_id).split('s').pop() }) + (state ? ' · ' + state : '')
       : state ? t('rdAttemptOption', { n, state }) : t('rdAttemptOptionNoState', { n })
-    const attemptMeta = (v) => t('rdAttemptMeta', { segment: v.segment, revision: v.snapshot_revision, provider: v.provider, model: v.model }) + (isSegmentScan(v) ? ' · ' + scanText() : '')
+    const attemptMeta = (v) => t('rdAttemptMeta', { segment: v.segment, revision: v.snapshot_revision, provider: v.provider, model: v.model })
+      + (isSegmentScan(v) ? ' · ' + scanText() : (isOrderUnclear(v) ? ' · ' + t('rdOrderUnclear') : ''))
     // 返工深度只对逐次证据计数；段末快照无法回答本段真实调用次数。
     function reworkTextOf(record) {
       const counts = new Map()
@@ -3526,10 +3539,24 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       for (const k of Object.keys(bo)) if (bo[k] && bo[k].outcome !== undefined && bo[k].outcome !== null) set.add(String(bo[k].outcome))
       return Array.from(set).sort()
     }
-    // 执行顺序键：段号 + 结束/开始时间（与 logicalAttemptsOf 的排序同一口径，等值按记录
-    // 追加序稳定兜底）。业务返工在**同一段内**回环重做（countRound 边不新开段），所以判断
-    // 「本轮有没有重做过」只能靠真实执行先后，不能只看段号。
-    const ordOf = (v) => String(Number(v.segment) || 0).padStart(3, '0') + String(new Date(v.ended_at || v.started_at || v.completed_at || 0).getTime() || 0).padStart(14, '0')
+    // 尝试排序单一口径（WFM-616）：段号 → 调用序号数值序 → 扫描 s 序 → 无序号时间降级
+    const attemptTs = (v) => {
+      for (const x of [v && v.started_at, v && v.ended_at, v && v.completed_at]) {
+        const n = typeof x === 'number' ? x : (x ? Date.parse(String(x)) : NaN)
+        if (Number.isFinite(n)) return n
+      }
+      return 0
+    }
+    const attemptOrd = (v) => {
+      const sc = isSegmentScan(v), m = /^a(\d+)([ks])(\d+)$/.exec(String((v && v.attempt_id) || ''))
+      const ok = !!(m && m[2] === (sc ? 's' : 'k')), r = Number(v && v.segment)
+      return [r > 0 ? r : (ok ? +m[1] : 0), ok ? (sc ? 2 : 1) : (sc ? 2 : 0), ok ? +m[3] : null, attemptTs(v), !sc && !ok]
+    }
+    const isOrderUnclear = (v) => !!v && attemptOrd(v)[4]
+    const compareAttemptValues = (a, b) => {
+      const x = attemptOrd(a), y = attemptOrd(b)
+      return (x[0] - y[0]) || (x[1] - y[1]) || ((x[2] === null) - (y[2] === null)) || ((x[2] || 0) - (y[2] || 0)) || (x[3] - y[3])
+    }
     // 结局词表（全部由蓝图派生，不认节点名与取值名写法）：退回类 = countRound=true 的
     // 边（返工/补充回边）声明的 outcome；人工门禁类 = 指向人工裁决节点的边声明的 outcome。
     function verdictWordsOf(dsl) {
@@ -3786,7 +3813,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         detailReturnRef.current = null
         if (el && el.isConnected && el.focus) el.focus()
       }, [detailOpen])
-      return h('div', { className: 'vwf-root' },
+      return h('div', { className: rootClass },
         activeCount >= 2 ? h('div', { className: codeClass, style: { borderColor: STATUS_COLOR.human, marginBottom: 8 } },
           t('dashParallel', { n: activeCount })) : null,
         listErr ? errLine(t('dashIntegrityFailed', { err: listErr })) : null,
@@ -3952,7 +3979,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const [wsTick, setWsTick] = React.useState(0)
       const [chainOpen, setChainOpen] = React.useState(false)
       const [locDetail, setLocDetail] = React.useState(false)
-      const [providers, setProviders] = React.useState(null)
+      const [modelCatalog, setModelCatalog] = React.useState(null)
       const [modelDraft, setModelDraft] = React.useState({})
       const [decisionChoice, setDecisionChoice] = React.useState('')
       const [decisionReason, setDecisionReason] = React.useState('')
@@ -3980,7 +4007,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         host.call('vwf.state', { runId: head.id }).then((r) => setSnap(r && r.found ? r : null)).catch(() => {})
       }, [head.id, props.tick])
       React.useEffect(() => {
-        host.call('vwf.models', {}).then((r) => setProviders((r && r.providers) || [])).catch(() => setProviders([]))
+        host.call('vwf.models', {}).then(setModelCatalog).catch(() => {})
       }, [])
       const snapState = snap && snap.found ? snap.state : null
       const dsl = (lr && lr.snapshots && lr.snapshots.length ? (lr.snapshots[lr.snapshots.length - 1].workflow || {}).dsl : null) || tplMap[head.workflowId] || null
@@ -3998,6 +4025,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       }, [recs, lr])
       const nodeResults = React.useMemo(() => latestNodeResultBodies(recs && recs.records), [recs])
       const scanSegments = new Set(Array.from(attempts.values()).filter((a) => isSegmentScan(a.value)).map((a) => a.value.segment))
+      const hasOrderUnclear = Array.from(attempts.values()).some((a) => a && a.value && a.value.kind !== 'item' && isOrderUnclear(a.value))
       // 目录：DSL 节点 + 该节点的逻辑尝试（kind=logical，排除 fanout 子项）
       const logicalAttemptsOf = React.useCallback((nodeId) => {
         const out = []
@@ -4006,7 +4034,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           if (!v || String(v.node) !== String(nodeId) || v.kind === 'item') continue
           out.push(a)
         }
-        out.sort((x, y) => (Number(x.value.segment) || 0) - (Number(y.value.segment) || 0) || (new Date(x.value.ended_at || x.value.started_at || x.value.completed_at || 0) - new Date(y.value.ended_at || y.value.started_at || y.value.completed_at || 0)))
+        out.sort((x, y) => compareAttemptValues(x.value, y.value))
         return out
       }, [attempts])
       const itemsOf = React.useCallback((nodeId) => {
@@ -4016,7 +4044,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           if (!v || String(v.node) !== String(nodeId) || v.kind !== 'item') continue
           out.push(a)
         }
-        out.sort((x, y) => (Number(x.value.item_index) || 0) - (Number(y.value.item_index) || 0) || (Number(x.value.segment) || 0) - (Number(y.value.segment) || 0))
+        out.sort((x, y) => (Number(x.value.item_index) || 0) - (Number(y.value.item_index) || 0) || (Number(x.value.segment) || 0) - (Number(y.value.segment) || 0) || compareAttemptValues(x.value, y.value))
         return out
       }, [attempts])
       const nodes = (dsl && dsl.nodes) || []
@@ -4035,24 +4063,31 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const verdictWords = verdictWordsOf(dsl)
       let decidedAfter = 0
       for (const sg of ((lr && lr.segments) || [])) if (sg.decision_id) decidedAfter = Math.max(decidedAfter, Number(sg.index) || 0)
-      // 「本轮起点」= 最近一次退回类裁决在真实执行顺序里的位置（ordOf）。没有退回就没有
+      // 「本轮起点」= 最近一次退回类裁决在真实执行顺序里的位置（compareAttemptValues）。没有退回就没有
       // 「上一轮」这一轮，一律不标——smoke-01 的多段（集成同步重跑 / 人工裁决收口）即如此。
-      let bootKey = ''
+      let bootAttempt = null
       for (const a of attempts.values()) {
         const v = a.value
         if (!v || v.kind === 'item') continue
         if (v.outcome === undefined || v.outcome === null) continue
         if (!verdictWords.ret.has(String(v.outcome))) continue
-        const k = ordOf(v)
-        if (k > bootKey) bootKey = k
+        if (!bootAttempt || compareAttemptValues(v, bootAttempt) > 0) bootAttempt = v
       }
-      // 「上一轮成果」的单一判据（FIX-108）：① 运行里确实发生过退回；② 该节点有成果；
-      // ③ 这条成果产出在本轮起点之前（即此后没有被重做）。标记只落在这条成果上。
-      const prevRoundOf = (nodeId) => {
-        const list = logicalAttemptsOf(nodeId)
-        return !!bootKey && !!list.length && ordOf(list[list.length - 1].value) < bootKey
+      const attemptBodyOf = (id, v, latest) => {
+        if (v && v.result !== undefined) return v.result
+        const r = id ? nodeResults.get('node:' + lrId + ':' + id) : null
+        const ns = Number((r && r.provenance && r.provenance.attempt) || 0)
+        const ps = Number((v && v.segment) || 0)
+        return (!v || (latest && isSegmentScan(v) && v.status === 'completed' && (!ns || !ps || ns === ps))) && r && r.body && r.body.value !== undefined ? r.body.value : null
       }
-      const isPrevRound = selected ? prevRoundOf(selected.id) : false
+      // 「上一轮成果」单一口径（FIX-108 / WFM-616）：目录、链路与详情共用同一具体成果判据
+      const prevRoundAttemptOf = (id) => {
+        if (!bootAttempt) return null
+        const l = logicalAttemptsOf(id), v = l.length ? l[l.length - 1].value : null
+        return v && v.status === 'completed' && compareAttemptValues(v, bootAttempt) < 0 && attemptBodyOf(id, v, true) !== null ? v : null
+      }
+      const prevRoundOf = (id) => !!prevRoundAttemptOf(id)
+      const isPrevRound = !!(selected && pickedValue && pickedValue === prevRoundAttemptOf(selected.id))
       // 三处视图共用的结局取值：结果信息 / 执行记录 / 完整经过链路都只经它
       const verdictOf = (value) => attemptVerdictOf(value, verdictWords, decidedAfter)
       const pickedVerdict = pickedValue ? verdictOf(pickedValue) : ''
@@ -4067,13 +4102,9 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           if ((Number(v.segment) || 0) !== Number(segment)) continue
           if (v.outcome === undefined || v.outcome === null) continue
           if (!verdictWords.ret.has(String(v.outcome))) continue
-          out.push({ node: String(v.node), outcome: String(v.outcome), segment: Number(v.segment) || 0, round: Number(v.round) || 0, result: v.result, at: v.ended_at || v.started_at || null })
+          out.push({ node: String(v.node), outcome: String(v.outcome), segment: Number(v.segment) || 0, round: Number(v.round) || 0, result: v.result, at: v.ended_at || v.started_at || null, _v: v })
         }
-        return out.sort((a, b) => (a.round - b.round) || ((Number(a.segment) || 0) - (Number(b.segment) || 0)))
-      }
-      const nodeResultBody = (nodeId) => {
-        const rec = nodeResults.get('node:' + lrId + ':' + nodeId)
-        return rec && rec.body ? rec.body.value : null
+        return out.sort((a, b) => (a.round - b.round) || compareAttemptValues(a._v, b._v))
       }
       const nodeResolvedInputs = (nodeId) => {
         const rec = nodeResults.get('node:' + lrId + ':' + nodeId)
@@ -4084,96 +4115,90 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         const items = snap && snap.items
         return Array.isArray(items) ? items : []
       }
-      // ── 完整工作链路（FEAT-103 V-3/V-4）────────────────────────────────────
-      // 按实际执行顺序铺开链路：每条 = 一次执行。记录通道可用时按节点的每次尝试 / 返工轮次
-      // 铺开（并行组再展开子任务）；记录通道没有的节点，则用宿主 agents 行补位（含并行组
-      // 归组与形状 + 文字双通道的状态），模板取不到时它就是链路的全部内容。原页面底部
-      // 「节点 / 结果」区域与它是同一信息的一体两面，并入本链路后删掉——链路弹窗铺开全貌，
-      // 右侧当前结果承接选中那一条的成果，两者合起来不丢信息。
-      const agentLabelOf = (label) => String(label || '').replace(/ R\d+$/, '')
-      const agentGroupOf = (label) => /^(.*) #(\d+)$/.exec(agentLabelOf(label))
-      const agentNameOf = (label) => { const g = agentGroupOf(label); return g ? g[1] : agentLabelOf(label) }
+      // 完整工作链路（FEAT-103 V-3/V-4 / WFM-616）：按段号与调用序号铺开执行链路，无记录节点由 agents 或未开始补位
+      const agentLabelOf = (l) => String(l || '').replace(/ R\d+$/, '')
+      const agentGroupOf = (l) => /^(.*) #(\d+)$/.exec(agentLabelOf(l))
+      const agentNameOf = (l) => { const g = agentGroupOf(l); return g ? g[1] : agentLabelOf(l) }
       const agents = (snapState && snapState.agents) || []
       const takenAgents = []
       const chainEntries = () => {
-        const out = []
-        // agents 行 → 链路条目：并行组先出组标题，再逐项列出（标签原样，形状 + outcome 文字双通道）
+        const exec = [], extra = [], todo = []
         const pushAgents = (rows, keyBase, label, nodeId) => {
           if (!rows.length) return
           rows.forEach((a) => takenAgents.push(a))
-          if (rows.length > 1) out.push({ key: 'g' + keyBase, group: label + ' · fanout · ' + rows.length + ' items' })
-          rows.forEach((a, i) => out.push({
-            key: 'r' + keyBase + i,
-            id: nodeId,
-            seq: '',
-            label: agentLabelOf(a.label),
-            child: 0,
-            attempt: 0,
-            tone: a.outcome === 'completed' ? 'done' : (a.outcome === 'failed' ? 'failed' : 'running'),
-            state: STATUS_SHAPE[a.outcome === 'completed' ? 'ok' : a.outcome === 'failed' ? 'err' : 'run'] + ' ' + String(a.outcome || '—'),
-            note: '',
-            meta: String(a.phase || ''),
-          }))
+          if (rows.length > 1) extra.push({ key: 'g' + keyBase, group: label + ' · fanout · ' + rows.length + ' items' })
+          rows.forEach((a, i) => {
+            const ok = a.outcome === 'completed', fa = a.outcome === 'failed'
+            extra.push({
+              key: 'r' + keyBase + i, id: nodeId, seq: '', label: agentLabelOf(a.label), child: 0, attempt: 0,
+              tone: ok ? 'done' : (fa ? 'failed' : 'running'),
+              state: STATUS_SHAPE[ok ? 'ok' : fa ? 'err' : 'run'] + ' ' + String(a.outcome || '—'),
+              note: '', meta: String(a.phase || ''),
+            })
+          })
         }
         nodes.forEach((n, ni) => {
-          const label = n.label || n.id
-          // 「上一轮成果」只落在那一条上一轮成果上（该节点在返工轮之前的最新一次执行），
-          // 不挂到本轮新做出的成果上——本任务前，它挂在该节点的每一条 entry 上。
-          const prevEntry = prevRoundOf(n.id) ? logicalAttemptsOf(n.id).length : 0
-          const base = {
-            id: n.id,
-            seq: String(ni + 1).padStart(2, '0'),
-            label,
-            current: n.id === phaseNodeId,
-          }
+          const label = n.label || n.id, prevRec = prevRoundAttemptOf(n.id)
+          const base = { id: n.id, seq: String(ni + 1).padStart(2, '0'), label, current: n.id === phaseNodeId }
           const rows = agents.filter((a) => takenAgents.indexOf(a) < 0 && agentNameOf(a.label) === String(label))
-          const list = logicalAttemptsOf(n.id)
-          const items = n.kind === 'fanout' ? itemsOf(n.id) : []
+          const list = logicalAttemptsOf(n.id), items = n.kind === 'fanout' ? itemsOf(n.id) : []
           if (!list.length && !items.length) {
             if (rows.length) { pushAgents(rows, n.id, label, n.id); return }
-            out.push(Object.assign({ key: 'p' + n.id, attempt: 0, tone: 'todo', state: t('rdNotStarted'), note: t('rdNotStartedNote'), meta: '' }, base))
+            todo.push(Object.assign({ key: 'p' + n.id, attempt: 0, tone: 'todo', state: t('rdNotStarted'), note: t('rdNotStartedNote'), meta: '' }, base))
             return
           }
-          // 记录通道优先：该节点已有逐次尝试，agents 行只用于去重，不再重复展开一遍
           rows.forEach((a) => takenAgents.push(a))
-          // 并行组：记录通道下也给出组标题（原「节点 / 结果」表在 agents 行 >1 时的口径）
-          if (items.length > 1) out.push({ key: 'g' + n.id, group: label + ' · fanout · ' + items.length + ' items' })
           list.forEach((a, i) => {
-            const v = a.value
-            const last = i + 1 === list.length
-            const verdict = verdictOf(v)
-            out.push(Object.assign({
-              key: 'a' + n.id + i,
-              attempt: i + 1,
-              tone: ATTEMPT_VERDICT[verdict][0],
-              state: verdictTextOf(verdict),
-              note: String(v.error || ''),
-              meta: attemptMeta(v),
-              scan: isSegmentScan(v) ? attemptText(v, 0, verdictTextOf(verdict)) : '',
-              latest: last,
-              prev: i + 1 === prevEntry,
-            }, base))
+            const v = a.value, vd = verdictOf(v), stTxt = verdictTextOf(vd)
+            exec.push({
+              v, ni, oi: i,
+              r: [Object.assign({
+                key: 'a' + n.id + i, attempt: i + 1, tone: ATTEMPT_VERDICT[vd][0], state: stTxt,
+                note: String(v.error || ''), meta: attemptMeta(v),
+                scan: isSegmentScan(v) ? attemptText(v, 0, stTxt) : '',
+                latest: i + 1 === list.length, prev: v === prevRec,
+              }, base)],
+            })
           })
-          items.forEach((a, i) => {
-            const v = a.value
-            out.push(Object.assign({
-              key: 'i' + n.id + i,
-              attempt: 0,
-              child: i + 1,
-              tone: v.status === 'completed' ? 'done' : (v.status === 'failed' ? 'failed' : 'running'),
-              state: v.status === 'completed' ? t('rdAttemptPassed') : (v.status === 'failed' ? t('rdAttemptReturned') : t('rdFanoutIncomplete')),
-              note: String(v.error || '') || (v.item ? String(v.item).slice(0, 80) : ''),
-              meta: attemptMeta(v),
-            }, base))
-          })
+          if (items.length) {
+            // 按真实执行批次（段号 + 轮次 + 所属汇总 attempt 槽位）分组，各批独立归位
+            const batches = new Map()
+            for (const a of items) {
+              const v = a.value, seg = attemptOrd(v)[0], rnd = Number(v.round) || 0
+              let li = 0
+              while (li < list.length && compareAttemptValues(list[li].value, v) < 0) li++
+              const bk = seg + ':' + rnd + ':' + li
+              if (!batches.has(bk)) batches.set(bk, [])
+              batches.get(bk).push(a)
+            }
+            let bi = 0
+            for (const bItems of batches.values()) {
+              bItems.sort((x, y) => (Number(x.value.item_index) || 0) - (Number(y.value.item_index) || 0) || compareAttemptValues(x.value, y.value))
+              let minV = bItems[0].value
+              const gRows = bItems.length > 1 ? [{ key: 'g' + n.id + '-' + bi, group: label + ' · fanout · ' + bItems.length + ' items' }] : []
+              bItems.forEach((a, i) => {
+                const v = a.value, ok = v.status === 'completed', fa = v.status === 'failed'
+                if (compareAttemptValues(v, minV) < 0) minV = v
+                gRows.push(Object.assign({
+                  key: 'i' + n.id + '-' + bi + '-' + i, attempt: 0,
+                  child: v.item_index != null ? Number(v.item_index) + 1 : i + 1,
+                  tone: ok ? 'done' : (fa ? 'failed' : 'running'),
+                  state: t(ok ? 'rdAttemptPassed' : fa ? 'rdAttemptReturned' : 'rdFanoutIncomplete'),
+                  note: String(v.error || '') || (v.item ? String(v.item).slice(0, 80) : ''),
+                  meta: attemptMeta(v),
+                }, base))
+              })
+              exec.push({ v: minV, ni, oi: list.length + bi++, r: gRows })
+            }
+          }
         })
-        // 当前节点表未覆盖的 agents 行（模板取不到、或状态里多出节点）：按名归组如实追加
         for (const a of agents) {
           if (takenAgents.indexOf(a) >= 0) continue
           const name = agentNameOf(a.label)
           pushAgents(agents.filter((x) => takenAgents.indexOf(x) < 0 && agentNameOf(x.label) === name), 'u' + name, name, '')
         }
-        return out
+        exec.sort((a, b) => compareAttemptValues(a.v, b.v) || (a.ni - b.ni) || (a.oi - b.oi))
+        return exec.flatMap((e) => e.r).concat(extra, todo)
       }
       // 点选链路一条：关闭弹窗 → 定位到该节点 → 右侧当前结果切到这一次执行（V-3）
       const pickChain = (e) => {
@@ -4248,7 +4273,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               ((lr && lr.workspace && workspaceLabelOf(lr.workspace)) || '—') + ' / ' + (head.name || head.workflowId || '—')
               + ' · ' + fmtAt(head.startedAt || (lr && lr.created_at)))
           ),
-          h('span', { className: 'vwf-spacer' }),
+          h('span', { className: spacerClass }),
           mutedSpan(t('dashListRestored')),
           !terminal && lstate === 'RUNNING' ? h('button', { className: smallButtonClass, onClick: () => sendControl('pause') }, t('rdControlPause')) : null,
           h('button', { className: smallButtonClass, onClick: reload }, t('refresh')),
@@ -4261,7 +4286,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         ),
         h('div', { className: 'vwf-editor-body' },
         h('div', { className: 'vwf-rd-scroll' },
-        h('div', { className: 'vwf-root' },
+        h('div', { className: rootClass },
         lrError ? errLine(t('dashIntegrityFailed', { err: lrError })) : null,
         // B8（FIX-107）：降级说明读用户语言的文案，并保留就地重试入口——
         // 重试即重取逻辑运行摘要与记录（reload → wsTick），不新增 RPC、不改读取口径。
@@ -4352,7 +4377,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                 ),
                 mutedSpan((lr && lr.title ? String(lr.title) : (head.taskId || head.id)))
               ),
-              h('div', { className: cardTitleClass, style: { marginTop: 6 } }, selected.label || selected.id),
+              h('div', { className: cardTitleClass, style: mt6 }, selected.label || selected.id),
               isolationBadge(pickedIsolation),
               pickedIsolation && typeof pickedIsolation.independent_proof_eligible === 'boolean' ? mutedDiv(t(pickedIsolation.independent_proof_eligible ? 'isolationProofEligible' : 'isolationProofIneligible') + (pickedIsolation.independent_proof_block_reason ? '：' + pickedIsolation.independent_proof_block_reason : '')) : null,
               selectedAttempts.length ? h('label', { className: rowClass, style: { gap: 8, marginTop: 6 } },
@@ -4371,7 +4396,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                 + (pickedValue.ended_at ? ' · ' + t('rdAttemptAt', { at: fmtAt(pickedValue.ended_at) }) : ''), { marginTop: 4 }) : null,
               isPrevRound ? warnNote(t('rdPrevRoundNote')) : null,
               // 三页签：同一区域内切换，页面不同时重复展示同一节点详情
-              h('div', { className: 'vwf-tabs', style: { marginTop: 8 }, role: 'tablist' },
+              h('div', { className: 'vwf-tabs', style: mt8, role: 'tablist' },
                 [['result', t('rdTabResult')], ['checks', t('rdTabChecks')], ['activity', t('rdTabActivity')]].map(([k, l]) =>
                   h('button', {
                     key: k, role: 'tab', 'aria-selected': tab === k ? 'true' : 'false',
@@ -4395,7 +4420,9 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         chainOpen ? h('div', { className: 'vwf-dialog-mask', style: { zIndex: 970 } },
           h('div', { className: 'vwf-dialog vwf-chain-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': t('rdFullHistory') },
             h('div', { className: 'vwf-dialog-title' }, t('rdFullHistory') + ' · ' + (lr && lr.title ? String(lr.title) : (head.taskId || head.id || '—'))),
-            h('div', { className: 'vwf-dialog-desc' }, scanSegments.size ? t('rdScanSegments', { segments: Array.from(scanSegments).join('、') }) : t('rdChainNote')),
+            h('div', { className: 'vwf-dialog-desc' }, scanSegments.size
+              ? (t('rdScanSegments', { segments: Array.from(scanSegments).sort((a, b) => Number(a) - Number(b)).join('、') }) + (hasOrderUnclear ? ' · ' + t('rdOrderUnclearNote') : ''))
+              : (hasOrderUnclear ? t('rdOrderUnclearNote') : t('rdChainNote'))),
             h('div', { className: 'vwf-chain' }, chainEntries().map((e) => (e.group
               ? h('div', { key: e.key, className: 'vwf-chain-group' }, e.group)
               : h('button', {
@@ -4427,18 +4454,9 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       // 结果页签：本次执行的成果（含扇出子任务独立结果与汇总输入来源）
       function renderResultTab() {
         const rt = []
-        if (!picked && isPrevRound) {
-          rt.push(warnNote(t('rdPrevRoundNote'), null, 'prev'))
-        }
         if (recErr) rt.push(warnNote(t('rdNoRecords'), null, 'rec'))
-        // 成果必须跟随所选 attempt：attempt 记录自带该次结果（与 node_result 同源）。
-        // node_result 是「最新 Revision」语义，因此只在所选就是最新一次时才回退到它——
-        // 历史执行没有正文时如实显示「暂无成果」，不冒充最新一轮成果。
-        const isLatestPick = pickedIdx === latestIdx
-        const bodyValue = isLatestPick ? nodeResultBody(selected.id) : null
-        const showValue = pickedValue && pickedValue.result !== undefined
-          ? pickedValue.result
-          : (bodyValue !== null && bodyValue !== undefined ? bodyValue : null)
+        // 成果归属与上一轮判据共用 attemptBodyOf（WFM-616）
+        const showValue = attemptBodyOf(selected && selected.id, pickedValue, pickedIdx === latestIdx)
         if (showValue !== null && showValue !== undefined) {
           rt.push(h('div', { key: 'body' },
             secDiv(t('rdTabResult')),
@@ -4447,13 +4465,16 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         } else if (pickedValue) {
           rt.push(h('div', { className: noteClass, key: 'nobody' }, t('rdNoRecords')))
         }
+        if (pickedValue && pickedValue.error) {
+          rt.push(warnNote(String(pickedValue.error), null, 'err'))
+        }
         if (pickedValue && pickedValue.outcome !== undefined && pickedValue.outcome !== null) {
           rt.push(h('div', { className: rowClass, key: 'oc', style: { gap: 6, marginTop: 6 } },
             h('span', { className: accentBadgeClass }, String(pickedValue.outcome)),
             mutedSpan(pickedValue.outcome_path ? t('rdOutcomePath', { path: pickedValue.outcome_path }) : '')
           ))
         } else if (selected && pickedValue) {
-          rt.push(h('div', { className: mutedSmClass, key: 'oc0', style: { marginTop: 6 } }, t('rdBusinessOutcomeNone')))
+          rt.push(h('div', { className: mutedSmClass, key: 'oc0', style: mt6 }, t('rdBusinessOutcomeNone')))
         }
         // 扇出：并行组子任务各自独立结果 + 汇总输入来源；部分未完成时不冒充完成
         if (selected && selected.kind === 'fanout') {
@@ -4470,7 +4491,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                   h('span', { className: badgeClass, style: { color: done ? STATUS_COLOR.pass : v.status === 'failed' ? STATUS_COLOR.fail : STATUS_COLOR.running } }, done ? t('rdAttemptPassed') : (v.status === 'failed' ? t('rdAttemptReturned') : t('rdFanoutIncomplete')))
                 ),
                 mutedDiv(attemptMeta(v)),
-                v.result !== undefined && v.result !== null ? h('div', { className: codeClass, style: { marginTop: 4 } }, typeof v.result === 'string' ? v.result : safeJson(v.result)) : null,
+                v.result !== undefined && v.result !== null ? h('div', { className: codeClass, style: mt4 }, typeof v.result === 'string' ? v.result : safeJson(v.result)) : null,
                 v.error ? warnNote(String(v.error)) : null
               )
             }) : mutedDiv(t('rdFanoutNoSub')),
@@ -4541,7 +4562,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         }
         const hasVal = (v) => v !== undefined && v !== null && (typeof v !== 'string' || v.trim() !== '')
         const pickText = (v) => (typeof v === 'string' ? v.trim() : typeof v === 'number' && Number.isFinite(v) ? String(v) : '')
-        const actSec = (k, title, body) => h('div', { key: k, style: { marginTop: 6 } }, mutedDiv(title), body)
+        const actSec = (k, title, body) => h('div', { key: k, style: mt6 }, mutedDiv(title), body)
         if (ce.length) {
           rt.push(actSec('ce', t('rdActivityControl'),
             h('div', null, ce.map((x, i) => mutedDiv((String(x.type || '').startsWith('ui_resume_') ? t(x.type) : String(x.type || '—')) + ' · ' + fmtAt(x.at) + (x.run_id ? ' · ' + t('rdSegmentLabel', { n: (x.run_id === head.id ? (head.segment || activeSeg) : '?') }) : ''), null, 'ce' + i)))))
@@ -4599,7 +4620,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         if (lstate !== 'PAUSED') return null
         const reason = lr && lr.lifecycle && lr.lifecycle.reason ? (lr.lifecycle.reason.code || lr.lifecycle.reason.message) : ''
         const g = (lr && lr.guidance) || []
-        return h('div', { className: cardClass, style: { marginTop: 8 } },
+        return h('div', { className: cardClass, style: mt8 },
           h('div', { className: cardHeadClass },
             h('div', { className: cardTitleClass }, t('rdPausedTitle')),
             h('span', { className: badgeClass, style: { color: STATUS_COLOR.human } }, String(head.status || 'PAUSED'))
@@ -4622,7 +4643,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               h('textarea', { className: 'vwf-textarea', rows: 2, style: { width: '100%' }, placeholder: t('rdPausedGuidancePlaceholder'), value: guidanceText, onChange: (ev) => setGuidanceText(ev.target.value) })
             ),
             h('div', { className: rowClass, style: { gap: 8, marginTop: 6 } },
-              h('button', { className: 'vwf-btn sm primary', disabled: !guidanceText.trim(), onClick: () => sendControl('guidance', { text: guidanceText.trim() }) }, t('rdPausedGuidanceSubmit')),
+              h('button', { className: smPrimaryBtnClass, disabled: !guidanceText.trim(), onClick: () => sendControl('guidance', { text: guidanceText.trim() }) }, t('rdPausedGuidanceSubmit')),
               guidanceMsg ? h('span', { className: badgeClass, style: { color: STATUS_COLOR.pass } }, guidanceMsg) : null,
               mutedSpan(t('rdControlGuidanceNote'))
             ),
@@ -4639,7 +4660,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       }
 
       function runCard(title, content) {
-        return h('div', { className: cardClass, style: { marginTop: 8 } },
+        return h('div', { className: cardClass, style: mt8 },
           h('div', { className: cardHeadClass }, h('div', { className: cardTitleClass }, t(title))),
           h('div', { style: { padding: '8px 14px 12px' } }, content))
       }
@@ -4660,13 +4681,13 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             secDiv(t('rdDecisionWhy')),
             mutedText(unknownText(pkg.why))
           ))
-          rows.push(h('div', { key: 'cur', style: { marginTop: 6 } },
+          rows.push(h('div', { key: 'cur', style: mt6 },
             secDiv(t('rdDecisionCurrent')),
             mutedText(unknownText(pkg.current_state))
           ))
           const opts = Array.isArray(pkg.options) ? pkg.options.map((o) => String((o && o.id) || '')).filter(Boolean) : []
           const effects = pkg.subsequent_effects && typeof pkg.subsequent_effects === 'object' ? pkg.subsequent_effects : {}
-          rows.push(h('div', { key: 'opt', style: { marginTop: 6 } },
+          rows.push(h('div', { key: 'opt', style: mt6 },
             secDiv(t('rdDecisionOptions')),
             opts.length ? h('div', { className: rowClass, style: { gap: 8, flexWrap: 'wrap' } }, opts.map((id) => {
               return h('button', {
@@ -4679,7 +4700,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             })) : mutedDiv(t('rdDecisionUnknown'))
           ))
           if (opts.length) {
-            rows.push(h('div', { key: 'eff', style: { marginTop: 6 } },
+            rows.push(h('div', { key: 'eff', style: mt6 },
               secDiv(t('rdDecisionEffects')),
               h('table', { className: tableClass },
                 h('thead', null, h('tr', null, h('th', null, t('rdDecisionOptions')), h('th', null, t('rdDecisionEffects')))),
@@ -4690,7 +4711,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           const extra = [['cost', t('rdDecisionCost')], ['benefit', t('rdDecisionBenefit')], ['risk', t('rdDecisionRisk')], ['recommendation', t('rdDecisionRecommendation')]]
             .filter(([k]) => pkg[k] !== undefined && pkg[k] !== null && String(pkg[k]).trim() !== '')
           if (extra.length) {
-            rows.push(h('div', { key: 'extra', style: { marginTop: 6 } },
+            rows.push(h('div', { key: 'extra', style: mt6 },
               secDiv(t('rdDecisionCost') + ' / ' + t('rdDecisionBenefit') + ' / ' + t('rdDecisionRisk')),
               h('table', { className: tableClass },
                 h('tbody', null, extra.map(([k, l]) => h('tr', { key: k }, h('td', null, l), h('td', null, unknownText(pkg[k])))))
@@ -4698,7 +4719,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             ))
           }
           if (blockedEdge) {
-            rows.push(h('div', { key: 'be', style: { marginTop: 6 } },
+            rows.push(h('div', { key: 'be', style: mt6 },
               secDiv(t('rdDecisionBlockedEdge')),
               h('div', { className: codeClass }, safeJson(blockedEdge))
             ))
@@ -4718,11 +4739,21 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       function renderRecoveryCard() {
         if ((lstate || String(head.status)) !== 'BLOCKED') return null
         const rows = []
-        rows.push(warnNote(t('rdBlockedReason') + '：' + String((lr && lr.lifecycle.reason && lr.lifecycle.reason.code) || head.reason || '—'), null, 'r'))
+        const reason = lr?.lifecycle?.reason
+        const code = reason?.code || head.reason || '—'
+        rows.push(warnNote(t('rdBlockedReason') + '：' + code + (reason?.message ? ' · ' + reason.message : ''), null, 'r'))
+        if (['PREFLIGHT_BLOCKED', 'PREFLIGHT_GATE_FAILED', 'LEGACY_MECHANICAL_SNAPSHOT'].includes(code)) {
+          rows.push(mutedDiv(t(code === 'LEGACY_MECHANICAL_SNAPSHOT' ? 'rdLegacyMechanicalStartNew' : 'rdQualificationFix'), null, 'next'))
+          return runCard('rdQualificationBlocked', rows)
+        }
         rows.push(mutedDiv(t('rdBlockedResumeNode', { node: String(head.node || '—') }), null, 'n'))
-        const nodeIds = Object.keys(lrProviderModel)
+        const mechanicalIds = new Set((dsl?.nodes || []).filter(n => n && n.mechanical).map(n => n.id))
+        const nodeIds = Object.keys(lrProviderModel).filter(id => !mechanicalIds.has(id))
+        const providers = modelCatalog?.providers || []
+        const provs = providers.map(p => p.id)
+        const modelsOf = (provider) => providers.find(p => p.id === provider)?.models || []
         const updateModel = (nid, value) => setModelDraft({ ...modelDraft, [nid]: { ...modelDraft[nid], ...value } })
-        rows.push(h('div', { key: 'pm', style: { marginTop: 6 } },
+        rows.push(h('div', { key: 'pm', style: mt6 },
           secDiv(t('rdBlockedModel')),
           nodeIds.length
             ? h('table', { className: tableClass },
@@ -4730,16 +4761,17 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                 h('tbody', null, nodeIds.map((nid) => {
                   const pm = lrProviderModel[nid] || {}
                   const draft = modelDraft[nid] || {}
-                  const provs = (providers || []).map((p) => String((p && (p.id || p.name)) || '')).filter(Boolean)
-                  const models = (providers || []).filter((p) => String((p && (p.id || p.name)) || '') === String(draft.provider !== undefined ? draft.provider : pm.provider)).flatMap((p) => (p.models || []).map((m) => String(m)))
+                  const chosen = draft.provider || pm.provider || ''
+                  const model = draft.model !== undefined ? draft.model : pm.model || ''
+                  const models = modelsOf(chosen)
+                  const options = (ids, value) => [h('option', { key: '', value: '' }, t('rdBlockedKeepDefault'))].concat(
+                    modelChoices(ids, value).map(o => h('option', { key: o.value, value: o.value, disabled: o.disabled }, o.label)))
                   return h('tr', { key: nid },
                     h('td', null, nid),
-                    h('td', null, String(pm.provider || 'default') + ' / ' + String(pm.model || 'default')),
+                    h('td', null, String(pm.provider || 'default') + ' / ' + String(pm.model || 'default'), modelNotice(modelCatalog, pm.provider, pm.model)),
                     h('td', null, h('div', { className: rowClass, style: { gap: 4 } },
-                      h('select', { className: inputClass, style: { width: 110 }, disabled: !!resumeState, value: String(draft.provider !== undefined ? draft.provider : pm.provider || ''), onChange: (ev) => updateModel(nid, { provider: ev.target.value, model: '' }) },
-                        [h('option', { key: '', value: '' }, t('rdBlockedKeepDefault'))].concat(provs.map((p) => h('option', { key: p, value: p }, p)))),
-                      h('select', { className: inputClass, style: { width: 130 }, disabled: !!resumeState, value: String(draft.model !== undefined ? draft.model : pm.model || ''), onChange: (ev) => updateModel(nid, { model: ev.target.value }) },
-                        [h('option', { key: '', value: '' }, t('rdBlockedKeepDefault'))].concat(models.map((m) => h('option', { key: m, value: m }, m))))
+                      h('select', { className: inputClass, style: { width: 110 }, disabled: !!resumeState || !provs.length, value: draft.provider ?? pm.provider ?? '', onChange: (ev) => updateModel(nid, { provider: ev.target.value, model: '' }) }, options(provs, chosen)),
+                      h('select', { className: inputClass, style: { width: 130 }, disabled: !!resumeState || !models.length, value: model, onChange: (ev) => updateModel(nid, { model: ev.target.value }) }, options(models, model))
                     ))
                   )
                 }))
@@ -4748,12 +4780,15 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         ))
         rows.push(h('div', { key: 'note', className: noteClass }, t('rdBlockedRestoreNote')))
         const overrides = {}
-        for (const nid of Object.keys(modelDraft)) {
+        let incomplete = false
+        for (const nid of nodeIds) {
           const d = modelDraft[nid] || {}
           if (!d.provider && !d.model) continue
+          const pm = lrProviderModel[nid] || {}
+          if (!modelsOf(d.provider || pm.provider).includes(d.model || (d.provider === pm.provider ? pm.model : ''))) { incomplete = true; continue }
           overrides[nid] = Object.fromEntries(Object.entries(d).filter(([, v]) => v))
         }
-        rows.push(resumeActions('rdBlockedSubmit', !Object.keys(overrides).length, 'recover', { model_overrides: overrides }))
+        rows.push(resumeActions('rdBlockedSubmit', incomplete || !Object.keys(overrides).length, 'recover', { model_overrides: overrides }))
         return runCard('rdBlockedTitle', rows)
       }
 
@@ -4824,7 +4859,9 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           [t('rdWsLocks'), (ws.resource_locks || []).length ? (ws.resource_locks || []).map((l) => t('rdWsLockItem', { type: String(l.type || '') })).join('、') : t('rdWsNoLock')],
           [t('rdWsCleanup'), ws.cleanup ? (typeof ws.cleanup === 'string' ? String(ws.cleanup) : safeJson(ws.cleanup)) : null],
         ]
+        const syncErr = ws.sync_error && typeof ws.sync_error === 'object' ? ws.sync_error : null
         return h('div', null,
+          syncErr ? warnNote(t('rdWsSyncError', { err: String(syncErr.error || syncErr.code || '') })) : null,
           h('table', { className: tableClass },
             h('tbody', null, kv.map(([k, v]) => h('tr', { key: k },
               mutedTd(k, { width: 90 }),
@@ -4876,7 +4913,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const [dirty, setDirty] = React.useState(false)
       const [saving, setSaving] = React.useState(false)
       const [msg, setMsg] = React.useState(null)
-      const [providers, setProviders] = React.useState([])
+      const [modelCatalog, setModelCatalog] = React.useState(null)
+      const providers = modelCatalog?.providers || []
       const [roles, setRoles] = React.useState([])
       const [confirmDiscardOpen, setConfirmDiscardOpen] = React.useState(false)
       // 未保存三选一（§7.11）：由 Page 触发的「保存并返回」需要回调到编辑器内的保存流程
@@ -4925,7 +4963,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           const saved = (r && r.ok && r.overrides) || {}
           const draft = {}
           if (saved['$default']) draft['$default'] = { provider: saved['$default'].provider, model: saved['$default'].model }
-          for (const n of ((w.dsl && w.dsl.nodes) || [])) if (saved[n.id]) draft[n.id] = { provider: saved[n.id].provider, model: saved[n.id].model }
+          for (const n of ((w.dsl && w.dsl.nodes) || [])) if (!n.mechanical && saved[n.id]) draft[n.id] = { provider: saved[n.id].provider, model: saved[n.id].model }
           setOvW(w); setOvDraft(draft); setOvSaved(ovNorm(ovResolvedOf(w, draft))); setOvConfirm(null); setOvId(w.id)
         }).catch((e) => setMsg(t('modelOverrideLoadFailed') + String(e)))
       }
@@ -4935,7 +4973,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         if (ovNorm(ovDraft) !== ovSaved) { setOvConfirm('close'); return }
         closeOv()
       }
-      const ovSet = (k, field, v) => setOvDraft((d) => ({ ...d, [k]: { ...(d[k] || {}), [field]: v } }))
+      const ovSet = (k, field, v) => setOvDraft((d) => ({ ...d, [k]: field === 'provider' ? { provider: v, model: '' } : { ...d[k], model: v } }))
       // 「还原本节点默认」（FEAT-101 V-7，原型 reset-node-model）＝删掉该节点的草稿项。
       // 不能写成「两列同时留空」：留空列的口径是「沿用该行当前默认」，节点有预设时会被
       // 解析回预设值，于是行仍算覆盖、保存反而把预设固化成了显式覆盖（还原不生效）。
@@ -4953,18 +4991,21 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         const models = (w && w.dsl && w.dsl.bindings && w.dsl.bindings.models && typeof w.dsl.bindings.models === 'object') ? w.dsl.bindings.models : {}
         const out = {}
         for (const n of ((w && w.dsl && w.dsl.nodes) || [])) {
+          if (n.mechanical) continue
           const d = (draft || {})[n.id]
           if (!d) continue
           const eff = (n.model && (n.model.provider || n.model.model)) ? n.model : (models[n.id] || null)
           const provider = String(d.provider || '').trim() || (eff ? String(eff.provider || '') : '')
-          const model = String(d.model || '').trim() || (eff ? String(eff.model || '') : '')
+          const model = String(d.model || '').trim() || (provider === eff?.provider ? String(eff.model || '') : '')
           if (provider && model) out[n.id] = { provider, model }
         }
         return out
       }
+      const ovResolved = ovResolvedOf(ovW, ovDraft)
+      const ovNeedsModel = Object.keys(ovDraft).some(id => id !== '$default' && ovDraft[id].provider && !ovResolved[id])
       const saveOv = () => {
-        if (!ovId || ovBusy) return
-        const overrides = ovResolvedOf(ovW, ovDraft)
+        if (!ovId || ovBusy || ovNeedsModel) return
+        const overrides = ovResolved
         if (!Object.keys(overrides).length) {
           // 各节点都已还原成默认、模板上却还留着已保存覆盖：保存即清空该模板的覆盖，
           // 走既有的 clear 通道（与「全部还原默认」同一路径，仍需一次确认）。
@@ -5005,7 +5046,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       }, [])
       React.useEffect(() => { refresh() }, [])
       React.useEffect(() => {
-        host.call('vwf.models').then(r => { if (r && r.providers) setProviders(r.providers) }).catch(() => {})
+        host.call('vwf.models').then(setModelCatalog).catch(() => {})
         refetchRoles()
       }, [refetchRoles])
 
@@ -5058,6 +5099,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           rate_limit: t('probeStatusRateLimit'), model_unavailable: t('probeStatusModelUnavailable'), permission_denied: t('probeStatusPermissionDenied'),
           provider_unreachable: t('probeStatusUnreachable'), timeout: t('probeStatusTimeout'), provider_error: t('probeStatusOther'),
           provider_not_configured: t('probeStatusProviderNotConfigured'), model_not_configured: t('probeStatusModelNotConfigured'),
+          isolation_unsupported: t('probeStatusIsolationUnsupported'),
           probe_internal_error: t('probeStatusInternalError'),
           probe_degraded: t('probeStatusDegraded'), unknown: t('probeStatusUnknown'),
         }
@@ -5123,6 +5165,10 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           // 二级节点（同列并行）进第三级缩进；一级节点（单列）进第二级
           const level = seq.indexOf('.') >= 0 ? 3 : 2
           const label = (seq ? seq + ' ' : '') + (n.label || n.id) + '（' + n.id + '）'
+          if (n.mechanical) {
+            rows.push({ level, tone: 'muted', text: '➖ ' + label + ' · ' + t('mechanicalNoModel') })
+            return
+          }
           const m = modelOf(n)
           const x = byNode.get(String(n.id)) || null
           if (!x) {
@@ -5185,25 +5231,22 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       // LOC-014 覆盖对话框行；FEAT-101 V-7：呈现与交互对齐原型 modelRow——
       // 每节点一块：节点名 + 「默认 / 覆盖」徽标同行，下行给出该节点预设（默认供应商 / 模型），
       // 再并排「供应商 / 模型」两个带标签的下拉，最后是「还原本节点默认」。
-      // 两列下拉的「沿用默认」各自带出本列实际值；无 providers 回退文本输入。
+      // 两列下拉的「沿用默认」各自带出本列实际值；旧路由只展示，不加入其他节点选项。
       const ovRows = () => {
         const models = (ovW && ovW.dsl && ovW.dsl.bindings && ovW.dsl.bindings.models && typeof ovW.dsl.bindings.models === 'object') ? ovW.dsl.bindings.models : {}
         const provList = (providers || []).map(p => p.id)
         const modelsOfProv = (pid) => (((providers || []).find(p => p.id === pid) || {}).models || [])
-        const resolved = ovResolvedOf(ovW, ovDraft)
-        return ((ovW && ovW.dsl && ovW.dsl.nodes) || []).map((n) => {
+        return ((ovW && ovW.dsl && ovW.dsl.nodes) || []).filter(n => !n.mechanical).map((n) => {
           const eff = (n.model && (n.model.provider || n.model.model)) ? n.model : (models[n.id] || null)
           const d = (ovDraft || {})[n.id] || {}
           const provKeep = t('modelOverrideKeepDefault') + '（' + (eff ? eff.provider : t('modelOverrideInherit')) + '）'
-          const modelKeep = t('modelOverrideKeepDefault') + '（' + (eff ? eff.model : t('modelOverrideInherit')) + '）'
-          const isOver = !!resolved[n.id]
           const curProv = String(d.provider || '').trim() || (eff ? String(eff.provider || '') : '')
-          const provCtl = provList.length
-            ? h(VwfSelect, { value: d.provider || '', options: [{ value: '', label: provKeep }].concat(provList.map(id => ({ value: id, label: id }))), onChange: (v) => ovSet(n.id, 'provider', v) })
-            : h('input', { className: monoInputClass, value: d.provider || '', placeholder: provKeep, onChange: (ev) => ovSet(n.id, 'provider', ev.target.value) })
-          const modelCtl = provList.length
-            ? h(VwfSelect, { value: d.model || '', options: [{ value: '', label: modelKeep }].concat(modelsOfProv(curProv).map(id => ({ value: id, label: id }))), onChange: (v) => ovSet(n.id, 'model', v) })
-            : h('input', { className: monoInputClass, value: d.model || '', placeholder: modelKeep, onChange: (ev) => ovSet(n.id, 'model', ev.target.value) })
+          const keepModel = !d.provider || curProv === eff?.provider
+          const modelKeep = keepModel ? t('modelOverrideKeepDefault') + '（' + (eff ? eff.model : t('modelOverrideInherit')) + '）' : t('selectModel')
+          const isOver = !!ovResolved[n.id]
+          const availableModels = modelsOfProv(curProv)
+          const provCtl = h(VwfSelect, { value: d.provider || '', disabled: !provList.length, options: [{ value: '', label: provKeep }].concat(modelChoices(provList, d.provider)), onChange: (v) => ovSet(n.id, 'provider', v) })
+          const modelCtl = h(VwfSelect, { value: d.model || '', disabled: !availableModels.length, options: [{ value: '', label: modelKeep }].concat(modelChoices(availableModels, d.model)), onChange: (v) => ovSet(n.id, 'model', v) })
           return h('div', { key: 'ov-row-' + n.id, className: 'vwf-model-row', 'data-vwf-model-node': n.id },
             h('div', { className: rowClass, style: { justifyContent: 'space-between', gap: 6 } },
               h('div', { className: 'vwf-list-name' }, (n.label || n.id) + '（' + n.id + '）'),
@@ -5213,11 +5256,12 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             ),
             // 该节点预设即「默认」，覆盖后仍以此行为准（原型：默认：<供应商> / <模型>）
             h('div', { className: 'vwf-muted-sm vwf-mono' }, t('modelOverrideDefaultLine') + '：' + (eff ? eff.provider + ' / ' + eff.model : t('modelOverrideInherit'))),
+            modelNotice(modelCatalog, curProv, d.model || (keepModel ? eff?.model : '')),
             h('div', { className: 'vwf-two-fields' },
               h(Field, { label: t('modelOverrideProvider') }, provCtl),
               h(Field, { label: t('modelOverrideModel') }, modelCtl)
             ),
-            h('button', { className: smallButtonClass, disabled: ovBusy || !isOver, onClick: () => ovClearRow(n.id) }, t('modelOverrideResetRow'))
+            h('button', { className: smallButtonClass, disabled: ovBusy || (!isOver && !d.provider), onClick: () => ovClearRow(n.id) }, t('modelOverrideResetRow'))
           )
         })
       }
@@ -5238,7 +5282,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       }
       if (!i18nReady) return mutedText(t('i18nLoading'))
 
-      return h('div', { className: 'vwf-root' },
+      return h('div', { className: rootClass },
         // V-1：顶部导航为 流程库 / 运行 / 角色 三个页签；角色库有独立入口，
         // 不再嵌在模板编辑画布区域。运行页签常驻待处理计数（V-3，不随筛选与分页消失）。
         h('div', { className: 'vwf-tabs', role: 'tablist' },
@@ -5249,7 +5293,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           ),
           h('button', { className: 'vwf-tab' + (tab === 'roles' ? ' on' : ''), 'data-vwf-nav': 'roles', role: 'tab', 'aria-selected': tab === 'roles' ? 'true' : 'false', onClick: () => setTab('roles') }, t('rolesTab'))
         ),
-        tab === 'templates' ? h('div', { className: 'vwf-root' },
+        tab === 'templates' ? h('div', { className: rootClass },
           h('div', { className: rowClass },
             h('button', { className: btnClass, onClick: onNew }, '＋ ' + t('newTemplate')),
             h('button', { className: btnClass, onClick: refresh }, t('refresh')),
@@ -5289,7 +5333,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               h('button', { className: smallButtonClass, onClick: () => openEditor(w.id) }, t(w.builtin ? 'viewFlow' : 'editTemplate')),
               w.builtin
                 ? h('button', { className: smallButtonClass, onClick: () => openOv(w) }, t('modelOverride'))
-                : h('button', { className: 'vwf-btn sm danger', onClick: () => onRemove(w.id) }, t('deleteTemplate'))
+                : h('button', { className: smDangerBtnClass, onClick: () => onRemove(w.id) }, t('deleteTemplate'))
             )),
             list && !list.length ? emptyDiv('—') : null,
             list && list.length && !filteredList.length ? emptyDiv(t('wbLibraryFilterEmpty')) : null
@@ -5304,7 +5348,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             editId ? h('span', { className: badgeClass }, editId) : h('span', { className: accentBadgeClass }, t('newTemplate')),
             editingBuiltin ? h('span', { className: accentBadgeClass }, t('builtinBadge')) : null,
             dirty ? h('span', { className: badgeClass, style: { color: 'var(--vwf-warn)' } }, t('unsavedDraft')) : null,
-            h('span', { className: 'vwf-spacer' }),
+            h('span', { className: spacerClass }),
             h('button', { className: smallButtonClass, onClick: requestCloseEditor }, t('close'))
           ),
           // 检测/探针结果同时显示在编辑器内：结果条若只渲染在外层主面板，
@@ -5313,7 +5357,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           h('div', { className: 'vwf-editor-body' },
             h(Editor, {
               key: editId || 'new',
-              wf, providers, roles, saving, probing,
+               wf, modelCatalog, roles, saving, probing,
               currentId: editId,
               builtin: editingBuiltin,
               setWf: (next) => { setWf(next); setDirty(true) },
@@ -5329,7 +5373,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               h('div', { className: 'vwf-dialog-desc' }, t('wbUnsavedDesc')),
               h('div', { className: 'vwf-confirm-actions' },
                 h('button', { className: btnClass, onClick: () => setConfirmDiscardOpen(false) }, t('wbUnsavedKeepEditing')),
-                h('button', { className: 'vwf-btn danger', onClick: () => { setConfirmDiscardOpen(false); closeEditor() } }, t('wbUnsavedDiscard')),
+                h('button', { className: dangerBtnClass, onClick: () => { setConfirmDiscardOpen(false); closeEditor() } }, t('wbUnsavedDiscard')),
                 h('button', {
                   className: primaryBtnClass, disabled: saving,
                   onClick: () => {
@@ -5346,7 +5390,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           h('div', { className: 'vwf-editor-head' },
             h('strong', null, t('modelOverrideTitle') + ' · ' + (ovW.name || ovW.id)),
             h('span', { className: badgeClass }, ovW.id),
-            h('span', { className: 'vwf-spacer' }),
+            h('span', { className: spacerClass }),
             h('button', { className: smallButtonClass, onClick: requestCloseOv }, t('close'))
           ),
           h('div', { className: 'vwf-editor-body' },
@@ -5358,7 +5402,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           h('div', { className: rowClass, style: { justifyContent: 'flex-end', gap: 8, padding: '8px 0' } },
             h('button', { className: smallButtonClass, disabled: ovBusy, onClick: () => setOvConfirm('clear') }, t('modelOverrideClear')),
             h('button', { className: smallButtonClass, disabled: ovBusy, onClick: requestCloseOv }, t('cancelAction')),
-            h('button', { className: 'vwf-btn sm primary', disabled: ovBusy, onClick: saveOv }, t('modelOverrideSave'))
+            h('button', { className: smPrimaryBtnClass, disabled: ovBusy || ovNeedsModel, onClick: saveOv }, t('modelOverrideSave'))
           ),
           ovConfirm ? h('div', { className: 'vwf-confirm-mask', onClick: () => setOvConfirm(null) },
             h('div', { className: 'vwf-confirm', onClick: (ev) => ev.stopPropagation() },
@@ -5366,8 +5410,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               h('div', { className: 'vwf-confirm-actions' },
                 h('button', { className: btnClass, onClick: () => setOvConfirm(null) }, t('discardCancel')),
                 ovConfirm === 'close'
-                  ? h('button', { className: 'vwf-btn danger', onClick: () => { setOvConfirm(null); closeOv() } }, t('discardConfirm'))
-                  : h('button', { className: 'vwf-btn danger', disabled: ovBusy, onClick: doClearOv }, t('modelOverrideClear'))
+                  ? h('button', { className: dangerBtnClass, onClick: () => { setOvConfirm(null); closeOv() } }, t('discardConfirm'))
+                  : h('button', { className: dangerBtnClass, disabled: ovBusy, onClick: doClearOv }, t('modelOverrideClear'))
               )
             )
           ) : null
@@ -5430,13 +5474,18 @@ function ingestEditorJson(raw) {
   const models = (raw.bindings && raw.bindings.models && typeof raw.bindings.models === 'object')
     ? raw.bindings.models : {}
   const hasBindings = Object.keys(models).length > 0
-  if (typeof raw.displayName !== 'string' && !hasBindings) return raw
   const displayName = typeof raw.displayName === 'string' ? raw.displayName : (raw.name || raw.id || '')
   const nodes = raw.nodes.map((n) => {
     if (!n || typeof n !== 'object') return n
+    if (n.mechanical) {
+      if (!Object.hasOwn(n, 'model')) return n
+      const { model: _deprecated, ...step } = n
+      return step
+    }
     if (n.model || !models[n.id]) return n
     return { ...n, model: models[n.id] }
   })
+  if (typeof raw.displayName !== 'string' && !hasBindings) return nodes.some((n, i) => n !== raw.nodes[i]) ? { ...raw, nodes } : raw
   const next = {
     id: raw.id,
     name: displayName,
