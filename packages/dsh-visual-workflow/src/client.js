@@ -4972,18 +4972,24 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       // 解析草稿为最终覆盖（留空列 = 沿用该行当前默认，UAT 反馈：只切 model 不动 provider）
       const ovResolvedOf = (w, draft) => {
         const models = (w && w.dsl && w.dsl.bindings && w.dsl.bindings.models && typeof w.dsl.bindings.models === 'object') ? w.dsl.bindings.models : {}
+        const def = (draft || {})['$default'] || null
         const out = {}
-        for (const n of ((w && w.dsl && w.dsl.nodes) || [])) {
-          const d = (draft || {})[n.id]
+        for (const k of Object.keys(draft || {})) {
+          const d = (draft || {})[k]
           if (!d) continue
-          const eff = (n.model && (n.model.provider || n.model.model)) ? n.model : (models[n.id] || null)
+          const n = (w && w.dsl && w.dsl.nodes || []).find((x) => x && x.id === k)
+          // 有效绑定与运行时 composeModelBindings 同构：显式节点覆盖优先，$default 兜底。
+          const tplEff = k === '$default' ? null : (n && (n.model && (n.model.provider || n.model.model)) ? n.model : (models[k] || null))
+          const eff = k === '$default' ? null : (def ? { provider: def.provider, model: def.model } : tplEff)
           const provider = String(d.provider || '').trim() || (eff ? String(eff.provider || '') : '')
-          const listed = modelEntries(providers, provider).map((m) => m.id)
+          const listed = provider ? modelEntries(providers, provider).map((m) => m.id) : []
           const picked = String(d.model || '').trim()
-          const inherited = eff && String(eff.provider || '') === provider ? String(eff.model || '') : ''
-          const model = picked || (listed.length && !listed.includes(inherited) ? '' : inherited)
+          const inherited = eff ? String(eff.model || '') : ''
+          // 与 ovRows 的占位/等级选择同一规则：预设模型在新供应商目录中时沿用，
+          // 不在（或显式重选）时以草稿为准；目录缺失（回退文本输入）不拦截。
+          const model = picked || ((listed.length ? listed.includes(inherited) : true) ? inherited : '')
           const reasoningEffort = String(d.reasoningEffort || '').trim()
-          if (provider && model) out[n.id] = reasoningEffort ? { provider, model, reasoningEffort } : { provider, model }
+          if (provider && model) out[k] = reasoningEffort ? { provider, model, reasoningEffort } : { provider, model }
         }
         return out
       }
@@ -5218,17 +5224,29 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       // 两列下拉的「沿用默认」各自带出本列实际值；无 providers 回退文本输入。
       const ovRows = () => {
         const models = (ovW && ovW.dsl && ovW.dsl.bindings && ovW.dsl.bindings.models && typeof ovW.dsl.bindings.models === 'object') ? ovW.dsl.bindings.models : {}
+        const defRow = (ovDraft || {})['$default'] || null
         const provList = (providers || []).map(p => p.id)
         const modelsOfProv = (pid) => modelEntries(providers, pid).map((m) => m.id)
         const resolved = ovResolvedOf(ovW, ovDraft)
         return ((ovW && ovW.dsl && ovW.dsl.nodes) || []).map((n) => {
-          const eff = (n.model && (n.model.provider || n.model.model)) ? n.model : (models[n.id] || null)
+          const tplEff = (n.model && (n.model.provider || n.model.model)) ? n.model : (models[n.id] || null)
+          // $default 兜底在场时它就是该节点的有效绑定（与保存/运行时同构）
+          const eff = defRow ? { provider: defRow.provider, model: defRow.model } : tplEff
           const d = (ovDraft || {})[n.id] || {}
-          const provKeep = t('modelOverrideKeepDefault') + '（' + (eff ? eff.provider : t('modelOverrideInherit')) + '）'
-          const modelKeep = t('modelOverrideKeepDefault') + '（' + (eff ? eff.model : t('modelOverrideInherit')) + '）'
           const isOver = !!resolved[n.id]
+          const hasDefault = !!defRow
+          // $default 兜底在场时，节点行不显式改 = 沿用 $default，仍按覆盖计（还原行即删除行、保存回到 $default）。
+          const isOverRow = isOver || (hasDefault && Object.keys(d).length > 0)
+          // 占位、等级选择与保存共用同一解析结果：模型列「沿用默认」显示的是有效值，
+          // 等级按有效供应商/模型出选项；旧模型不在新供应商目录时有效模型为空，
+          // 等级暂不可选，保存拦截并要求重选。
           const curProv = String(d.provider || '').trim() || (eff ? String(eff.provider || '') : '')
-          const curModel = String(d.model || '').trim() || (modelsOfProv(curProv).includes(eff && String(eff.model || '')) ? String(eff.model || '') : '')
+          const inherited = eff ? String(eff.model || '') : ''
+          const curModel = String(d.model || '').trim() || (modelsOfProv(curProv).includes(inherited) ? inherited : '')
+          const provKeep = t('modelOverrideKeepDefault') + '（' + (eff ? eff.provider : t('modelOverrideInherit')) + '）'
+          const modelKeep = d.model || !curModel
+            ? t('modelOverrideKeepDefault') + '（' + (eff ? eff.model : t('modelOverrideInherit')) + '）'
+            : t('modelOverrideKeepDefault') + '（' + curModel + '）'
           const provCtl = provList.length
             ? h(VwfSelect, { className: 'vwf-select-fit', value: d.provider || '', options: [{ value: '', label: provKeep }].concat(provList.map(id => ({ value: id, label: id }))), onChange: (v) => ovSetProvider(n.id, v) })
             : h('input', { className: monoInputClass, value: d.provider || '', placeholder: provKeep, onChange: (ev) => ovSetProvider(n.id, ev.target.value) })
@@ -5238,7 +5256,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           return h('div', { key: 'ov-row-' + n.id, className: 'vwf-model-row', 'data-vwf-model-node': n.id },
             h('div', { className: rowClass, style: { justifyContent: 'space-between', gap: 6 } },
               h('div', { className: 'vwf-list-name' }, (n.label || n.id) + '（' + n.id + '）'),
-              isOver
+              isOverRow
                 ? h('span', { className: badgeClass, style: { color: 'var(--vwf-info)' } }, t('modelOverrideBadge'))
                 : h('span', { className: badgeClass }, t('modelOverrideDefaultBadge'))
             ),
@@ -5252,7 +5270,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               )
             ),
             h('div', { className: 'vwf-model-row-foot' },
-              h('button', { className: smallButtonClass, disabled: ovBusy || !isOver, onClick: () => ovClearRow(n.id) }, t('modelOverrideResetRow'))
+              h('button', { className: smallButtonClass, disabled: ovBusy || !isOverRow, onClick: () => ovClearRow(n.id) }, t('modelOverrideResetRow'))
             )
           )
         })

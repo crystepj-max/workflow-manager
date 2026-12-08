@@ -214,13 +214,48 @@ function mapClientStylesInsert(src, transform) {
 }
 
 function prepareClientDynamicSource(src) {
-  const minified = mapClientStylesInsert(minifyCssInStylesInsert(src), shrinkClientCssLiterals)
-  return shortenClientVwfTokens(minified).replaceAll('reasoningEffort', 'rE')
+  // 协议键（reasoningEffort 等字段名、RPC/DSL/落盘契约、翻译键）保持原样；
+  // 仅 CSS 变量做 dist 侧缩短（源码字面量不动，见 shortenClientVwfTokens 同域）。
+  return mapClientStylesInsert(minifyCssInStylesInsert(src), shrinkClientCssLiterals)
+}
+
+// dist 侧类名缩短：仅对压缩后 client 的 vwf-* 类名生效，源码与测试引用不受影响。
+// 模式与 assignClientVwfShortNames 相同：先长后短、跳过已存在短名，避免碰撞。
+function collectClientVwfClasses(css) {
+  const found = new Set()
+  const re = /\.vwf-[a-z0-9-]+/g
+  let m
+  while ((m = re.exec(css))) found.add(m[0].slice(1))
+  return [...found].sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0))
+}
+
+function shortenClientVwfClasses(css) {
+  const tokens = collectClientVwfClasses(css)
+  const alphabet = 'abcdefghijklmnopqrstuvwxyz'
+  const pairs = []
+  let n = 0
+  for (const token of tokens) {
+    while (n < alphabet.length * alphabet.length) {
+      const short = 'w' + alphabet[Math.floor(n / 26)] + alphabet[n % 26]
+      n += 1
+      if (css.includes('.' + short) || new RegExp('\\b' + short + '\\b').test(css)) continue
+      pairs.push([token, short])
+      break
+    }
+    if (pairs.length < tokens.length && pairs[pairs.length - 1][0] !== token) { /* exhausted: keep remaining names */ }
+  }
+  let out = css
+  for (const [token, short] of pairs) {
+    out = out.split('.' + token).join('.' + short)
+  }
+  if (pairs.length) console.log('client vwf classes shortened:', pairs.length, 'of', tokens.length)
+  return out
 }
 
 function minifyDynamicClosure(src) {
   const prepared = src.includes('--vwf-') ? prepareClientDynamicSource(src) : minifyCssInStylesInsert(src)
-  const wrapped = 'export default (function () {\n' + prepared + '\n})();\n'
+  const minified = src.includes('--vwf-') ? shortenClientVwfClasses(prepared) : prepared
+  const wrapped = 'export default (function () {\n' + minified + '\n})();\n'
   // charset:'utf8'：默认 ascii 会把中文展开成 \uXXXX（每字 6 字节 vs UTF-8 3 字节），
   // 动态载荷白涨 ~7KB。产物全程以 UTF-8 文本读写（粘贴 / fs 读取 / vm 求值），无二次转码。
   const out = transformSync(wrapped, { minify: true, legalComments: 'none', target: 'es2020', charset: 'utf8' }).code

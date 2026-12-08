@@ -219,7 +219,7 @@
   "modelOverrideCleared": "Model override cleared: ",
   "modelOverrideFailed": "Model override failed: ",
   "modelOverrideLoadFailed": "Failed to load model override: ",
-  "modelOverrideEmpty": "Override is empty: fill in Provider and Model for at least one node.",
+  "modelOverrideEmpty": "The previous model is not in the new provider's catalog: select a model again before saving.",
   "modelOverrideConfirmClear": "Clear all model overrides for this template and restore built-in defaults?",
   "noModels": "No models configured on the host (vwf.models empty); provider/model fall back to text inputs.",
   "zoomIn": "Zoom in",

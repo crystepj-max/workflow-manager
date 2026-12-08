@@ -219,7 +219,7 @@
   "modelOverrideCleared": "模型覆盖已清除：",
   "modelOverrideFailed": "模型覆盖操作失败：",
   "modelOverrideLoadFailed": "模型覆盖读取失败：",
-  "modelOverrideEmpty": "覆盖内容为空：请至少填写一个节点的 Provider 与 Model。",
+  "modelOverrideEmpty": "这一行的旧模型不在新供应商目录中：请重新选择模型后再保存。",
   "modelOverrideConfirmClear": "确认清除该模板的全部模型覆盖并恢复内置默认？",
   "noModels": "宿主未配置可用模型（vwf.models 返回空），provider/model 将保留文本输入。",
   "zoomIn": "放大",

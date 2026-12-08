@@ -22,7 +22,7 @@ const validatorCoreSrc = readFileSync(join(here, '..', '..', '..', 'scripts', 'v
 const SPEC_BLUEPRINT = {
   id: 'logical-run-spec', displayName: '逻辑运行规格图', description: '', entry: 'explore',
   control: { maxRounds: 9 },
-  bindings: { models: { explore: { provider: 'p1', model: 'm1' }, closeout: { provider: 'p1', model: 'm1' } } },
+  bindings: { models: { explore: { provider: 'p1', model: 'm1', reasoningEffort: 'xhigh' }, closeout: { provider: 'p1', model: 'm1', reasoningEffort: 'xhigh' } } },
   nodes: [
     { id: 'explore', profile: 'researcher', label: '探索', goal: 'g', output: { schema: { type: 'object', properties: { verdict: { type: 'string', enum: ['PASS'] } }, required: ['verdict'] }, outcomePath: '$.verdict' } },
     { id: 'closeout', profile: 'closeout', label: '收口', goal: 'g', output: { schema: { type: 'object', properties: { result: { type: 'string' } }, required: ['result'] }, completionPath: '$.result' } },
@@ -342,7 +342,7 @@ test('#79 创建逻辑运行：稳定 logical_run_id + 快照 Rev1 冻结 + 第 
   assert.equal(rev1.active, true)
   assert.equal(rev1.workflow.dsl.id, 'logical-run-spec', '工作流定义冻结进快照')
   assert.equal(typeof rev1.script, 'string', '编译产物（内联角色与路由）冻结进 Rev1')
-  assert.deepEqual(rev1.provider_model, { explore: { provider: 'p1', model: 'm1' }, closeout: { provider: 'p1', model: 'm1' } })
+  assert.deepEqual(rev1.provider_model, { explore: { provider: 'p1', model: 'm1', reasoningEffort: 'xhigh' }, closeout: { provider: 'p1', model: 'm1', reasoningEffort: 'xhigh' } })
   // 第 1 段
   assert.equal(rec.segments.length, 1)
   assert.equal(rec.segments[0].index, 1)
@@ -427,7 +427,7 @@ test('#79 model_overrides 续跑：追加 Rev2 不覆盖 Rev1，节点保留当�
   })
   await until(() => eng.starts.length >= 2, '启动2')
   // Codex R2 ②：透传的是 active 快照的合并绑定（含未覆盖节点），而非本次 delta
-  assert.deepEqual(eng.starts[1].args.model_overrides, { explore: { provider: 'p2', model: 'm2' }, closeout: { provider: 'p1', model: 'm1' } }, '合并绑定透传给编译脚本')
+  assert.deepEqual(eng.starts[1].args.model_overrides, { explore: { provider: 'p2', model: 'm2' }, closeout: { provider: 'p1', model: 'm1', reasoningEffort: 'xhigh' } }, '合并绑定透传给编译脚本')
   events.get('workflow/start')({ id: 'run-2', meta: { name: 'x' } })
   settleRun(eng, events, 'run-2', 'DONE', { results: { closeout: { result: 'ok' } } })
   await p2
@@ -442,8 +442,8 @@ test('#79 model_overrides 续跑：追加 Rev2 不覆盖 Rev1，节点保留当�
   assert.equal(rev1.provider_model.explore.provider, 'p1', 'Rev1 的模型绑定不被覆盖')
   assert.equal(rev2.revision, 2)
   assert.equal(rev2.active, true)
-  assert.deepEqual(rev2.provider_model.explore, { provider: 'p2', model: 'm2' })
-  assert.deepEqual(rev2.provider_model.closeout, { provider: 'p1', model: 'm1' }, '未覆盖节点沿用旧绑定')
+  assert.deepEqual(rev2.provider_model.explore, { provider: 'p2', model: 'm2' }, '换模型后不继承旧模型的推理等级')
+  assert.deepEqual(rev2.provider_model.closeout, { provider: 'p1', model: 'm1', reasoningEffort: 'xhigh' }, '未覆盖节点沿用旧绑定与冻结等级')
   assert.equal(rev2.script_ref, 1, '仅 Provider/Model 变更，脚本引用 Rev1 不复制')
   assert.equal(rev2.script, undefined)
   // 节点实际记录：段 1 explore 用 Rev1/p1/m1；段 2 closeout 用 Rev2/p1/m1

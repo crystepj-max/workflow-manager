@@ -701,7 +701,55 @@ test('模型设置：沿用预设时可改推理等级，换供应商后不保�
     await flush(); await flush()
   })
   assert.equal(state.overrideCalls.length, 1, '旧模型不属于新供应商时不能保存')
-  assert.ok(container.textContent.includes('请至少填写一个节点'), '保存前提示重新选择模型')
+  assert.ok(container.textContent.includes('请重新选择模型'), '保存前提示重新选择模型')
+})
+
+test('模型设置：同名模型沿用不需要重选，$default 在场时单节点仍可保存', async () => {
+  // 场景 1：A/m1 → B/m1（同名模型在新目录中）→ 直接选 B/m1 的等级即可保存
+  const sameModel = JSON.parse(JSON.stringify(BUILTIN_DSL))
+  sameModel.nodes[0].model = { provider: 'A', model: 'm1' }
+  const { container, state } = await mountPage({
+    providers: [
+      { id: 'A', models: [{ id: 'm1', efforts: [{ id: 'high', name: '高' }] }] },
+      { id: 'B', models: [{ id: 'm1', efforts: [{ id: 'low', name: '低' }] }] },
+    ],
+    dsl: sameModel,
+    list: [{ id: 'wf-builtin', name: '内置流程', description: '', builtin: true, dsl: sameModel }],
+  })
+  await act(async () => { byText(container, '模型设置').click(); await flush(); await flush() })
+  let row = container.querySelector('[data-vwf-model-node="b1"]')
+  const set = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
+  const change = (el, v) => { set.call(el, v); el.dispatchEvent(new dom.window.Event('change', { bubbles: true })) }
+  await act(async () => {
+    change(Array.from(row.querySelectorAll('select'))[0], 'B')
+    await flush()
+    change(Array.from(row.querySelectorAll('select'))[2], 'low')
+    await flush()
+    byText(container, '保存节点设置').click()
+    await flush(); await flush()
+  })
+  assert.deepEqual(state.overrideCalls.at(-1).overrides.b1, { provider: 'B', model: 'm1', reasoningEffort: 'low' }, '同名模型沿用目录中的预设并保存新等级')
+  // 场景 2：已保存 $default + 单节点等级 → 修改后保存发出 RPC 且 $default 保留
+  state.overrides = { $default: { provider: 'A', model: 'm1' } }
+  state.overrideCalls = []
+  const base = JSON.parse(JSON.stringify(BUILTIN_DSL))
+  const { container: c2, state: s2 } = await mountPage({
+    providers: [{ id: 'A', models: [{ id: 'm1', efforts: [{ id: 'high', name: '高' }] }] }],
+    dsl: base,
+    list: [{ id: 'wf-builtin', name: '内置流程', description: '', builtin: true, dsl: base }],
+  })
+  s2.overrides = { $default: { provider: 'A', model: 'm1' } }
+  await act(async () => { byText(c2, '模型设置').click(); await flush(); await flush() })
+  const row2 = c2.querySelector('[data-vwf-model-node="b1"]')
+  await act(async () => {
+    change(Array.from(row2.querySelectorAll('select'))[2], 'high')
+    await flush()
+    byText(c2, '保存节点设置').click()
+    await flush(); await flush()
+  })
+  assert.equal(s2.overrideCalls.length, 1, '$default 在场时编辑节点可保存')
+  assert.deepEqual(s2.overrideCalls.at(-1).overrides.$default, { provider: 'A', model: 'm1' }, '$default 原样保留')
+  assert.deepEqual(s2.overrideCalls.at(-1).overrides.b1, { provider: 'A', model: 'm1', reasoningEffort: 'high' })
 })
 
 

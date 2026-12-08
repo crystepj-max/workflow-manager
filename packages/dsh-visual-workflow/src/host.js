@@ -785,6 +785,8 @@ return {
       for (const n of (info.dsl && info.dsl.nodes) || []) {
         if (n && n.model && (n.model.provider || n.model.model)) {
           providerModel[n.id] = { provider: String(n.model.provider || 'default'), model: String(n.model.model || 'default') }
+          // Rev 1 冻结等级随绑定入快照：续跑路由按「绑定不变 → 保留冻结值」取用。
+          if (n.model.reasoningEffort && String(n.model.reasoningEffort).trim()) providerModel[n.id].reasoningEffort = String(n.model.reasoningEffort).trim()
         }
       }
       const rec = {
@@ -868,10 +870,16 @@ return {
       for (const k of Object.keys(prev.provider_model || {})) {
         const cur = prev.provider_model[k] || {}
         const o = (ov[k] && typeof ov[k] === 'object') ? ov[k] : def
-        merged[k] = {
-          provider: (o && o.provider !== undefined && o.provider !== '') ? String(o.provider) : String(cur.provider || 'default'),
-          model: (o && o.model !== undefined && o.model !== '') ? String(o.model) : String(cur.model || 'default'),
-        }
+        // reasoningEffort 与 Provider/Model 同属活动快照：显式覆盖优先；绑定未变时
+        // 保留冻结值；换绑后未带等级的修订不得继承旧模型的等级（下游按换模型语义省略）。
+        const provider = (o && o.provider !== undefined && o.provider !== '') ? String(o.provider) : String(cur.provider || 'default')
+        const model = (o && o.model !== undefined && o.model !== '') ? String(o.model) : String(cur.model || 'default')
+        const changed = provider !== String(cur.provider || '') || model !== String(cur.model || '')
+        const reason = (o && typeof o.reasoningEffort === 'string' && o.reasoningEffort.trim())
+          ? o.reasoningEffort.trim()
+          : (!changed && typeof cur.reasoningEffort === 'string' ? cur.reasoningEffort.trim() : '')
+        merged[k] = { provider, model }
+        if (reason) merged[k].reasoningEffort = reason
       }
       const now = Date.now()
       prev.active = false
