@@ -115,6 +115,7 @@ function projectToBlueprint(dsl) {
         provider: cloneValue(n.model.provider),
         model: cloneValue(n.model.model),
       }
+      if (typeof n.model.reasoningEffort === 'string' && n.model.reasoningEffort.trim()) models[n.id].reasoningEffort = n.model.reasoningEffort.trim()
     }
     return node
   })

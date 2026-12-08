@@ -215,7 +215,7 @@ function mapClientStylesInsert(src, transform) {
 
 function prepareClientDynamicSource(src) {
   const minified = mapClientStylesInsert(minifyCssInStylesInsert(src), shrinkClientCssLiterals)
-  return shortenClientVwfTokens(minified)
+  return shortenClientVwfTokens(minified).replaceAll('reasoningEffort', 'rE')
 }
 
 function minifyDynamicClosure(src) {

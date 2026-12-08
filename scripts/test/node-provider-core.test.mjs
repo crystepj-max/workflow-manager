@@ -271,9 +271,9 @@ test('请求未带推理等级时，路由上的非空字符串会进入运行�
   const overrideOnly = issuedRoutes.routes.find((route) => route.nodeId === 'override-only')
   assert.equal(worker.provider, 'override-provider')
   assert.equal(worker.model, 'override-model')
-  assert.equal(worker.reasoningEffort, 'xhigh')
+  assert.equal(Object.hasOwn(worker, 'reasoningEffort'), false, '换模型后不携带旧模型的推理等级')
   assert.equal(Object.hasOwn(blank, 'reasoningEffort'), false)
-  assert.equal(Object.hasOwn(overrideOnly, 'reasoningEffort'), false)
+  assert.equal(overrideOnly.reasoningEffort, 'from-override', '换模型时使用这次选择自带的推理等级')
 })
 
 test('node-provider core rejects mismatched node context before starting a worker', async () => {

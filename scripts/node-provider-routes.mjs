@@ -28,7 +28,9 @@ export function createProviderRoutes(input = {}) {
     const override = overrides[node.id] || overrides.$default || {}
     const provider = typeof override.provider === 'string' && override.provider ? override.provider : (typeof base.provider === 'string' ? base.provider : '')
     const model = typeof override.model === 'string' && override.model ? override.model : (typeof base.model === 'string' ? base.model : '')
-    const reasoningEffort = typeof base.reasoningEffort === 'string' && base.reasoningEffort ? base.reasoningEffort : ''
+    const sameBinding = provider === base.provider && model === base.model
+    const activeReason = typeof override.reasoningEffort === 'string' ? override.reasoningEffort : (sameBinding && typeof base.reasoningEffort === 'string' ? base.reasoningEffort : '')
+    const reasoningEffort = activeReason.trim()
     let token
     do { token = randomBytes(32).toString('hex') } while (routes.some((route) => route.token === token))
     routes.push({

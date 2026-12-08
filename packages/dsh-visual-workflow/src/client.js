@@ -1025,7 +1025,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const efforts = saved && !known.some((e) => e.id === saved) ? known.concat([{ id: saved, name: saved }]) : known
       return h(VwfSelect, {
         value: saved,
-        disabled: !(props.provider && props.model && efforts.length),
+        disabled: !!props.disabled || !(props.provider && props.model && efforts.length),
         options: [{ value: '', label: !props.provider ? t('reasoningNeedProvider') : !props.model ? t('reasoningNeedModel') : efforts.length ? t('modelOverrideKeepDefault') : t('reasoningNone') }].concat(efforts.map((e) => ({ value: e.id, label: e.name || e.id }))),
         onChange: props.onChange,
       })
@@ -2208,24 +2208,24 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           provOpts.length
             ? h(VwfSelect, {
                 className: 'vwf-select-fit',
-                value: curProv,
+                value: curProv, disabled: ro,
                 options: [{ value: '', label: t('selectAgent') }].concat(provOpts.map(id => ({ value: id, label: id }))),
-                onChange: (v) => props.onUpdate(node.id, { model: withReason({ provider: v || undefined, model: undefined }, '') }),
+                onChange: (v) => { if (!ro) props.onUpdate(node.id, { model: withReason({ provider: v || undefined, model: undefined }, '') }) },
               })
-            : h('input', { className: 'vwf-input', value: curProv, placeholder: 'deepseek-official', onChange: (ev) => props.onUpdate(node.id, { model: withReason({ provider: ev.target.value, model: undefined }, '') }) })
+            : h('input', { className: 'vwf-input', value: curProv, placeholder: 'deepseek-official', ...roDis, onChange: (ev) => { if (!ro) props.onUpdate(node.id, { model: withReason({ provider: ev.target.value, model: undefined }, '') }) } })
         ),
         h(Field, { label: t('model'), required: true, errors: errorsFor('model.model') },
           providers.length
             ? h(VwfSelect, {
                 className: 'vwf-select-fit',
-                value: curModel,
+                value: curModel, disabled: ro,
                 options: [{ value: '', label: t('selectModel') }].concat(modelOpts.map(id => ({ value: id, label: id }))),
-                onChange: (v) => props.onUpdate(node.id, { model: withReason({ provider: curProv || undefined, model: v || undefined }, effortsFor(providers, curProv, v).some((e) => e.id === curReason) ? curReason : '') }),
+                onChange: (v) => { if (!ro) props.onUpdate(node.id, { model: withReason({ provider: curProv || undefined, model: v || undefined }, effortsFor(providers, curProv, v).some((e) => e.id === curReason) ? curReason : '') }) },
               })
-            : h('input', { className: 'vwf-input', value: curModel, placeholder: 'deepseek-v4-flash', onChange: (ev) => props.onUpdate(node.id, { model: withReason({ provider: curProv || undefined, model: ev.target.value || undefined }) }) })
+            : h('input', { className: 'vwf-input', value: curModel, placeholder: 'deepseek-v4-flash', ...roDis, onChange: (ev) => { if (!ro) props.onUpdate(node.id, { model: withReason({ provider: curProv || undefined, model: ev.target.value || undefined }) }) } })
         ),
         h(Field, { label: t('reasoningEffort'), help: t('reasoningEffortHelp') },
-          h(ReasonSelect, { providers, provider: curProv, model: curModel, value: curReason, onChange: (v) => props.onUpdate(node.id, { model: withReason({ provider: curProv || undefined, model: curModel || undefined }, v) }) })
+          h(ReasonSelect, { providers, provider: curProv, model: curModel, value: curReason, disabled: ro, onChange: (v) => { if (!ro) props.onUpdate(node.id, { model: withReason({ provider: curProv || undefined, model: curModel || undefined }, v) }) } })
         )),
         mutedDiv(t('wbModelScopeNote'), { marginTop: 2 }),
         isFanout
@@ -4740,7 +4740,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                   const pm = lrProviderModel[nid] || {}
                   const draft = modelDraft[nid] || {}
                   const provs = (providers || []).map((p) => String((p && (p.id || p.name)) || '')).filter(Boolean)
-                  const models = (providers || []).filter((p) => String((p && (p.id || p.name)) || '') === String(draft.provider !== undefined ? draft.provider : pm.provider)).flatMap((p) => (p.models || []).map((m) => String(m)))
+                  const models = modelEntries(providers, String(draft.provider !== undefined ? draft.provider : pm.provider)).map((m) => m.id)
                   return h('tr', { key: nid },
                     h('td', null, nid),
                     h('td', null, String(pm.provider || 'default') + ' / ' + String(pm.model || 'default')),
@@ -4978,7 +4978,10 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           if (!d) continue
           const eff = (n.model && (n.model.provider || n.model.model)) ? n.model : (models[n.id] || null)
           const provider = String(d.provider || '').trim() || (eff ? String(eff.provider || '') : '')
-          const model = String(d.model || '').trim() || (eff ? String(eff.model || '') : '')
+          const listed = modelEntries(providers, provider).map((m) => m.id)
+          const picked = String(d.model || '').trim()
+          const inherited = eff && String(eff.provider || '') === provider ? String(eff.model || '') : ''
+          const model = picked || (listed.length && !listed.includes(inherited) ? '' : inherited)
           const reasoningEffort = String(d.reasoningEffort || '').trim()
           if (provider && model) out[n.id] = reasoningEffort ? { provider, model, reasoningEffort } : { provider, model }
         }
@@ -4987,6 +4990,11 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const saveOv = () => {
         if (!ovId || ovBusy) return
         const overrides = ovResolvedOf(ovW, ovDraft)
+        const pending = Object.keys(ovDraft).some((k) => {
+          const d = ovDraft[k] || {}
+          return String(d.provider || d.model || d.reasoningEffort || '').trim() && !overrides[k]
+        })
+        if (pending) { setMsg(t('modelOverrideEmpty')); return }
         if (!Object.keys(overrides).length) {
           // 各节点都已还原成默认、模板上却还留着已保存覆盖：保存即清空该模板的覆盖，
           // 走既有的 clear 通道（与「全部还原默认」同一路径，仍需一次确认）。
@@ -5220,6 +5228,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           const modelKeep = t('modelOverrideKeepDefault') + '（' + (eff ? eff.model : t('modelOverrideInherit')) + '）'
           const isOver = !!resolved[n.id]
           const curProv = String(d.provider || '').trim() || (eff ? String(eff.provider || '') : '')
+          const curModel = String(d.model || '').trim() || (modelsOfProv(curProv).includes(eff && String(eff.model || '')) ? String(eff.model || '') : '')
           const provCtl = provList.length
             ? h(VwfSelect, { className: 'vwf-select-fit', value: d.provider || '', options: [{ value: '', label: provKeep }].concat(provList.map(id => ({ value: id, label: id }))), onChange: (v) => ovSetProvider(n.id, v) })
             : h('input', { className: monoInputClass, value: d.provider || '', placeholder: provKeep, onChange: (ev) => ovSetProvider(n.id, ev.target.value) })
@@ -5239,7 +5248,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               h(Field, { label: t('modelOverrideProvider') }, provCtl),
               h(Field, { label: t('modelOverrideModel') }, modelCtl),
               h(Field, { label: t('reasoningEffort'), help: t('reasoningEffortHelp') },
-                h(ReasonSelect, { providers, provider: curProv, model: String(d.model || '').trim(), value: d.reasoningEffort || '', onChange: (v) => ovSet(n.id, 'reasoningEffort', v) })
+                h(ReasonSelect, { providers, provider: curProv, model: curModel, value: d.reasoningEffort || '', onChange: (v) => ovSet(n.id, 'reasoningEffort', v) })
               )
             ),
             h('div', { className: 'vwf-model-row-foot' },
