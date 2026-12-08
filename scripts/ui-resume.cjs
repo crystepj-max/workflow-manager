@@ -25,7 +25,8 @@ function resolveRecovery(rec, parked) {
   const dsl = first && first.workflow && object(first.workflow.dsl) ? first.workflow.dsl : null
   const nodeIds = new Set(((dsl && dsl.nodes) || []).map(n => n && n.id).filter(Boolean))
   const hasNode = id => typeof id === 'string' && id.length > 0 && nodeIds.has(id)
-  const parkedNode = hasNode(parked && parked.node) ? parked.node : null
+  const seed = parked && object(parked.recovery_seed) ? parked.recovery_seed : null
+  const parkedNode = hasNode(seed && seed.entry) ? seed.entry : (hasNode(parked && parked.node) ? parked.node : null)
   const requiresModel = MODEL_REQUIRED_CODES.has(code)
   const blocked = (reason, entry = null) => ({
     plan: {
@@ -105,6 +106,32 @@ function recoveryPlan(rec, parked) {
   return resolved ? resolved.plan : null
 }
 
+function recoverySource(parked, checkpoint, entry) {
+  const seed = parked && object(parked.recovery_seed) ? parked.recovery_seed : null
+  const ck = checkpoint && object(checkpoint) && !checkpoint.degraded && typeof checkpoint.entry === 'string' && checkpoint.entry ? checkpoint : null
+  const matchCk = ck && (!entry || ck.entry === entry) ? ck : null
+  const pickObj = (...vals) => vals.find(v => object(v)) || null
+  const pickArr = (...vals) => vals.find(v => Array.isArray(v)) || null
+  const pickNum = (k, ...vals) => {
+    for (const v of vals) if (v && typeof v[k] === 'number') return v[k]
+    return undefined
+  }
+  const pickStr = (k, ...vals) => {
+    for (const v of vals) if (v && typeof v[k] === 'string' && v[k]) return v[k]
+    return undefined
+  }
+  return {
+    results: pickObj(seed && seed.results, parked && parked.results, matchCk && matchCk.results),
+    history: pickArr(seed && seed.history, parked && parked.history, matchCk && matchCk.history),
+    round: pickNum('round', seed, parked, matchCk),
+    budgetUsed: pickNum('budgetUsed', seed, parked, matchCk),
+    maxRounds: pickNum('maxRounds', seed, parked, matchCk),
+    decisionSeq: pickNum('decisionSeq', seed, parked, matchCk),
+    feedback: pickStr('feedback', seed, parked, matchCk),
+    technical_budget: pickObj(seed && seed.technical_budget, parked && parked.technical_budget, checkpoint && checkpoint.technical_budget),
+  }
+}
+
 function submit(a, h) {
   const rec = h.rec
   const state = rec.lifecycle.state
@@ -124,8 +151,9 @@ function submit(a, h) {
   if (!owner || !owner.session || owner.session.id !== ownerId || owner.id !== ownerId) return fail('原执行会话当前未加载或已退出，请先打开原会话，再重试；不会改用其他会话。')
   if (!first.workflow || !object(first.workflow.dsl)) return fail('原运行缺少冻结工作流，无法续跑。')
   const args = { ...config, dsl: JSON.parse(JSON.stringify(first.workflow.dsl)), taskId }
-  // 当前段最终结果预算优先；无结果时沿用暂停恢复的检查点预算。
-  const budget = h.parked && h.parked.technical_budget || h.checkpoint && h.checkpoint.technical_budget
+  // 当前段恢复种子与最终结果预算优先；无结果时沿用暂停恢复的检查点预算。
+  const seedBudget = h.parked && object(h.parked.recovery_seed) && object(h.parked.recovery_seed.technical_budget) ? h.parked.recovery_seed.technical_budget : null
+  const budget = seedBudget || (h.parked && h.parked.technical_budget) || (h.checkpoint && h.checkpoint.technical_budget)
   if (budget) args.technical_budget = budget
   delete args.execution_session_id
   let decision = a
@@ -151,15 +179,18 @@ function submit(a, h) {
       decision = resolved.pendingDecision
     } else if (resolved.needEntry) {
       args.entry = resolved.plan.entry_node
-      if (object(h.parked && h.parked.results)) {
-        const seeded = JSON.parse(JSON.stringify(h.parked.results))
+      const src = recoverySource(h.parked, h.checkpoint, args.entry)
+      if (src.results) {
+        const seeded = JSON.parse(JSON.stringify(src.results))
         delete seeded[args.entry]
         if (Object.keys(seeded).length) args.results = seeded
       }
-      if (Array.isArray(h.parked && h.parked.history)) args.history = JSON.parse(JSON.stringify(h.parked.history))
+      if (src.history) args.history = JSON.parse(JSON.stringify(src.history))
+      if (src.feedback !== undefined) args.feedback = src.feedback
+      if (src.technical_budget) args.technical_budget = JSON.parse(JSON.stringify(src.technical_budget))
       for (const k of ['round', 'budgetUsed', 'maxRounds', 'decisionSeq']) {
         const argKey = k === 'round' ? 'startRound' : k
-        if (typeof (h.parked && h.parked[k]) === 'number') args[argKey] = h.parked[k]
+        if (typeof src[k] === 'number') args[argKey] = src[k]
       }
     }
   }
@@ -238,4 +269,35 @@ function unstartedRuns(records) {
   }))
 }
 
-module.exports = { submit, execute, config, unstartedRuns, recoveryPlan }
+const cloneJson = v => JSON.parse(JSON.stringify(v))
+
+function seedFromCheckpoint(ck) {
+  if (!ck || ck.degraded || !ck.entry) return null
+  return {
+    entry: String(ck.entry),
+    results: object(ck.results) ? cloneJson(ck.results) : {},
+    history: Array.isArray(ck.history) ? cloneJson(ck.history) : [],
+    round: typeof ck.round === 'number' ? ck.round : 0,
+    feedback: typeof ck.feedback === 'string' ? ck.feedback : '',
+    budgetUsed: typeof ck.budgetUsed === 'number' ? ck.budgetUsed : 0,
+    maxRounds: typeof ck.maxRounds === 'number' ? ck.maxRounds : 0,
+    decisionSeq: typeof ck.decisionSeq === 'number' ? ck.decisionSeq : 0,
+    ...(ck.technical_budget ? { technical_budget: cloneJson(ck.technical_budget) } : {}),
+  }
+}
+
+function seedFromGate(entry, src, value, resultsNow) {
+  const num = k => (typeof (src && src[k]) === 'number' ? src[k] : (typeof (value && value[k]) === 'number' ? value[k] : null))
+  return {
+    entry: entry || null,
+    results: object(src && src.results) ? cloneJson(src.results) : (object(resultsNow) ? cloneJson(resultsNow) : null),
+    history: Array.isArray(src && src.history) ? cloneJson(src.history) : (Array.isArray(value && value.history) ? cloneJson(value.history) : null),
+    round: num('round'),
+    budgetUsed: num('budgetUsed'),
+    maxRounds: num('maxRounds'),
+    decisionSeq: num('decisionSeq'),
+    technical_budget: (src && src.technical_budget) ? cloneJson(src.technical_budget) : ((value && value.technical_budget) ? cloneJson(value.technical_budget) : null),
+  }
+}
+
+module.exports = { submit, execute, config, unstartedRuns, recoveryPlan, seedFromCheckpoint, seedFromGate }

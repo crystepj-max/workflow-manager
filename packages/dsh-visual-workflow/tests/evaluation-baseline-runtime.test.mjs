@@ -95,29 +95,44 @@ function env({ template = OPTIMIZE_LIKE, workspaceSource = null, engine = null, 
     return { ok: true }
   }
   const sub = makeIsolatedSubprocess({ fs, compileScript: '//MOCK-SCRIPT', wsHost, spawnHandler: ebSpawnHandler })
+  const owner = { id: 'sess-eb', session: { id: 'sess-eb', header: execCwd ? { cwd: execCwd } : {} } }
   const { handlers, definedTools, events, ctx } = loadHost({
     fs, subprocess: sub, sandboxPolicy,
-    agents: { requireInitiator: () => ({}), currentInitiator: () => (execCwd ? { session: { header: { cwd: execCwd } } } : null) },
+    agents: {
+      requireInitiator: () => owner,
+      currentInitiator: () => (execCwd ? owner : null),
+      get: (id) => (id === owner.id ? owner : null),
+      withInitiator: (_a, fn) => fn(),
+    },
     workflowEngine: engine || undefined,
   })
   return { handlers, definedTools, events, ctx, fs }
 }
 
-function makeEngine() {
+function makeEngine({ failOnStart = null } = {}) {
   const pending = []
   return {
     starts: [],
     start(req) {
+      const idx = this.starts.length + 1
+      if (typeof failOnStart === 'function' && failOnStart(idx, req)) {
+        throw new Error('simulated start failure #' + idx)
+      }
       this.starts.push(req)
       const id = 'run-' + this.starts.length
       let release = () => {}
-      const result = new Promise((r) => { release = r })
-      pending.push({ id, release })
+      let fail = () => {}
+      const result = new Promise((r, j) => { release = r; fail = j })
+      pending.push({ id, release, fail })
       return { id, result }
     },
     end(id, stopReason, value) {
       const p = pending.find((x) => x.id === id)
       if (p) p.release({ stopReason, value: value === undefined ? null : value, agentsStarted: 0 })
+    },
+    reject(id, err) {
+      const p = pending.find((x) => x.id === id)
+      if (p) p.fail(err instanceof Error ? err : new Error(String(err)))
     },
   }
 }
@@ -125,8 +140,8 @@ const settle = (eng, events, runId, stopReason, value) => {
   eng.end(runId, stopReason, value)
   events.get('workflow/end')({ id: runId }, { stopReason })
 }
-const ckptLog = (events, runId, next, results) => {
-  events.get('workflow/log')({ id: runId }, '[pw-ckpt]' + JSON.stringify({ c: next, r: results || {}, h: [], rd: 0, fb: '', bu: 0, mr: 3, ds: 0 }))
+const ckptLog = (events, runId, next, results, extra = {}) => {
+  events.get('workflow/log')({ id: runId }, '[pw-ckpt]' + JSON.stringify({ c: next, r: results || {}, h: [], rd: 0, fb: '', bu: 0, mr: 3, ds: 0, ...extra }))
 }
 const freezeLine = (version, claimed, supersedes) => '[eb-freeze]' + JSON.stringify({ version, source: '.agent-runs/t-eb/evaluation-contract.md', copy: '.agent-runs/t-eb/evaluation-baselines/v' + version + '/evaluation-contract.md', claimed_digest: claimed, supersedes: supersedes || null })
 
@@ -382,6 +397,107 @@ test('EB8 自动恢复段必须新起段控制器，不得复用已中止的控�
   settle(eng, events, 'run-2', 'completed', { status: 'DONE', results: { confirm: { route: 'READY', contract_digest: real }, evaluate: { route: 'PASS', contract_digest: real }, closeout: { status: 'DELIVERED' } }, completion: { type: 'EVALUATION_PASSED', node: 'closeout', path: '$.status' } })
   const out = JSON.parse(await p)
   assert.equal(out.value.status, 'DONE')
+  rmSync(wsx.tmp, { recursive: true, force: true })
+})
+
+test('EB9 评价基线自动恢复启动失败（EVALUATION_BASELINE_RESUME_START_FAILED）：保存恢复种子，经 vwf.run.control 恢复携带上游结果与已核验基线', async () => {
+  const wsx = workspaceFixture('# 契约\n判据：A\n')
+  const real = createHash('sha256').update(readFileSync(wsx.contractPath)).digest('hex')
+  let failedOnce = false
+  const eng = makeEngine({
+    failOnStart: (idx) => {
+      if (idx === 2 && !failedOnce) { failedOnce = true; return true }
+      return false
+    },
+  })
+  const { handlers, events, definedTools, fs } = env({ workspaceSource: wsx.wsSource, execCwd: wsx.execDir, engine: eng })
+  const wfRun = definedTools.find((t) => t.name === 'wf_run')
+  const p = wfRun.execute({ templateId: 'eb-spec', taskId: 't-eb', runDir: '.agent-runs/t-eb' })
+  await until(() => eng.starts.length >= 1, '首段启动')
+  events.get('workflow/start')({ id: 'run-1', meta: { name: 'eb' } })
+  events.get('workflow/log')({ id: 'run-1' }, freezeLine(1, real))
+  ckptLog(events, 'run-1', 'execute', { confirm: { route: 'READY', contract_digest: real } }, { h: [{ round: 1, stage: 'execute' }], rd: 2 })
+  settle(eng, events, 'run-1', 'cancelled')
+  const out = JSON.parse(await p)
+  assert.equal(out.value.status, 'BLOCKED')
+  assert.equal(out.value.code, 'EVALUATION_BASELINE_RESUME_START_FAILED')
+  assert.equal(out.runId, 'run-1')
+  const got = await handlers.get('vwf.logicalRuns.get')({ logical_run_id: 't-eb' })
+  assert.deepEqual(got.record.recovery, {
+    resumable: true, requires_model_override: false, allow_model_override: true,
+    entry_node: 'execute', reason_code: 'EVALUATION_BASELINE_RESUME_START_FAILED', blocked_reason: null,
+  })
+  const ctrl = await handlers.get('vwf.run.control')({
+    action: 'recover', logical_run_id: 't-eb', run_id: 'run-1', snapshot_revision: 1,
+  })
+  assert.equal(ctrl.ok, true, JSON.stringify(ctrl))
+  await until(() => eng.starts.length >= 2, '人工恢复段启动')
+  const seg2Args = eng.starts[1].args
+  assert.equal(seg2Args.entry, 'execute', '沿检查点入口继续')
+  assert.equal(seg2Args.results.confirm.contract_digest, real, '必须携带 confirm 上游结果')
+  assert.deepEqual(seg2Args.history, [{ round: 1, stage: 'execute' }], '必须保留检查点历史')
+  assert.equal(seg2Args.startRound, 2, '必须保留检查点第 2 轮轮次')
+  assert.equal(resumeArgsDigest(eng.starts[1]), real, '恢复段必须携带已核验评价基线引用')
+  assert.equal(seg2Args.evaluation_baseline_version, 1, '恢复段必须携带已核验评价基线版本')
+  settle(eng, events, 'run-2', 'completed', {
+    status: 'DONE',
+    results: { confirm: { route: 'READY', contract_digest: real }, evaluate: { route: 'PASS', contract_digest: real }, closeout: { status: 'DELIVERED' } },
+    completion: { type: 'EVALUATION_PASSED', node: 'closeout', path: '$.status' },
+  })
+  await until(() => readLogical(fs, 't-eb').lifecycle.state === 'COMPLETED', '恢复段完成')
+  const lr = readLogical(fs, 't-eb')
+  assert.equal(lr.segments.length, 2)
+  rmSync(wsx.tmp, { recursive: true, force: true })
+})
+
+test('EB10 评价基线自动恢复段引擎失败（EVALUATION_BASELINE_RESUME_FAILED）：关联最新段并保存恢复种子，经 vwf.run.control 恢复携带已核验基线', async () => {
+  const wsx = workspaceFixture('# 契约\n判据：A\n')
+  const real = createHash('sha256').update(readFileSync(wsx.contractPath)).digest('hex')
+  const eng = makeEngine()
+  const { handlers, events, definedTools, fs } = env({ workspaceSource: wsx.wsSource, execCwd: wsx.execDir, engine: eng })
+  const wfRun = definedTools.find((t) => t.name === 'wf_run')
+  const p = wfRun.execute({ templateId: 'eb-spec', taskId: 't-eb', runDir: '.agent-runs/t-eb' })
+  await until(() => eng.starts.length >= 1, '首段启动')
+  events.get('workflow/start')({ id: 'run-1', meta: { name: 'eb' } })
+  events.get('workflow/log')({ id: 'run-1' }, freezeLine(1, real))
+  ckptLog(events, 'run-1', 'execute', { confirm: { route: 'READY', contract_digest: real } }, { h: [{ round: 1, stage: 'execute' }], rd: 2 })
+  settle(eng, events, 'run-1', 'cancelled')
+  await until(() => eng.starts.length >= 2, '自动基线恢复段启动')
+  events.get('workflow/start')({ id: 'run-2', meta: { name: 'eb' } })
+  eng.reject('run-2', new Error('engine crash on baseline resume'))
+  const out = JSON.parse(await p)
+  assert.equal(out.value.status, 'BLOCKED')
+  assert.equal(out.value.code, 'EVALUATION_BASELINE_RESUME_FAILED')
+  assert.equal(out.runId, 'run-2', 'BLOCKED 现场必须绑定到最新段 run-2')
+  const lrBlocked = readLogical(fs, 't-eb')
+  assert.equal(lrBlocked.lifecycle.state, 'BLOCKED')
+  assert.equal(lrBlocked.segments.length, 2)
+  assert.equal(lrBlocked.segments[1].run_id, 'run-2')
+  const got = await handlers.get('vwf.logicalRuns.get')({ logical_run_id: 't-eb' })
+  assert.deepEqual(got.record.recovery, {
+    resumable: true, requires_model_override: false, allow_model_override: true,
+    entry_node: 'execute', reason_code: 'EVALUATION_BASELINE_RESUME_FAILED', blocked_reason: null,
+  })
+  const ctrl = await handlers.get('vwf.run.control')({
+    action: 'recover', logical_run_id: 't-eb', run_id: 'run-2', snapshot_revision: 1,
+  })
+  assert.equal(ctrl.ok, true, JSON.stringify(ctrl))
+  await until(() => eng.starts.length >= 3, '第 3 段人工恢复启动')
+  const seg3Args = eng.starts[2].args
+  assert.equal(seg3Args.entry, 'execute', '沿检查点入口继续')
+  assert.equal(seg3Args.results.confirm.contract_digest, real, '必须携带 confirm 上游结果')
+  assert.deepEqual(seg3Args.history, [{ round: 1, stage: 'execute' }], '必须保留检查点历史')
+  assert.equal(seg3Args.startRound, 2, '必须保留检查点第 2 轮轮次')
+  assert.equal(resumeArgsDigest(eng.starts[2]), real, '恢复段必须携带已核验评价基线引用')
+  assert.equal(seg3Args.evaluation_baseline_version, 1, '恢复段必须携带已核验评价基线版本')
+  settle(eng, events, 'run-3', 'completed', {
+    status: 'DONE',
+    results: { confirm: { route: 'READY', contract_digest: real }, evaluate: { route: 'PASS', contract_digest: real }, closeout: { status: 'DELIVERED' } },
+    completion: { type: 'EVALUATION_PASSED', node: 'closeout', path: '$.status' },
+  })
+  await until(() => readLogical(fs, 't-eb').lifecycle.state === 'COMPLETED', '第 3 段完成')
+  const lrDone = readLogical(fs, 't-eb')
+  assert.equal(lrDone.segments.length, 3)
   rmSync(wsx.tmp, { recursive: true, force: true })
 })
 

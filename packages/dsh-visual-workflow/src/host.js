@@ -694,7 +694,7 @@ return {
       return {
         id: String(id), meta: { name: '', description: '' }, status: 'running', phase: '', logs: [], agents: [], formalRecords: [],
         taskId: '', workflowId: '', startedAt: Date.now(), supersededBy: '',
-        decision_id: '', reason: '', decision_package: null, control_event: null, blocked_edge: null, results: null, history: null, technical_budget: null,
+        decision_id: '', reason: '', decision_package: null, control_event: null, blocked_edge: null, results: null, history: null, technical_budget: null, recovery_seed: null,
         error_detail: '',
         isolation_guarantee: 'unknown', isolation_probe: null,
         node: '', round: null, budgetUsed: null, maxRounds: null, decisionSeq: null, updatedAt: 0,
@@ -1590,7 +1590,7 @@ return {
           && logicalRec.snapshots[0].workflow && logicalRec.snapshots[0].workflow.dsl
         resumed = await startIsolatedSegment(gateEngine, resumeReq, wsIdentity, frozenDsl || dsl, scriptArgs.model_overrides, ws)
       } catch (e) {
-        return { handled: true, blocked: true, version: version, code: 'EVALUATION_BASELINE_RESUME_START_FAILED', message: '评价基线恢复段安全启动失败：' + errMsg(e), resume_node: ck.entry }
+        return { handled: true, blocked: true, version, code: 'EVALUATION_BASELINE_RESUME_START_FAILED', message: '评价基线恢复段安全启动失败：' + errMsg(e), resume_node: ck.entry, recovery_seed: (await uiResume()).seedFromCheckpoint(ck), target_run_id: String(engineRunId) }
       }
       const resumedId = String(resumed.id)
       const resumedRec = ensureRun(resumedId)
@@ -1607,10 +1607,13 @@ return {
       let resumedResult
       try { resumedResult = await resumed.result } catch (e) {
         segmentCtrls.delete(resumedId)
+        live.delete(resumedId)
+        endLogicalSegment(logicalRec, String(engineRunId), 'CANCELLED_BASELINE_FREEZE')
         endLogicalSegment(logicalRec, resumedId, 'ENGINE_ERROR')
-        logicalSetState(logicalRec, 'FAILED', logicalReason('ENGINE_ERROR', errMsg(e)))
         requestLogicalPersist(logicalRec.logical_run_id)
-        return { handled: true, blocked: true, version: version, code: 'EVALUATION_BASELINE_RESUME_FAILED', message: '评价基线恢复段引擎失败：' + errMsg(e), resume_node: ck.entry }
+        const rCk = extractCheckpoint(runs.get(resumedId))
+        const effCk = rCk && !rCk.degraded && rCk.entry ? rCk : ck
+        return { handled: true, blocked: true, version, code: 'EVALUATION_BASELINE_RESUME_FAILED', message: '评价基线恢复段引擎失败：' + errMsg(e), resume_node: effCk.entry, recovery_seed: (await uiResume()).seedFromCheckpoint(effCk), target_run_id: resumedId }
       }
       segmentCtrls.delete(resumedId)
       endLogicalSegment(logicalRec, String(engineRunId), 'CANCELLED_BASELINE_FREEZE')
@@ -3474,6 +3477,10 @@ return {
           if (ui) Object.assign(hostDecisionRef, { initiator: ui.initiator, reason: args.feedback || '' })
         }
 
+        // LOC-027：续跑（人工决策/旧门禁/暂停恢复/模型恢复/受阻恢复）携带活动评价基线引用（在
+        // scriptArgs 组装前注入，恢复段节点提示与摘要闸门才能拿到已核验基线）
+        if (logicalRec && (isResumeLike || probeResume)) Object.assign(args, ebBaselineArgs(logicalRec))
+
         const scriptArgs = Object.assign({
           taskId: args.taskId, logical_run_id: logicalRec.logical_run_id, runDir: args.runDir, roleDir: args.roleDir || c.roleDir, baseBranch: args.baseBranch,
           issueRef: args.issueRef, issueTitle: args.issueTitle, issueBody: args.issueBody, issueComments: args.issueComments,
@@ -3503,9 +3510,6 @@ return {
 
         // 启动引擎前先标 RUNNING：崩溃/start 抛错不得把 workspace 永久留在 READY
         if (ws) await markWorkspaceLifecycle(wsIdentity, 'RUNNING')
-        // LOC-027：续跑（人工决策/旧门禁/暂停恢复/模型恢复）携带活动评价基线引用（在
-        // scriptArgs 组装前注入，恢复段节点提示与摘要闸门才能拿到已核验基线）
-        if (logicalRec && (isResumeLike || probeResume)) Object.assign(args, ebBaselineArgs(logicalRec))
         // Codex R2 ①：续跑执行 Rev 1 冻结脚本（见上方 execScript 说明）
         const startReq = { script: execScript, meta: c.meta, args: scriptArgs, parent: parent, subagentProvider: NODE_ISOLATED_PROVIDER }
         // #80：段取消信号——pause/interrupt 经 vwf.run.control 中止本段（引擎在当前钩子
@@ -3667,15 +3671,23 @@ return {
           }
         }
         if (baselineGateBlocked) {
+          const targetRunId = String(baselineGateBlocked.target_run_id || currentRunId)
           logicalSetState(logicalRec, 'BLOCKED', logicalReason(baselineGateBlocked.code, baselineGateBlocked.message))
           controlEvent(logicalRec, 'evaluation_baseline_gate', { decision: 'blocked', code: baselineGateBlocked.code, message: baselineGateBlocked.message, version: baselineGateBlocked.version === undefined ? null : baselineGateBlocked.version })
           endLogicalSegment(logicalRec, currentRunId, result && result.stopReason === 'cancelled' ? 'CANCELLED_BASELINE_FREEZE' : (canon || String((result && result.stopReason) || '')))
           await refreshWorkspaceContext(logicalRec, wsIdentity)
           requestLogicalPersist(wsIdentity)
-          onRun(currentRunId, (r) => { r.status = 'BLOCKED'; r.reason = baselineGateBlocked.code; r.node = baselineGateBlocked.resume_node || ''; r.decision_id = ''; r.decision_package = null })
+          onRun(targetRunId, (r) => {
+            r.status = 'BLOCKED'
+            r.reason = baselineGateBlocked.code
+            r.node = baselineGateBlocked.resume_node || ''
+            r.decision_id = ''
+            r.decision_package = null
+            if (baselineGateBlocked.recovery_seed) r.recovery_seed = baselineGateBlocked.recovery_seed
+          })
           if (ws) await markWorkspaceLifecycle(wsIdentity, 'BLOCKED')
           return JSON.stringify({
-            runId: currentRunId,
+            runId: targetRunId,
             stopReason: result && result.stopReason,
             value: {
               status: 'BLOCKED',
@@ -3832,7 +3844,10 @@ return {
               logicalSetState(logicalRec, 'BLOCKED', logicalReason(gateOutcome.code, gateOutcome.message))
               controlEvent(logicalRec, 'integration_gate', { decision: 'blocked', code: gateOutcome.code, message: gateOutcome.message, iterations: gateOutcome.trace ? gateOutcome.trace.iterations : 0, observed_head: gateOutcome.trace ? gateOutcome.trace.observed_head : null })
               const gateNode = (value && typeof value.node === 'string' && value.node) || (v.sanitized.nodes.some((n) => n && n.id === 'uat') ? 'uat' : '')
-              onRun(currentRunId, (r) => { r.status = 'BLOCKED'; r.reason = gateOutcome.code; r.node = gateNode; r.decision_id = ''; r.decision_package = null; r.results = null })
+              const gateRunId = String((logicalRec.segments.at(-1) || {}).run_id || currentRunId)
+              const gateSeed = (await uiResume()).seedFromGate(gateNode, runs.get(gateRunId) || runs.get(currentRunId), value, resultsNow)
+              onRun(gateRunId, (r) => { r.status = 'BLOCKED'; r.reason = gateOutcome.code; r.node = gateNode; r.decision_id = ''; r.decision_package = null; r.results = null; r.recovery_seed = gateSeed })
+              if (gateRunId !== currentRunId) onRun(currentRunId, (r) => { r.decision_id = ''; r.decision_package = null; r.results = null })
             } else if (gateOutcome && gateOutcome.trace) {
               controlEvent(logicalRec, 'integration_gate', {
                 decision: gateOutcome.trace.decision,

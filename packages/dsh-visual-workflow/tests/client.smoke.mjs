@@ -156,6 +156,8 @@ const runState = {
   logical: {},
   records: {},
   logicalUnavailable: '',
+  logicalReject: '',
+  logicalDeferred: {},
   recordsFail: false,
   controlCalls: [],
   controlFail: false,
@@ -239,6 +241,7 @@ runState.runs.push({ id: 'run-c2', taskId: 'T-C2', name: '完整功能开发', w
 runState.logical['lr-c'] = {
   logical_run_id: 'lr-c', schema: 1, task_id: 'T-C2', template_id: 'wf-runs', title: '受阻任务', created_at: 3400, updated_at: 3600,
   lifecycle: { state: 'BLOCKED', reason: { code: 'EVALUATION_BASELINE_CONFLICT' } }, terminal: false, completion: null,
+  recovery: { resumable: true, requires_model_override: false, allow_model_override: true, entry_node: 'dev', reason_code: 'EVALUATION_BASELINE_CONFLICT', blocked_reason: null },
   segments: [{ index: 1, run_id: 'run-c2', trigger: 'start', started_at: 3500, status: 'running', active: true }],
   snapshots: [{ revision: 1, created_at: 3400, active: true, workflow: { id: 'wf-runs', name: '完整功能开发', dsl: RUN_DSL }, provider_model: { dev: { provider: 'deepseek-official', model: 'deepseek-v4-pro' }, review: { provider: 'deepseek-official', model: 'deepseek-v4-flash' } } }],
   node_attempts: [], business_outcomes: {}, guidance: [], control_events: [], baseline_revisions: [], baseline_applied_upto: 0,
@@ -551,6 +554,8 @@ function makeRuntime() {
         return { runs: runState.runs }
       case 'vwf.logicalRuns.get': {
         const id = String((args && args.logical_run_id) || '')
+        if (runState.logicalDeferred[id]) return runState.logicalDeferred[id]
+        if (runState.logicalReject === id) return Promise.reject(new Error('rpc timeout'))
         if (runState.logicalUnavailable === id) return { found: false, record: null }
         const rec = runState.logical[id]
         return rec ? { found: true, record: rec } : { found: false, record: null }
@@ -2649,7 +2654,7 @@ test('FEAT-85 详情：BLOCKED 恢复卡（非模型受阻可直接恢复 + 可�
   assert.ok(text.includes('deepseek-official / deepseek-v4-pro'), '恢复卡显示当前服务商 / 模型')
   assert.ok(card.querySelectorAll('select').length >= 2, '恢复卡提供服务商 / 模型修改入口')
   assert.ok(text.includes('可直接恢复并继续'), '非模型受阻提示可直接恢复')
-  assert.ok(text.includes('恢复后会生成新的版本存档，历史版本仍可查'), '恢复卡说明新版本与旧版本保留')
+  assert.ok(!text.includes('恢复后会生成新的版本存档，历史版本仍可查'), '未修改模型覆盖时不误导提示生成新版本存档')
   const submit = Array.from(card.querySelectorAll('button')).find((b) => (b.textContent || '').includes('恢复并继续'))
   assert.ok(submit && !submit.disabled, '非模型受阻未变更模型即可直接提交恢复')
   assert.ok(!text.includes('DT-01-ui-resume-attribution'), '恢复卡不显示旧归属阻塞')
@@ -2682,8 +2687,10 @@ test('BLOCKED 恢复卡：模型受阻必选模型；不可恢复态不渲染提
     let card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
     let submit = Array.from(card.querySelectorAll('button')).find(b => b.textContent.includes('恢复并继续'))
     assert.ok(submit && submit.disabled, 'PROBE_FAILED 未变更模型前禁用提交')
+    assert.ok(!card.textContent.includes('恢复后会生成新的版本存档，历史版本仍可查'), '未填写模型覆盖前不提示生成新版本存档')
     await selectValue(card.querySelectorAll('select')[1], 'deepseek-v4-flash')
     assert.equal(submit.disabled, false, '变更模型后允许提交')
+    assert.ok(card.textContent.includes('恢复后会生成新的版本存档，历史版本仍可查'), '存在模型覆盖时提示将生成新版本存档')
 
     runState.logical['lr-c'] = {
       ...prev,
@@ -2696,8 +2703,66 @@ test('BLOCKED 恢复卡：模型受阻必选模型；不可恢复态不渲染提
     assert.ok(card.textContent.includes('须重定义基线'), '展示宿主 blocked_reason')
     assert.equal(card.querySelectorAll('select').length, 0, '不可恢复态不展示模型选择器')
     assert.equal(Array.from(card.querySelectorAll('button')).some(b => b.textContent.includes('恢复并继续')), false, '不可恢复态不展示恢复按钮')
-  } finally {
+
+    // 缺少宿主权威 recovery 计划时一律保持只读，不按原因码猜测恢复态
+    const noPlan = { ...prev }
+    delete noPlan.recovery
+    runState.logical['lr-c'] = noPlan
+    await openRunsTab(); await openTask('T-C2')
+    card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
+    assert.ok(card.textContent.includes('受阻（只读）'), '缺少 recovery 计划时保持只读')
+    assert.ok(card.textContent.includes('宿主未返回权威恢复计划'), '缺计划时明确提示')
+    assert.equal(card.querySelectorAll('select').length, 0, '缺计划时不渲染模型表单')
+    assert.equal(Array.from(card.querySelectorAll('button')).some(b => b.textContent.includes('恢复并继续')), false, '缺计划时不渲染恢复按钮')
+
+    // 宿主 logicalRuns.get 返回 found:false 与 RPC 抛错时均保持只读
     runState.logical['lr-c'] = prev
+    runState.logicalUnavailable = 'lr-c'
+    await openRunsTab(); await openTask('T-C2')
+    card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
+    assert.ok(card.textContent.includes('受阻（只读）'), '宿主查询未找到时保持只读')
+    assert.ok(card.textContent.includes('读取宿主恢复计划失败'), '宿主查询未找到时明确提示')
+    assert.equal(card.querySelectorAll('select').length, 0, '宿主查询未找到时不渲染模型表单')
+    assert.equal(Array.from(card.querySelectorAll('button')).some(b => b.textContent.includes('恢复并继续')), false, '宿主查询未找到时不渲染恢复按钮')
+
+    runState.logicalUnavailable = ''
+    runState.logicalReject = 'lr-c'
+    await openRunsTab(); await openTask('T-C2')
+    card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
+    assert.ok(card.textContent.includes('受阻（只读）'), '宿主 RPC 失败时保持只读')
+    assert.ok(card.textContent.includes('rpc timeout'), '宿主 RPC 失败时展示真实错误')
+    assert.equal(card.querySelectorAll('select').length, 0, '宿主 RPC 失败时不渲染模型表单')
+    assert.equal(Array.from(card.querySelectorAll('button')).some(b => b.textContent.includes('恢复并继续')), false, '宿主 RPC 失败时不渲染恢复按钮')
+
+    // 详情延迟（logicalRuns.get 尚未返回）时，连普通受阻记录也保持只读
+    runState.logicalReject = ''
+    let resolveDeferred
+    runState.logicalDeferred['lr-pend'] = new Promise((r) => { resolveDeferred = r })
+    runState.runs.push({ id: 'run-pend', taskId: 'T-PEND', name: '延迟详情任务', workflowId: 'wf-runs', status: 'BLOCKED', phase: '实现', startedAt: 3550, reason: 'BUSINESS_BLOCKED', logical_run_id: 'lr-pend', segment: 1, segment_count: 1, logical_state: 'BLOCKED' })
+    await closeWorkspace()
+    await clickEl(container.querySelector('[data-vwf-nav="templates"]'), 4)
+    await openRunsTab(); await openTask('T-PEND')
+    card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
+    assert.ok(card.textContent.includes('受阻（只读）'), '详情延迟期间保持只读')
+    assert.ok(card.textContent.includes('正在读取宿主恢复计划'), '详情延迟期间展示加载只读提示')
+    assert.equal(card.querySelectorAll('select').length, 0, '详情延迟期间不渲染模型表单')
+    assert.equal(Array.from(card.querySelectorAll('button')).some(b => b.textContent.includes('恢复并继续')), false, '详情延迟期间不渲染恢复按钮')
+    await act(async () => {
+      resolveDeferred({ found: true, record: { ...noPlan, logical_run_id: 'lr-pend', task_id: 'T-PEND' } })
+      await flush(); await flush()
+    })
+    card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
+    assert.ok(card.textContent.includes('宿主未返回权威恢复计划'), '延迟返回空计划后仍保持只读')
+    assert.equal(Array.from(card.querySelectorAll('button')).some(b => b.textContent.includes('恢复并继续')), false, '延迟返回空计划后仍无恢复按钮')
+  } finally {
+    runState.logicalUnavailable = ''
+    runState.logicalReject = ''
+    delete runState.logicalDeferred['lr-pend']
+    const pendIdx = runState.runs.findIndex(r => r.id === 'run-pend')
+    if (pendIdx >= 0) runState.runs.splice(pendIdx, 1)
+    runState.logical['lr-c'] = prev
+    await closeWorkspace()
+    await clickEl(container.querySelector('[data-vwf-nav="templates"]'), 4)
   }
 })
 

@@ -507,3 +507,68 @@ test('不可恢复与缺入口 BLOCKED（NEEDS_REDEFINE / EVALUATION_BASELINE_RE
   assert.equal(rej.ok, false)
   assert.equal(h.engine.starts.length, 1)
 })
+
+test('ui-resume recovery_seed：门禁清空顶层 results 时仍沿 recovery_seed 保留上游结果与预算，检查点作为回退源', async () => {
+  const { recoveryPlan, submit } = require('../../scripts/ui-resume.cjs')
+  const owner = { id: 'sess-seed', session: { id: 'sess-seed' } }
+  const agents = { get: (id) => (id === owner.id ? owner : null), withInitiator: (_a, fn) => fn() }
+  const mkRec = (code, tid = 't-seed') => ({
+    logical_run_id: 'lr-' + tid, task_id: tid, template_id: 'spec', title: 'seed', created_at: 1,
+    lifecycle: { state: 'BLOCKED', reason: { code } }, terminal: false,
+    segments: [{ index: 1, run_id: 'run-1', trigger: 'start', status: 'BLOCKED', active: false }],
+    snapshots: [{
+      revision: 1, active: true,
+      workflow: { dsl: { nodes: [{ id: 'confirm' }, { id: 'execute' }, { id: 'test' }, { id: 'uat' }] } },
+      config: { taskId: tid, templateId: 'spec', runDir: '.agent-runs/' + tid, execution_session_id: owner.id },
+      provider_model: {},
+    }],
+    control_events: [],
+  })
+  // 1. 集成门禁受阻：顶层 results 已清空，但 recovery_seed 保留上游 test.result/test.evidence
+  const gateParked = {
+    id: 'run-1', status: 'BLOCKED', reason: 'GATE_LOCK_BUSY', node: 'uat',
+    decision_id: '', decision_package: null, results: null,
+    recovery_seed: {
+      entry: 'uat',
+      results: { test: { result: 'PASS', evidence: 'ok' }, uat: { status: 'READY_FOR_HUMAN' } },
+      history: [{ round: 1, stage: 'test' }],
+      round: 2, budgetUsed: 1, maxRounds: 3, decisionSeq: 1,
+      technical_budget: { retryUsed: 1 },
+    },
+  }
+  const gateRec = mkRec('GATE_LOCK_BUSY', 't-seed-1')
+  assert.equal(recoveryPlan(gateRec, gateParked).entry_node, 'uat')
+  let captured = null
+  const r1 = await submit(
+    { action: 'recover', logical_run_id: 'lr-t-seed-1', run_id: 'run-1', snapshot_revision: 1 },
+    {
+      rec: gateRec, latest: gateRec, parked: gateParked, checkpoint: null, agents,
+      event: () => {},
+      execute: (args, ui) => { captured = args; ui.onStarted('run-2'); return Promise.resolve('{"runId":"run-2"}') },
+    },
+  )
+  assert.equal(r1.ok, true, JSON.stringify(r1))
+  assert.equal(captured.entry, 'uat')
+  assert.deepEqual(captured.results, { test: { result: 'PASS', evidence: 'ok' } })
+  assert.deepEqual(captured.history, [{ round: 1, stage: 'test' }])
+  assert.equal(captured.startRound, 2)
+  assert.deepEqual(captured.technical_budget, { retryUsed: 1 })
+
+  // 2. 无 recovery_seed 时，若 checkpoint 入口匹配也作为回退恢复源
+  const ebRec = mkRec('EVALUATION_BASELINE_RESUME_START_FAILED', 't-seed-2')
+  const ebParked = { id: 'run-1', status: 'BLOCKED', reason: 'EVALUATION_BASELINE_RESUME_START_FAILED', node: 'execute', results: null }
+  const ck = { entry: 'execute', degraded: false, results: { confirm: { contract_digest: 'd1' }, execute: { stale: true } }, history: [{ round: 1 }], round: 1, feedback: 'keep', budgetUsed: 0, maxRounds: 3, decisionSeq: 0 }
+  captured = null
+  const r2 = await submit(
+    { action: 'recover', logical_run_id: 'lr-t-seed-2', run_id: 'run-1', snapshot_revision: 1 },
+    {
+      rec: ebRec, latest: ebRec, parked: ebParked, checkpoint: ck, agents,
+      event: () => {},
+      execute: (args, ui) => { captured = args; ui.onStarted('run-2'); return Promise.resolve('{"runId":"run-2"}') },
+    },
+  )
+  assert.equal(r2.ok, true, JSON.stringify(r2))
+  assert.equal(captured.entry, 'execute')
+  assert.deepEqual(captured.results, { confirm: { contract_digest: 'd1' } })
+  assert.equal(captured.feedback, 'keep')
+})

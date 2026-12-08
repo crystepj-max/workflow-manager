@@ -113,7 +113,7 @@ dsh --profile web --dump-config | grep visual-workflow   # 可见 patch 层
 - `BLOCKED` 恢复卡由宿主 `vwf.logicalRuns.get` 返回的 `record.recovery` 权威计划驱动，以 `recover` 动作恢复同一 Logical Run：
   - 模型类受阻（`PROBE_FAILED` / `MODEL_UNAVAILABLE`）必须修改服务商 / 模型后执行原运行的 Probe → Resume（生成新快照修订，原版本保留）；探针失败展示真实错误，不显示已恢复。
   - 非模型可恢复受阻（如 `BUSINESS_BLOCKED`、`AUTO_REWORK_EXHAUSTED`、`GATE_*`、`EVALUATION_BASELINE_*`、`ARTIFACT_MANIFEST_INCOMPLETE`、`COMPLETION_MISSING`、`PREFLIGHT_BLOCKED`、`PREFLIGHT_GATE_FAILED`）在外部阻塞解除后可直接提交恢复（不发送空 `model_overrides`，自动沿权威入口与上游结果继续），也支持可选附带模型修改。
-  - 不可直接恢复态（如 `NEEDS_REDEFINE`、`EVALUATION_BASELINE_RESUME_LOST` 或缺少可核验入口节点）不渲染提交按钮与模型表单，直接展示宿主阻塞原因。
+  - 不可直接恢复态（如 `NEEDS_REDEFINE`、`EVALUATION_BASELINE_RESUME_LOST` 或缺少可核验入口节点）不渲染提交按钮与模型表单，直接展示宿主阻塞原因；未收到宿主权威 `record.recovery` 计划（加载中、查询失败或字段缺失）时保持只读，不按原因码猜测恢复态。
   - 首次探针失败或启动前机械资格门禁受阻且尚无执行段的运行也显示为未开始的受阻记录（与 `isolation_guarantee=unavailable` 互斥）。
 - 提交期间锁定按钮；宿主确认新段启动后显示续跑中。上一段的证据与门禁后处理尚未收束时拒绝提前提交；状态、快照或决策已变化时拒绝旧提交，刷新后可重新选择；启动前通道失败保留等待现场并允许用户重试，不消费决定、不补造执行段或证明。
 - UI 来源和真实执行会话归属分别留在控制事件、决定及执行段。执行会话来自新运行冻结时的真实宿主 Agent；浏览器不能指定其他 Agent。宿主公开 `agents.get` / `withInitiator` 仅复用该精确 live Agent 的执行上下文。
