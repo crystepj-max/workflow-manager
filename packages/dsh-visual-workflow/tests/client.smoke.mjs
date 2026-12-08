@@ -2781,26 +2781,80 @@ test('BLOCKED 恢复卡：模型受阻必选模型；不可恢复态不渲染提
   }
 })
 
-test('建设资格受阻仅引导修资格或新建，不展示模型恢复控件', async () => {
+test('建设资格受阻：保留资格说明并按宿主恢复计划决定直接恢复、缺计划只读、不可恢复与旧机械快照引导', async () => {
   const run = runState.logical['lr-c']
-  const saved = { lifecycle: run.lifecycle, segments: run.segments }
+  const saved = { lifecycle: run.lifecycle, segments: run.segments, recovery: run.recovery }
   try {
     await mountPage(root, container)
     run.segments = []
-    for (const code of ['PREFLIGHT_BLOCKED', 'PREFLIGHT_GATE_FAILED', 'LEGACY_MECHANICAL_SNAPSHOT']) {
+    for (const code of ['PREFLIGHT_BLOCKED', 'PREFLIGHT_GATE_FAILED']) {
+      // 1. 有效宿主计划：保留资格提示并允许直接提交 recover（无空 model_overrides）
       run.lifecycle = { state: 'BLOCKED', reason: { code, message: '宿主资格原因' } }
+      run.recovery = { resumable: true, requires_model_override: false, allow_model_override: true, entry_node: 'preflight', reason_code: code, blocked_reason: null }
+      runState.controlCalls.length = 0
+      await openRunsTab()
+      await openTask('T-C2')
+      let card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
+      assert.ok(card)
+      assert.ok(card.textContent.includes(code))
+      assert.ok(card.textContent.includes('宿主资格原因'))
+      assert.match(card.textContent, /修正 Multica 任务、依赖或权限/)
+      assert.ok(card.textContent.includes('恢复入口：preflight'), `${code} 展示权威恢复入口 preflight`)
+      assert.ok(card.textContent.includes('可直接恢复并继续'), `${code} 展示直接恢复说明`)
+      const submit = Array.from(card.querySelectorAll('button')).find(b => b.textContent.includes('恢复并继续'))
+      assert.ok(submit, `${code} 在有效宿主计划下提供恢复并继续按钮`)
+      assert.equal(submit.disabled, false, `${code} 无需修改模型即可直接提交恢复`)
+      await clickEl(submit)
+      const req = runState.controlCalls.at(-1)
+      assert.equal(req.action, 'recover', `${code} 提交 recover 动作`)
+      assert.equal(req.logical_run_id, 'lr-c')
+      assert.equal(req.run_id, '', '未开段资格受阻 run_id 为空串')
+      assert.equal(req.snapshot_revision, 1)
+      assert.equal(req.model_overrides, undefined, `${code} 直接恢复不发送空 model_overrides`)
+
+      // 2. 缺宿主计划：保留资格说明并保持只读
+      delete run.recovery
+      await openRunsTab()
+      await openTask('T-C2')
+      card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
+      assert.ok(card.textContent.includes(code))
+      assert.match(card.textContent, /修正 Multica 任务、依赖或权限/)
+      assert.ok(card.textContent.includes('受阻（只读）'), `${code} 缺计划时保持只读`)
+      assert.ok(card.textContent.includes('宿主未返回权威恢复计划'), `${code} 缺计划时展示权威计划缺失提示`)
+      assert.equal(card.querySelector('select'), null, `${code} 缺计划时不渲染模型表单`)
+      assert.equal(Array.from(card.querySelectorAll('button')).some(b => b.textContent.includes('恢复并继续')), false, `${code} 缺计划时不渲染恢复按钮`)
+
+      // 3. 宿主计划明确不可恢复：保留资格说明并展示不可恢复引导
+      run.recovery = { resumable: false, requires_model_override: false, allow_model_override: false, entry_node: null, reason_code: code, blocked_reason: '缺少可核验的恢复入口，请在原会话确认后恢复。' }
+      await openRunsTab()
+      await openTask('T-C2')
+      card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
+      assert.ok(card.textContent.includes(code))
+      assert.match(card.textContent, /修正 Multica 任务、依赖或权限/)
+      assert.ok(card.textContent.includes('受阻（不可直接恢复）'), `${code} 不可恢复时展示不可恢复标题`)
+      assert.ok(card.textContent.includes('缺少可核验的恢复入口'), `${code} 展示宿主不可恢复原因`)
+      assert.equal(card.querySelector('select'), null, `${code} 不可恢复时不渲染模型表单`)
+      assert.equal(Array.from(card.querySelectorAll('button')).some(b => b.textContent.includes('恢复并继续')), false, `${code} 不可恢复时不渲染恢复按钮`)
+    }
+
+    // 4. 旧机械快照：无论是否携带计划均保留新建引导，不渲染表单或恢复按钮
+    for (const plan of [undefined, { resumable: false, requires_model_override: false, allow_model_override: false, entry_node: null, reason_code: 'LEGACY_MECHANICAL_SNAPSHOT', blocked_reason: '冻结定义缺少机械资格节点，请用当前建设模板另起运行。' }]) {
+      run.lifecycle = { state: 'BLOCKED', reason: { code: 'LEGACY_MECHANICAL_SNAPSHOT', message: '宿主资格原因' } }
+      if (plan) run.recovery = plan
+      else delete run.recovery
       await openRunsTab()
       await openTask('T-C2')
       const card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
       assert.ok(card)
-      assert.ok(card.textContent.includes(code))
+      assert.ok(card.textContent.includes('LEGACY_MECHANICAL_SNAPSHOT'))
       assert.ok(card.textContent.includes('宿主资格原因'))
-      assert.match(card.textContent, code === 'LEGACY_MECHANICAL_SNAPSHOT' ? /当前模板新建/ : /修正 Multica 任务、依赖或权限/)
+      assert.match(card.textContent, /当前模板新建/)
       assert.equal(card.querySelector('select'), null)
-      assert.ok(!card.textContent.includes('恢复并继续'))
+      assert.equal(Array.from(card.querySelectorAll('button')).some(b => b.textContent.includes('恢复并继续')), false)
     }
   } finally {
     Object.assign(run, saved)
+    runState.controlCalls.length = 0
     await closeWorkspace()
   }
 })

@@ -4694,10 +4694,12 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         const reason = lr?.lifecycle?.reason
         const code = String(reason?.code || head.reason || '')
         const rows = [warnNote(t('rdBlockedReason') + '：' + (code || '—') + (reason?.message ? ' · ' + reason.message : ''), null, 'r')]
-        if (['PREFLIGHT_BLOCKED', 'PREFLIGHT_GATE_FAILED', 'LEGACY_MECHANICAL_SNAPSHOT'].includes(code)) {
-          rows.push(mutedDiv(t(code === 'LEGACY_MECHANICAL_SNAPSHOT' ? 'rdLegacyMechanicalStartNew' : 'rdQualificationFix'), null, 'next'))
+        if (code === 'LEGACY_MECHANICAL_SNAPSHOT') {
+          rows.push(mutedDiv(t('rdLegacyMechanicalStartNew'), null, 'next'))
           return runCard('rdQualificationBlocked', rows)
         }
+        const isPreflight = code === 'PREFLIGHT_BLOCKED' || code === 'PREFLIGHT_GATE_FAILED'
+        if (isPreflight) rows.push(mutedDiv(t('rdQualificationFix'), null, 'next'))
         const plan = lr && lr.recovery && typeof lr.recovery === 'object' ? lr.recovery : null
         if (!plan) {
           rows.push(lrId && !lr && !lrError ? mutedDiv(t('rdBlockedPlanLoading'), { marginTop: 4 }, 'pl') : warnNote(!lr && lrError ? t('rdBlockedPlanFailed', { err: lrError }) : t('rdBlockedPlanMissing'), null, 'pm'))
@@ -4750,7 +4752,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         const hasOv = Object.keys(ov).length > 0
         if (hasOv) rows.push(h('div', { key: 'note', className: noteClass }, t('rdBlockedRestoreNote')))
         rows.push(resumeActions('rdBlockedSubmit', incomplete || (plan.requires_model_override && !hasOv), 'recover', hasOv ? { model_overrides: ov } : {}))
-        return runCard('rdBlockedTitle', rows)
+        return runCard(isPreflight ? 'rdQualificationBlocked' : 'rdBlockedTitle', rows)
       }
 
       // 执行分段：一个 Logical Run 的每一段（多段折叠为一条任务的连续分段）

@@ -422,7 +422,7 @@
   "rdBlockedMapping": "Field mapping (wf_run recovery parameters)",
   "rdBlockedNoProvider": "The host returned no usable provider / model options, so the model override cannot be composed.",
   "rdQualificationBlocked": "Construction qualification blocked",
-  "rdQualificationFix": "Resolve the reported Multica task, dependency, or permission issue, then start a new construction run.",
+  "rdQualificationFix": "Resolve the reported Multica task, dependency, or permission issue, then retry this run or start a new construction run.",
   "rdLegacyMechanicalStartNew": "The old snapshot did not freeze the correct qualification gate. Start a new run with the current template.",
   "rdPausedTitle": "Paused",
   "rdPausedWhy": "Pause reason",
