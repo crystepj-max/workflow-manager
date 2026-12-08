@@ -604,10 +604,6 @@
   ],
   "bindings": {
     "models": {
-      "preflight": {
-        "provider": "deepseek-official",
-        "model": "deepseek-flash"
-      },
       "dev": {
         "provider": "deepseek-official",
         "model": "deepseek-flash"

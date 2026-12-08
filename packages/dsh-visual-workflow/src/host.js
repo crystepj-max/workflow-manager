@@ -17,19 +17,17 @@
 // ─────────────────────────────────────────────────────────────────────────────
 return {
   name: 'visual-workflow-host',
-  inject: ['subagents', 'credentials'],
+  inject: ['subagents'],
   apply(ctx) {
     const engine = ctx.get('workflowEngine')
     const agents = ctx.get('agents')
     const sp = ctx.get('sandboxPolicy')
     let fs = ctx.get('fs')
     let subprocess = ctx.get('subprocess')
-    let credentials = ctx.get('credentials')
     // 非必需服务仍可能晚于 apply 注入：每次入口重取一次
     const refreshServices = () => {
       if (fs === undefined) fs = ctx.get('fs')
       if (subprocess === undefined) subprocess = ctx.get('subprocess')
-      if (credentials === undefined) credentials = ctx.get('credentials')
     }
     const log = (m) => console.log('[vwf] ' + m)
     const errMsg = (e) => String((e && e.message) || e)
@@ -157,21 +155,74 @@ return {
     // LOC-038：wf_run 建设模板机械资格检查（与模型探针分离；失败不分配 workspace）
     async function runConstructionPreflightHost(opts) {
       if (!PREFLIGHT_GATE) return { ok: false, detail: 'construction-preflight-gate 脚本不可用' }
-      const o = opts || {}
-      const argv = [PREFLIGHT_GATE]
-      if (o.issuePath && o.specPath) argv.push(o.issuePath, o.specPath)
-      else argv.push('--task-id', String(o.taskId || ''))
-      if (o.repo) argv.push('--repo', o.repo)
-      if (o.runBaseline) argv.push('--run-baseline', o.runBaseline)
-      if (o.envStore) argv.push('--env-store', o.envStore)
-      const r = await runNode(argv, { cwd: o.repo || CODE_ROOT, maxBytes: 256 * 1024 })
+      const argv = [PREFLIGHT_GATE, '--host-json']
+      for (const [name, value] of [['--multica-task-id', opts.multicaTaskId], ['--multica-profile', opts.multicaProfile],
+        ['--multica-workspace-id', opts.multicaWorkspaceId], ['--repo', opts.repo], ['--run-baseline', opts.runBaseline], ['--base-ref', opts.baseBranch]]) {
+        if (typeof value === 'string' && value.trim()) argv.push(name, value)
+      }
+      const r = await runNode(argv, { cwd: opts.repo || CODE_ROOT, maxBytes: 256 * 1024 })
       if (!r.ok) return { ok: false, detail: r.detail }
       try {
-        const text = String(r.stdout || '').trim()
-        const json = text.slice(text.indexOf('{'))
-        return { ok: true, gate: JSON.parse(json) }
+        const gate = JSON.parse(r.stdout)
+        if (!['PASS', 'BLOCKED'].includes(gate?.route) || !['summary', 'blockers', 'baseline_version', 'report_markdown'].every(key => typeof gate[key] === 'string')
+          || !Array.isArray(gate.reasons) || !gate.report_markdown.trim() || gate.report_markdown.length > 65536) return { ok: false, detail: '机械资格检查返回了不完整的结果或报告。' }
+        return { ok: true, gate }
       } catch (e) {
         return { ok: false, detail: 'construction-preflight-gate 输出解析失败：' + errMsg(e) }
+      }
+    }
+    async function prepareConstructionQualification(rec, args, dsl, baseBranch) {
+      const qualifying = (dsl.nodes || []).find(node => node.id === 'preflight' && node.mechanical === 'construction-preflight')
+      if (!qualifying && dsl.id !== 'wf-construction-full-feature') return null
+      const old = rec.construction_preflight
+      const first = rec.snapshots.find(s => s.revision === 1)
+      const frozenConfig = first?.config || {}
+      const blocked = (code, detail, more) => {
+        logicalSetState(rec, 'BLOCKED', logicalReason(code, detail))
+        requestLogicalPersist(rec.logical_run_id)
+        return { blocked: true, stage: 'preflight_qualification', logical_run_id: rec.logical_run_id, code, detail, ...more }
+      }
+      if (!qualifying) return blocked('LEGACY_MECHANICAL_SNAPSHOT', '冻结定义缺少机械资格节点，请用当前建设模板另起运行；不会把旧资格门当作模型节点。')
+      if (args.results) { args.results = { ...args.results }; delete args.results.preflight }
+      const cwd = runArtifactCwd() || CODE_ROOT
+      if (old?.result?.route === 'PASS' && args.runDir !== undefined && (args.runDir || null) !== old.run_dir) {
+        return blocked('PREFLIGHT_GATE_FAILED', '建设资格报告已绑定原运行产物目录，请去掉更换目录的参数。')
+      }
+      if (args.runDir === undefined) args.runDir = old?.run_dir || frozenConfig.runDir
+      const binding = { cwd, taskId: rec.task_id, runDir: args.runDir || null }
+      const recordReport = async input => {
+        const r = await niHostCall('writeConstructionPreflight', { artifact_binding: binding, ...input })
+        if (!r?.ok || !/^[a-f0-9]{64}$/.test(r.sha256 || '')) throw new Error(r?.error || '未确认机械资格报告')
+        return r.sha256
+      }
+      try {
+        // 旧记录（无 base_branch 字段）不参与复用——base 未绑定无法证明资格
+        // 对本次执行基线有效，一律重新核验，不静默沿用。
+        if (old?.result?.route === 'PASS' && old.report_sha256 && typeof old.base_branch === 'string' && old.base_branch) {
+          if (cwd !== old.cwd || binding.runDir !== old.run_dir) throw new Error('续跑产物绑定与资格签发时不一致')
+          if (baseBranch !== old.base_branch) throw new Error('资格签发基线为 ' + old.base_branch + '，本次执行基线为 ' + baseBranch + '；请重新核验资格或改回签发分支')
+          await recordReport({ expected_sha256: old.report_sha256 })
+          return { result: old.result }
+        }
+        const gateRun = await runConstructionPreflightHost({
+          repo: cwd, baseBranch,
+          multicaTaskId: args.multicaTaskId || frozenConfig.multicaTaskId,
+          multicaProfile: args.multicaProfile || frozenConfig.multicaProfile,
+          multicaWorkspaceId: args.multicaWorkspaceId || frozenConfig.multicaWorkspaceId,
+          runBaseline: args.run_baseline || args.runBaseline || frozenConfig.run_baseline,
+        })
+        if (!gateRun.ok) return blocked('PREFLIGHT_GATE_FAILED', gateRun.detail || '机械资格检查执行失败')
+        const gate = gateRun.gate
+        const report_sha256 = await recordReport({ markdown: gate.report_markdown })
+        if (gate.route !== 'PASS') return blocked('PREFLIGHT_BLOCKED', gate.blockers || gate.summary, {
+          route: gate.route, blockers: gate.blockers, reasons: gate.reasons, report_sha256,
+        })
+        const result = { route: gate.route, summary: gate.summary, blockers: gate.blockers, baseline_version: gate.baseline_version }
+        rec.construction_preflight = { result, report_sha256, cwd, run_dir: binding.runDir, base_branch: baseBranch }
+        requestLogicalPersist(rec.logical_run_id)
+        return { result }
+      } catch (error) {
+        return blocked('PREFLIGHT_GATE_FAILED', '未能验证或保存本次资格报告：' + errMsg(error))
       }
     }
     const rm = (path) => runNode(['-e', "require('fs').rmSync(process.argv[1],{recursive:true,force:true})", path])
@@ -213,7 +264,8 @@ return {
           home: home,
           userDir: home + '/visual-workflow/templates',
           // LOC-014 模型覆盖层：一内置模板一文件，键 = 节点id | "$default"，值 = { provider, model }
-          modelOverridesDir: home + '/visual-workflow/model-overrides',
+            modelOverridesDir: home + '/visual-workflow/model-overrides',
+            isolatedModelProviders: home + '/visual-workflow/isolated-model-providers.json',
           runsDir: home + '/visual-workflow/runs',
           // 逻辑运行摘要目录（#79）：<logical_run_id>.json 一任务一文件
           logicalRunsDir: home + '/visual-workflow/logical-runs',
@@ -661,7 +713,7 @@ return {
       const now = Date.now()
       const providerModel = {}
       for (const n of (info.dsl && info.dsl.nodes) || []) {
-        if (n && n.model && (n.model.provider || n.model.model)) {
+        if (n && !n.mechanical && n.model && (n.model.provider || n.model.model)) {
           providerModel[n.id] = { provider: String(n.model.provider || 'default'), model: String(n.model.model || 'default') }
         }
       }
@@ -737,7 +789,7 @@ return {
     }
     // 仅 Provider/Model 可改（R3）：追加修订，旧修订 active 翻转保留，不无痕覆盖。
     // 合并语义与编译脚本一致：显式节点覆盖优先，$default 只作用于未显式覆盖的节点。
-    function appendSnapshotRevision(rec, overrides) {
+    function draftSnapshotRevision(rec, overrides) {
       const prev = activeSnapshot(rec)
       if (!prev) return null
       const ov = (overrides && typeof overrides === 'object') ? overrides : {}
@@ -752,8 +804,7 @@ return {
         }
       }
       const now = Date.now()
-      prev.active = false
-      const next = {
+      return {
         revision: prev.revision + 1,
         created_at: now,
         active: true,
@@ -763,9 +814,12 @@ return {
         provider_model: merged,
         config: prev.config,
       }
+    }
+    function activateSnapshotRevision(rec, next) {
+      const prev = activeSnapshot(rec)
+      prev.active = false
       rec.snapshots.push(next)
-      rec.updated_at = now
-      return next
+      rec.updated_at = next.created_at
     }
     function trackHumanWait(rec, prevState, nextState) {
       rec.human_waits = Array.isArray(rec.human_waits) ? rec.human_waits : []
@@ -960,6 +1014,7 @@ return {
         last_engine_error: asStr(data.last_engine_error, null),
         pause_state: asObj(data.pause_state),
         pause_resume: asObj(data.pause_resume),
+        construction_preflight: asObj(data.construction_preflight),
         evaluation_baseline: asObj(data.evaluation_baseline),
         evaluation_baselines: Array.isArray(data.evaluation_baselines) ? data.evaluation_baselines.filter((r) => r && typeof r === 'object') : [],
         formal_records: asObj(data.formal_records),
@@ -988,247 +1043,12 @@ return {
     }
     const logicalRunsHydration = loadLogicalRuns().catch((e) => log('逻辑运行摘要回载失败：' + errMsg(e)))
 
-    // #74 Runtime Preflight Probe（运行前模型可用性探针）────────────────
-    // Static Validation 回答"配置是否合法"；Probe 回答"当前是否具备实际模型运行
-    // 条件"：对去重后的 provider+model 做最小真实调用（不携带业务正文/角色 Prompt/
-    // 产物，不评价回答质量）。探针降级（llm 服务无生成流能力）只如实标注，不伪装
-    // available；BLOCKED 只用于探针明确失败（可恢复的外部问题）。
-    // 缓存（审查 R1 阻断项修复）：宿主 llm 服务不暴露凭证可观察信号，无法检测
-    // credential 变化——因此只保留 5s 去抖窗口（防一键检测连点）且只缓存全部可用
-    // 的结果；失败结果永不缓存（修复凭证后立即重探立即生效）；Run Preflight 恒为
-    // 真实探测（force）。「credential/context 变化即失效」由 5s 失效上界 + 失败不
-    // 缓存共同保证。
-    const PROBE_DEBOUNCE_MS = 5000
-    const probeCache = new Map() // 指纹 → { at, results }；仅性能优化，重启即失效
-    const probeOk = (r) => r.status === 'available'
-    // 不阻断启动的探针结论：这些状态不表达"该绑定不可用"的事实，只是探针自身
-    // 的局限（宿主无生成流能力 / 探针请求形态被宿主拒绝）。阻断只留给对绑定本身
-    // 有结论的失败（配置缺失、鉴权、配额、不可达、模型不存在…），否则探针缺陷
-    // 会变成"全量 BLOCKED"（UAT-02 教训）。
-    const PROBE_NON_BLOCKING = new Set(['available', 'probe_degraded', 'probe_internal_error'])
-    const probeBlocksStart = (r) => !PROBE_NON_BLOCKING.has(r.status)
-    // sanitized DSL / 快照 provider_model → 去重绑定集合（provider+model 相同只探一次）
-    function dedupeProbeBindings(nodeBindings) {
-      const out = new Map()
-      for (const [nodeId, pm] of Object.entries(nodeBindings || {})) {
-        if (!pm || typeof pm !== 'object' || (!pm.provider && !pm.model)) continue
-        const provider = String(pm.provider || 'default')
-        const model = String(pm.model || 'default')
-        const key = provider + '\u0000' + model
-        let b = out.get(key)
-        if (!b) { b = { key: key, provider: provider, model: model, nodes: [] }; out.set(key, b) }
-        b.nodes.push(String(nodeId))
-      }
-      return Array.from(out.values())
-    }
-    function probeBindingsOfDsl(dsl) {
-      const map = {}
-      for (const n of (dsl && dsl.nodes) || []) if (n && n.id && n.model) map[String(n.id)] = n.model
-      return dedupeProbeBindings(map)
-    }
-    // 绑定 → 配置事实（listProviders/listModels）：provider 是否注册、model 是否
-    // 在已配置目录中。这不是可用性判定（目录成员资格是 advisory），而是"节点绑定
-    // 指向的路由是否还存在"的判定：UAT-02 实测——已删除配置的 v4-pro/v4-flash 上游
-    // 仍能应答，只有配置判定能识别它们"确实不可用"（用户口径：配置已删除即不可用）。
-    // 目录读不到（listProviders 抛错 / listModels 抛错或返回空目录）一律按"无法判定"
-    // 处理，退回真实探针结论，避免目录不完整造成新的误报。
-    async function probeCatalog(llm, bindings) {
-      let registered = null
-      try {
-        const list = (await Promise.resolve(llm.listProviders())) || []
-        registered = new Set(list.map((p) => String((p && (p.id || p.provider || p.name)) || '')).filter(Boolean))
-      } catch (e) { return null }
-      const models = new Map()
-      for (const b of bindings) {
-        if (!registered.has(b.provider) || models.has(b.provider)) continue
-        let set = null
-        try {
-          const list = (await Promise.resolve(llm.listModels(b.provider))) || []
-          const ids = list.map((m) => String((m && (m.id || m.model || m.name)) || '')).filter(Boolean)
-          set = ids.length ? new Set(ids) : null // 空目录视为未知，不据此判不可用
-        } catch (e) { set = null }
-        models.set(b.provider, set)
-      }
-      return { registered: registered, models: models }
-    }
-    // 配置判定结论（null = 无法判定/配置正常，交给真实探针）
-    function classifyProbeBinding(catalog, binding) {
-      if (!catalog) return null
-      if (!catalog.registered.has(binding.provider)) {
-        return {
-          status: 'provider_not_configured',
-          code: 'PROVIDER_NOT_CONFIGURED',
-          message: 'Provider「' + binding.provider + '」当前未配置（可能已删除或改名）：请检查该节点的模型绑定。',
-        }
-      }
-      const models = catalog.models.get(binding.provider)
-      if (models && !models.has(binding.model)) {
-        return {
-          status: 'model_not_configured',
-          code: 'MODEL_NOT_CONFIGURED',
-          message: '模型「' + binding.model + '」不在 Provider「' + binding.provider + '」当前已配置的模型目录中（可能已删除或改名）：请重新选择该节点的模型。',
-        }
-      }
-      return null
-    }
-    // 探针上下文指纹：绑定列表 + llm provider 目录。目录变化（增删 provider/模型，
-    // 即 credential/context 变化的可观察事实）即换指纹，缓存失效。
-    async function probeFingerprint(llm, bindings) {
-      let catalog = 'catalog-error'
-      try {
-        const providers = (await Promise.resolve(llm.listProviders())) || []
-        catalog = providers.map((p) => String((p && (p.id || p.provider || p.name)) || '')).filter(Boolean).sort().join(',')
-      } catch (e) { /* 目录不可读不阻断探针，指纹退化为绑定列表 */ catalog = 'catalog-error' }
-      return bindings.map((b) => b.key).sort().join('|') + '#' + catalog
-    }
-    // 错误安全清洗：剥离常见凭证/密钥形态，限长；只用于展示，不参与路由解析
-    function sanitizeProbeMessage(raw) {
-      let t = String(raw == null ? '' : raw)
-      t = t.replace(/sk-[A-Za-z0-9_-]{6,}/g, 'sk-***')
-      t = t.replace(/Bearer\s+[A-Za-z0-9._~+/-]{6,}/gi, 'Bearer ***')
-      t = t.replace(/(api[-_]?key|token|password)["'=:\s]+[A-Za-z0-9._~+/-]{6,}/gi, '$1 ***')
-      t = t.replace(/AIza[0-9A-Za-z_-]{10,}/g, 'AIza***')
-      t = t.replace(/eyJ[A-Za-z0-9_-]{10,}(\.[A-Za-z0-9_-]+){1,2}/g, 'jwt-***')
-      t = t.replace(/\b[0-9a-f]{24,}\b/gi, '***')
-      return t.slice(0, 300)
-    }
-    // 宿主 LlmError.code（provider-neutral）+ HTTP status → 七类探针结论。
-    // 码表覆盖两套事实源：dsh 宿主 llm 运行时（QUOTA/TIMEOUT/UNKNOWN_MODEL/
-    // TRANSPORT/SERVER/NO_ADAPTER/HTTP_N…）与仓内适配器（NETWORK/PROVIDER…），
-    // status 作兜底维度（402 配额 / 404 模型不存在 / 5xx 不可达）。
-    function classifyProbeFailure(err) {
-      const code = String((err && err.code) || '').toUpperCase()
-      const status = (err && err.failure && typeof err.failure.status === 'number') ? err.failure.status : null
-      const message = sanitizeProbeMessage((err && err.message) || err)
-      if (code === 'AUTH') return { status: status === 403 ? 'permission_denied' : 'auth_failed', code: code || 'AUTH', message: message }
-      // 配额判定含中文 Provider 文案（UAT-01 实测：zai 429 + 「余额不足或无可用资源包」），
-      // 须先于 RATE_LIMIT——同一 429 在余额耗尽时应报 quota 而非 rate_limit
-      if (code === 'QUOTA' || code === 'QUOTA_EXCEEDED' || status === 402 || /余额不足|无可用资源包|请充值|usage[\s_-]*limit[\s_-]*(has\s*)?been[\s_-]*reached|insufficient/i.test(message)) return { status: 'quota', code: code || 'QUOTA', message: message }
-      if (code === 'RATE_LIMIT') return { status: 'rate_limit', code: code, message: message }
-      if (code === 'TIMEOUT' || code === 'ABORTED') return { status: 'timeout', code: code || 'TIMEOUT', message: message }
-      if (code === 'UNKNOWN_MODEL' || code === 'HTTP_404' || code === 'HTTP_403' || code === 'CONTEXT_WINDOW_EXCEEDED' || status === 404) return { status: 'model_unavailable', code: code || 'HTTP_404', message: message }
-      if (code === 'NO_ADAPTER' || code === 'NETWORK' || code === 'TRANSPORT' || code === 'SERVER' || code === 'HTTP_5XX' || (status !== null && status >= 500)) return { status: 'provider_unreachable', code: code, message: message }
-      if (/fetch failed|ENOTFOUND|ECONNREFUSED|EAI_AGAIN|ECONNRESET|network/i.test(message)) return { status: 'provider_unreachable', code: code || 'TRANSPORT', message: message }
-      // 探针自身请求形态 / 宿主内部脚本异常（不是 Provider 的结论）：单独成类，
-      // 否则探针缺陷会被伪装成"其他 Provider 错误"，把误报指向 Provider（UAT-02
-      // 实测：content.some is not a function 曾被报成 provider_error）。此类不阻断启动。
-      if (code === 'UNKNOWN' && /is not a function|Cannot read propert|Cannot destructure|is not iterable|undefined is not an object|of undefined|of null/i.test(message)) {
-        return { status: 'probe_internal_error', code: code, message: '探针请求未被宿主接受（疑似探针/宿主缺陷，非 Provider 结论）：' + message }
-      }
-      return { status: 'provider_error', code: code || 'UNKNOWN', message: message }
-    }
-    // 单绑定最小真实调用：maxTokens=1 的 "ping"，消费至流结束。可用判据 = 流以
-    // finish(stop) 正常收尾且收到过至少一个模型输出证据 chunk（text/reasoning/
-    // tool-call delta 或 usage）——空结束不判可用（UAT-01 实测教训：zai 余额不足、
-    // codex 撞额度时 LlmRuntime.stream() 把失败归一化为终态 finish 而非抛异常，
-    // reason.kind='error'/'aborted' 且携带结构化 failure）。
-    // 请求形态是硬约束（UAT-02 误报回归的根因）：messages[].content 必须是内容块
-    // 数组（[{ type: 'text', text }]），不能是裸字符串。宿主 LlmRuntime 会对
-    // message.content 做文件/图片投影（contentHasFile/contentHasImage →
-    // projectImagesForTextModel），文本模型上字符串 content 触发
-    // TypeError「content.some is not a function」，被归一化为终态 finish(error)，
-    // 于是**所有**绑定一律误报不可用。宿主对 content 的类型不做请求期校验，
-    // 所以这里必须自己守住形态。
-    // 兼容流/流承诺两种返回形态；不可迭代 = 探针降级（宿主无生成流能力）。
-    async function probeOneBinding(llm, binding) {
-      const base = { key: binding.key, provider: binding.provider, model: binding.model, nodes: binding.nodes.slice() }
-      const started = Date.now()
-      const finish = (status, code, message) => ({ ...base, status: status, code: code, message: message || '', checked_at: Date.now(), duration_ms: Date.now() - started })
-      try {
-        const messages = [{ role: 'user', content: [{ type: 'text', text: 'ping' }] }]
-        let iter = llm.stream({ provider: binding.provider, model: binding.model, messages: messages, maxTokens: 1 })
-        if (!iter || typeof iter[Symbol.asyncIterator] !== 'function') {
-          if (iter && typeof iter.then === 'function') iter = await iter
-          if (!iter || typeof iter[Symbol.asyncIterator] !== 'function') {
-            const e = new Error('llm 服务未提供可消费的生成流（探针降级）')
-            e.probeCapability = true
-            throw e
-          }
-        }
-        let sawEvidence = false
-        let sawFinish = false
-        for await (const chunk of iter) {
-          if (chunk && typeof chunk === 'object') {
-            if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta' || chunk.type === 'tool-call-delta' || chunk.type === 'usage') sawEvidence = true
-            // 终态 finish：检查 reason.kind（error/aborted 携带结构化 failure）
-            if (chunk.type === 'finish') {
-              sawFinish = true
-              const reason = chunk.reason
-              const kind = (reason && typeof reason === 'object') ? String(reason.kind || '') : String(reason || '')
-              if (kind === 'error' || kind === 'aborted') {
-                const failure = (reason && typeof reason === 'object' && reason.failure && typeof reason.failure === 'object') ? reason.failure : null
-                const synthetic = new Error(sanitizeProbeMessage((failure && failure.message) || errMsg(reason || chunk)))
-                if (failure) {
-                  synthetic.code = failure.code
-                  synthetic.failure = failure
-                }
-                const c = classifyProbeFailure(synthetic)
-                return finish(c.status, c.code, c.message)
-              }
-              // 'stop' / 未知 kind（merge-extensible）视为正常收尾，继续等流关闭
-            }
-            // 防御：个别适配器以显式 error 事件（而非 finish reason）传递失败
-            if (chunk.type === 'error' || (chunk.error && typeof chunk.error === 'object')) {
-              const err = (chunk.error && typeof chunk.error === 'object') ? chunk.error : chunk
-              const c = classifyProbeFailure(err)
-              return finish(c.status, c.code, c.message)
-            }
-          }
-          void chunk
-        }
-        if (!sawFinish) return finish('provider_error', 'STREAM_CLOSED', sanitizeProbeMessage('流在收尾事件前关闭，结果不可信'))
-        if (!sawEvidence) return finish('provider_error', 'EMPTY_RESPONSE', sanitizeProbeMessage('流正常结束但未收到任何模型输出（空响应），不判可用'))
-        return finish('available', 'OK', '')
-      } catch (e) {
-        if (e && typeof e === 'object' && e.probeCapability) return finish('probe_degraded', 'PROBE_DEGRADED', sanitizeProbeMessage(errMsg(e)))
-        const c = classifyProbeFailure(e)
-        return finish(c.status, c.code, c.message)
-      }
-    }
-    // 去重并发探测；成功结果短时缓存（credential/context 变化 → 指纹变化 → 失效；
-    // force 跳过缓存）。缓存仅性能优化，不作长 Run 持续可用保证。
-    async function probeBindings(llm, bindings, opts) {
-      const force = !!(opts && opts.force)
-      const fingerprint = await probeFingerprint(llm, bindings)
-      // 去抖窗口（5s）只服务一键检测连点；命中时以当前请求 bindings 回填 nodes
-      //（指纹不含 workflow 身份，防止跨工作流回填错误受影响节点）。
-      const hit = force ? null : probeCache.get(fingerprint)
-      if (hit && Date.now() - hit.at < PROBE_DEBOUNCE_MS) {
-        const byKey = new Map(bindings.map((b) => [b.key, b.nodes]))
-        return {
-          ok: hit.results.every(probeOk),
-          results: hit.results.map((r) => ({ ...r, nodes: byKey.get(r.key) || r.nodes, cached: true })),
-          fingerprint: fingerprint,
-          cached: true,
-        }
-      }
-      const catalog = await probeCatalog(llm, bindings)
-      const results = await Promise.all(bindings.map((b) => {
-        // 配置判定先行：绑定指向的路由已不存在（Provider/Model 从配置里删除或改名）
-        // 时不必也不应发起真实调用——它表达的是"配置已失效"，而不是"网络此刻不通"。
-        const configFailure = classifyProbeBinding(catalog, b)
-        if (configFailure) {
-          return {
-            key: b.key, provider: b.provider, model: b.model, nodes: b.nodes.slice(),
-            status: configFailure.status, code: configFailure.code, message: configFailure.message,
-            checked_at: Date.now(), duration_ms: 0, catalog: 'not_configured',
-          }
-        }
-        return probeOneBinding(llm, b)
-      }))
-      // 只缓存全部可用结果：失败永不缓存——修复凭证/配额后立即重探立即生效
-      if (results.every(probeOk)) {
-        probeCache.set(fingerprint, { at: Date.now(), results: results })
-        while (probeCache.size > 32) probeCache.delete(probeCache.keys().next().value)
-      }
-      return { ok: results.every(probeOk), results: results, fingerprint: fingerprint, cached: false }
-    }
-    // 探针失败一行摘要（BLOCKED reason 与回执用）；已清洗，不含凭证
-    function probeFailureSummary(results) {
-      return (results || []).filter((r) => !probeOk(r))
-        .map((r) => r.provider + '/' + r.model + '：' + r.status + (r.message ? '（' + r.message + '）' : ''))
-        .join('；')
-    }
+    let modelPolicyPromise
+    const modelPolicy = () => (modelPolicyPromise ||= loadDist('node-model-policy.cjs').then(m => m.create({
+      readPolicy: async () => { const dirs = await homeDirs(); return dirs && readTextIfExists(dirs.isolatedModelProviders) },
+      findSubagent: id => subagents?.getProvider?.(id),
+      probeWorker: (input, opts) => niHostCall('probeModelBridge', input, opts),
+    })).catch(error => { modelPolicyPromise = null; throw error }))
 
     function latestLogicalRunForTask(taskId) {
       let found = null
@@ -1866,7 +1686,8 @@ return {
         }
       }
       const base = { sanitized: v.sanitized, warnings: v.warnings }
-      const bindings = probeBindingsOfDsl(v.sanitized)
+      const policy = await modelPolicy()
+      const bindings = policy.probeBindingsOfDsl(v.sanitized)
       if (!bindings.length) {
         return { ...base, ok: true, stage: 'probe', results: [], summary: '无显式模型绑定，无可探测项' }
       }
@@ -1881,10 +1702,10 @@ return {
           results: bindings.map((b) => ({ key: b.key, provider: b.provider, model: b.model, nodes: b.nodes.slice(), status: 'unknown', code: 'LLM_SERVICE_UNAVAILABLE', message: 'llm 服务不可用' })),
         }
       }
-      const r = await probeBindings(llm, bindings, { force: a.force === true })
+      const r = await policy.probeBindings(llm, bindings, { force: a.force === true })
       return {
         ...base,
-        ok: r.results.every(probeOk),
+        ok: r.ok,
         stage: 'probe',
         results: r.results,
         checked_at: Date.now(),
@@ -2180,17 +2001,14 @@ return {
     registerRpc('vwf.models', async () => {
       const llm = ctx.get('llm')
       if (llm === undefined) { log('vwf.models：llm 服务不可用，返回空 provider 列表'); return { providers: [] } }
-      let providers = []
-      try { providers = (await Promise.resolve(llm.listProviders())) || [] } catch (e) { log('vwf.models：listProviders 失败：' + errMsg(e)); return { providers: [] } }
-      const out = []
-      for (const p of providers) {
-        const id = String((p && (p.id || p.provider || p.name)) || '')
-        if (!id) continue
-        let models = []
-        try { models = ((await llm.listModels(id)) || []).map((m) => String((m && (m.id || m.model || m.name)) || '')).filter(Boolean) } catch (e) { log('vwf.models：listModels(' + id + ') 失败：' + errMsg(e)) }
-        out.push({ id: id, models: models })
+      const catalog = await (await modelPolicy()).probeCatalog(llm)
+      const providers = [], unavailable = []
+      for (const id of catalog.registered || []) {
+        const refusal = catalog.access(id)
+        if (refusal) unavailable.push({ id, ...refusal })
+        else providers.push({ id, models: Array.from(catalog.models.get(id) || []) })
       }
-      return { providers: out }
+      return { providers, unavailable }
     })
     // 界面文案：语言资源随插件 dist/locales/<locale>.json 分发，客户端按需拉取
     registerRpc('vwf.i18n', async (a) => {
@@ -2371,8 +2189,37 @@ return {
       const m = await loadDist('node-isolation-host-client.cjs')
       return m.createNodeIsolationHostClient({
         scriptPath: NODE_ISOLATION_HOST, workerPath: DIST + '/node-provider-worker.mjs',
-        readTextIfExists, runNode, subprocess, resolveNode, credentials,
+        readTextIfExists, runNode, subprocess, resolveNode, openModelBridge,
       })(cmd, input, opts)
+    }
+    async function openModelBridge(payload) {
+      const { provider, model } = payload.route || {}
+      const llm = ctx.get('llm')
+      const assertAdmitted = async () => {
+        const refusal = (await (await modelPolicy()).providerAccess(llm))(provider)
+        if (refusal) throw Object.assign(new Error(refusal.message), { code: refusal.code })
+        if (!llm || typeof llm.prepareCall !== 'function' || typeof llm.resolveModelInfo !== 'function') {
+          throw Object.assign(new Error('宿主 llm 不支持隔离模型桥所需的调用契约。'), { code: 'MODEL_BRIDGE_UNAVAILABLE' })
+        }
+      }
+      await assertAdmitted()
+      return {
+        async resolveModel(signal) {
+          await assertAdmitted()
+          return llm.resolveModelInfo(provider, model, signal)
+        },
+        async stream(request, signal) {
+          await assertAdmitted()
+          const { reasoningEffort, maxTokens, temperature, stop } = request
+          const config = { provider, model,
+            ...(reasoningEffort === undefined ? {} : { reasoningEffort }), ...(maxTokens === undefined ? {} : { maxTokens }),
+            ...(temperature === undefined ? {} : { temperature }), ...(stop === undefined ? {} : { stop }),
+          }
+          const prepared = await llm.prepareCall(config, signal)
+          if (prepared.config.provider !== provider || prepared.config.model !== model) throw new Error('宿主准备的模型路由与节点授权不一致。')
+          return prepared.stream({ ...request, ...prepared.config, provider, model, signal })
+        },
+      }
     }
     async function recordIsolation(rec, probe, dsl) {
       const metadata = await (await loadDist('node-isolation-host-client.cjs')).recordIsolation(rec, probe, dsl, niHostCall)
@@ -3071,6 +2918,9 @@ return {
         issueTitle: S('issue 标题'),
         issueBody: S('issue 正文'),
         issueComments: S('issue 评论'),
+        multicaTaskId: S('建设工作流：Multica Task UUID 或唯一标识'),
+        multicaProfile: S('建设工作流：Multica profile（也可明确设置 MULTICA_PROFILE）'),
+        multicaWorkspaceId: S('建设工作流：Multica workspace ID（也可明确设置 MULTICA_WORKSPACE_ID）'),
         requirement: S('原始需求文本（无 issue 时）'),
         entry: S('续跑入口节点 id'),
         approved: { type: 'boolean', description: '残留人工门禁续跑裁决（true 通过）；Human Decision 禁止此字段' },
@@ -3095,6 +2945,7 @@ return {
         const taskId = String(args.taskId || '')
         // 互斥判定必须看到完整门禁状态，先等启动回载完成
         await runsHydration
+        if (logicalRunsHydration) await logicalRunsHydration
         const isHdResume = !!args.decision_id
         const isLegacyResume = !!args.entry
         // #80：暂停恢复是独立续跑形态——按检查点现场回填 entry/results，不得当成新启动
@@ -3113,9 +2964,19 @@ return {
               '）：同 taskId 串行互斥。WAITING_HUMAN 请带 decision_id 与 user_choice 续跑；残留门禁请带 entry=<节点id> 与 approved；PAUSED 请带 resume_paused=true 恢复同一逻辑运行；并行任务请换一个 taskId。'
           }
         }
+        const knownRun = latestLogicalRunForTask(taskId)
+        const recoveryRun = knownRun && !knownRun.terminal && knownRun.lifecycle.state === 'BLOCKED'
+          && ['PROBE_FAILED', 'PREFLIGHT_BLOCKED', 'PREFLIGHT_GATE_FAILED'].includes(knownRun.lifecycle.reason?.code)
+        const rev1 = (isResumeLike || recoveryRun) && knownRun?.snapshots?.find((s) => s.revision === 1)
+        const frozen = rev1?.workflow?.dsl && typeof rev1.script === 'string' && rev1.script ? rev1 : null
+        const suppliedId = args.templateId || args.dsl?.id
+        if (frozen && suppliedId && suppliedId !== frozen.workflow.id && suppliedId !== knownRun.template_id) {
+          return '错误：提供的工作流与该逻辑运行的冻结工作流不一致。'
+        }
         let dsl = null
         let fromTemplate = false
-        if (args.templateId) {
+        if (frozen) dsl = frozen.workflow.dsl
+        else if (args.templateId) {
           dsl = await findWorkflow(args.templateId)
           if (!dsl) return '错误：未知工作流 ' + args.templateId + '（可用：' + (await listWorkflows()).map((w) => w.id).join(', ') + '）'
           fromTemplate = true
@@ -3138,9 +2999,9 @@ return {
           }
           if (!args.entry && parked.node) args.entry = parked.node
         }
-        const v = await validatePipeline(dsl)
+        const v = frozen ? { ok: true, sanitized: dsl } : await validatePipeline(dsl)
         if (!v.ok) return 'DSL 校验失败：' + JSON.stringify(v.errors)
-        const c = await compileDsl(v.sanitized, { fromTemplate: fromTemplate })
+        const c = frozen ? { ok: true, script: frozen.script, meta: metaFromDsl(dsl), roleDir: frozen.roles?.role_dir } : await compileDsl(v.sanitized, { fromTemplate })
         if (!c.ok) return '编译失败：' + c.detail
         const engineNow = resolveEngine()
         if (engineNow === undefined) return '错误：当前宿主平面无法访问 workflowEngine（wf_run 需要 agent preset 挂载的工作流引擎）。可改用内置 workflow 工具执行 vwf.script 编译产物。'
@@ -3235,6 +3096,10 @@ return {
             logicalRec = latest
             logicalTrigger = 'model_recovery'
             probeResume = true
+          } else if (recoveryRun) {
+            logicalRec = latest
+            logicalTrigger = 'qualification_recovery'
+            probeResume = true
           } else {
             if (latest && !latest.terminal) {
               // 互斥已放行的崩溃残留：前任标 FAILED（结构化 reason），派生新运行
@@ -3262,8 +3127,16 @@ return {
         // #79 快照修订（R3/R4）：续跑携带 model_overrides → 追加 Rev N（仅
         // Provider/Model），旧修订保留，新修订只影响后续执行；#74 BLOCKED 恢复同理。
         if ((isResumeLike || probeResume) && args.model_overrides && typeof args.model_overrides === 'object' && !Array.isArray(args.model_overrides) && Object.keys(args.model_overrides).length) {
-          const rev = appendSnapshotRevision(logicalRec, args.model_overrides)
-          if (rev) requestLogicalPersist(wsIdentity)
+          const core = await kernel()
+          const rev = draftSnapshotRevision(logicalRec, core.sanitizeOverride(args.model_overrides))
+          if (rev) {
+            const rebound = core.composeModelBindings(v.sanitized, rev.provider_model)
+            const checks = core.validateBlueprint(core.projectToBlueprint(rebound), { requireModels: true })
+            const hetero = (checks.errors || []).filter(e => e.at === '$.bindings.models' || e.at === '$.heteroCheck')
+            if (hetero.length) return '续跑模型绑定未生效：' + JSON.stringify(hetero)
+            activateSnapshotRevision(logicalRec, rev)
+            requestLogicalPersist(wsIdentity)
+          }
         }
         // Codex R2 ①：续跑必须执行 Rev 1 冻结脚本（R3：运行中仅 Provider/Model 可改，
         // 工作流定义冻结）——等待期间模板被修改时，重新编译会让"新脚本 + script_ref:1
@@ -3278,73 +3151,38 @@ return {
         const activeSnap = activeSnapshot(logicalRec)
         const modelOverridesForExec = (isResumeLike || probeResume) ? deepCloneData(activeSnap ? activeSnap.provider_model : null) : undefined
 
-        // #74 Preflight Probe：业务节点执行前对本次将使用的 active 快照去重探测。
-        // 探针明确失败 → BLOCKED（可恢复，不改写 Workflow Outcome）；探针降级
-        // （llm 服务无生成流能力）与探针自身缺陷（probe_internal_error）只如实标注
-        // 不阻断，避免探针问题卡死全部 Run。
-        if (logicalRec) {
-          const activeBindings = dedupeProbeBindings(activeSnap ? activeSnap.provider_model : null)
-          if (activeBindings.length) {
-            const llmSvc = ctx.get('llm')
-            if (llmSvc === undefined) {
-              log('vwf.probe(preflight)：llm 服务不可用，跳过运行前探针（不阻断启动）')
-            } else {
-              // Run 启动探针恒为真实探测（force）：缓存只服务一键检测连点，
-              // 避免 BLOCKED 恢复或启动前读到去抖窗口内的陈旧结论（审查 R1 阻断项）
-              const probe = await probeBindings(llmSvc, activeBindings, { force: true })
-              const blocking = probe.results.filter(probeBlocksStart)
-              if (blocking.length) {
-                const summaryText = probeFailureSummary(blocking)
-                logicalSetState(logicalRec, 'BLOCKED', logicalReason('PROBE_FAILED', summaryText))
-                requestLogicalPersist(wsIdentity)
-                return JSON.stringify({
-                  blocked: true,
-                  stage: 'preflight_probe',
-                  logical_run_id: wsIdentity,
-                  snapshot_revision: activeSnap ? activeSnap.revision : null,
-                  failures: blocking,
-                  hint: '模型探针未通过：请修改当前 Run 的 Provider/Model 后，用 wf_run（同 taskId + model_overrides）恢复同一逻辑运行；完成后将产生新的 Snapshot Revision 并重新探针。若本运行此前因人工决策处于 WAITING_HUMAN，请在原续跑参数（decision_id/user_choice）基础上追加 model_overrides 恢复。',
-                }, null, 2)
-              }
-              if (probe.results.some((r) => r.status === 'probe_degraded')) log('vwf.probe(preflight)：探针降级（无生成流能力），结果仅作参考，不阻断启动')
-              if (probe.results.some((r) => r.status === 'probe_internal_error')) log('vwf.probe(preflight)：探针请求未被宿主接受（疑似探针缺陷），结果仅作参考，不阻断启动')
-            }
-          }
+        // LOC-038：先核实建设资格、固定报告，再发送任何模型请求或分配 workspace。
+        // base 解析一次、全链统一（资格门 / workspace 分配 / 脚本参数 / 机械续跑绑定）：
+        // 显式参数 > Rev1 冻结配置 > 公开约定缺省 main。续跑沿用冻结分支时三处不再漂移。
+        const frozenRunBase = activeSnapshot(logicalRec)?.revision === 1 ? logicalRec.snapshots[0].config?.baseBranch : (logicalRec.snapshots.find(s => s.revision === 1)?.config?.baseBranch ?? null)
+        const effectiveBase = String(args.baseBranch || frozenRunBase || 'main')
+        const qualification = await prepareConstructionQualification(logicalRec, args, v.sanitized, effectiveBase)
+        if (qualification?.blocked) return JSON.stringify(qualification, null, 2)
+        if (qualification?.result && !logicalRec.segments.length) {
+          delete args.entry
+          beforeResultKeys.delete('preflight')
         }
 
-        // LOC-038：建设模板机械资格门禁（runPreflight）——在 workspace 分配前执行，
-        // 与上方 preflight_probe（模型服务探针）分离；结果预填 results.preflight 供脚本零 LLM 消费。
-        const tplIdForGate = String(args.templateId || v.sanitized.id || '')
-        const resumePastPreflight = !!(args.entry && args.entry !== 'preflight')
-        const hasPrefill = !!(args.results && args.results.preflight && args.results.preflight.mechanical)
-        if (tplIdForGate === 'wf-construction-full-feature' && logicalRec && !resumePastPreflight && !hasPrefill) {
-          const repoForGate = CODE_ROOT || projectRoot()
-          const gateRun = await runConstructionPreflightHost({
-            taskId: logicalTaskId,
-            issuePath: args.issuePath,
-            specPath: args.specPath,
-            repo: repoForGate,
-            runBaseline: args.run_baseline || args.runBaseline,
-            envStore: args.env_store || args.envStore,
-          })
-          if (!gateRun.ok) {
-            logicalSetState(logicalRec, 'BLOCKED', logicalReason('PREFLIGHT_GATE_FAILED', gateRun.detail || '机械资格检查执行失败'))
+        const policy = await modelPolicy()
+        const activeBindings = policy.probeBindingsOfDsl((await kernel()).composeModelBindings(v.sanitized, activeSnap?.provider_model))
+        if (activeBindings.length) {
+          const probe = await policy.probeBindings(ctx.get('llm'), activeBindings, { force: true })
+          const blocking = probe.results.filter(policy.probeBlocksStart)
+          if (blocking.length) {
+            logicalSetState(logicalRec, 'BLOCKED', logicalReason('PROBE_FAILED', policy.probeFailureSummary(blocking)))
             requestLogicalPersist(wsIdentity)
-            return JSON.stringify({ blocked: true, stage: 'preflight_qualification', logical_run_id: wsIdentity, detail: gateRun.detail }, null, 2)
+            return JSON.stringify({
+              blocked: true, stage: 'preflight_probe', logical_run_id: wsIdentity,
+              snapshot_revision: activeSnap ? activeSnap.revision : null, failures: blocking,
+              hint: '修复探针指出的问题后，在同 taskId 下带 model_overrides 重试。可填当前路由以重探；若在人工决定续跑时受阻，请同时保留原 decision_id/user_choice。',
+            }, null, 2)
           }
-          const gate = gateRun.gate
-          if (gate.route === 'BLOCKED') {
-            logicalSetState(logicalRec, 'BLOCKED', logicalReason('PREFLIGHT_BLOCKED', String(gate.blockers || gate.summary || '资格检查未通过')))
-            requestLogicalPersist(wsIdentity)
-            return JSON.stringify({ blocked: true, stage: 'preflight_qualification', logical_run_id: wsIdentity, route: gate.route, blockers: gate.blockers, reasons: gate.reasons }, null, 2)
-          }
-          args.results = Object.assign({}, args.results || {}, { preflight: gate })
         }
 
         // Codex R2 ③：派生运行按自身 logical_run_id 分配 workspace——沿用原 taskId 会让
         // #93 注册表把前任（仍注册）的 workspace 复用给派生运行，或在清理后把溯源记到
         // 旧身份下。markWorkspaceLifecycle/refreshWorkspaceContext 同步用该 ID。
-        const prepared = await prepareRunWorkspace({ taskId: wsIdentity, templateId: args.templateId || v.sanitized.id, baseBranch: args.baseBranch || 'main', declaredWorkspace: v.sanitized.workspace, resourceKind: args.resource_kind })
+        const prepared = await prepareRunWorkspace({ taskId: wsIdentity, templateId: args.templateId || v.sanitized.id, baseBranch: effectiveBase, declaredWorkspace: v.sanitized.workspace, resourceKind: args.resource_kind })
         if (!prepared.ok) {
           // Codex R2 ⑥：分配失败不得留下 READY 悬挂记录（否则下次重试被误判为崩溃残留）
           logicalSetState(logicalRec, 'FAILED', logicalReason('WORKSPACE_ALLOCATE_FAILED', String(prepared.error || '')))
@@ -3423,7 +3261,7 @@ return {
         }
 
         const scriptArgs = Object.assign({
-          taskId: args.taskId, logical_run_id: logicalRec.logical_run_id, runDir: args.runDir, roleDir: args.roleDir || c.roleDir, baseBranch: args.baseBranch,
+          taskId: args.taskId, logical_run_id: logicalRec.logical_run_id, runDir: args.runDir, roleDir: args.roleDir || c.roleDir, baseBranch: effectiveBase,
           issueRef: args.issueRef, issueTitle: args.issueTitle, issueBody: args.issueBody, issueComments: args.issueComments,
           issuePath: args.issuePath, specPath: args.specPath, repo_path: CODE_ROOT || projectRoot(),
           run_baseline: args.run_baseline || args.runBaseline, env_store: args.env_store || args.envStore,
@@ -3439,6 +3277,7 @@ return {
           // #79: 快照修订的 Provider/Model（Codex R2 ②：active 快照的合并绑定；仅续跑
           // 生效——新启透传会让脚本用覆盖模型执行而 Rev1 快照仍记蓝图绑定，归因失真）
           model_overrides: modelOverridesForExec,
+          mechanical_results: qualification?.result ? { preflight: qualification.result } : undefined,
           routes: nodeRouteTokens,
           requireIsolatedNodes: true,
           decision_ref: hostDecisionRef || undefined,

@@ -588,7 +588,16 @@ function compileInputSizeViolation(bp) {
 }
 
 // ---------- 业务规则层（蓝图声明的规则） ----------
-// opts：{ requireModels }——宿主编辑器保存路径的产品收紧（每节点模型绑定必填）。
+function mechanicalNodeError(node) {
+  if (!node || node.mechanical === undefined) return null
+  if (typeof node.mechanical !== 'string' || !node.mechanical.trim()) {
+    return 'mechanical 须为非空字符串（机械节点 id，如 construction-preflight）'
+  }
+  if (node.kind !== undefined && node.kind !== 'worker') return 'mechanical 仅允许用于 kind=worker 节点'
+  return null
+}
+
+// opts：{ requireModels }——宿主编辑器保存路径的产品收紧（非机械节点模型绑定必填）。
 function validateBlueprint(bp, opts) {
   const errors = []
   const err = (at, message) => errors.push({ at, message, fieldKey: fieldKeyOf(at) })
@@ -650,6 +659,8 @@ function validateBlueprint(bp, opts) {
   // fanout 节点契约：类型、items 来源、逐项目标、失败阈值与互斥字段。
   bp.nodes.forEach((n) => {
     if (!n || !n.id) return
+    const mechanicalError = mechanicalNodeError(n)
+    if (mechanicalError) err('$.nodes[' + n.id + '].mechanical', mechanicalError)
     const kind = n.kind === undefined ? 'worker' : n.kind
     if (kind !== 'worker' && kind !== 'fanout') {
       err('$.nodes[' + n.id + '].kind', 'kind 仅接受 worker | fanout，缺省为 worker')
@@ -658,12 +669,6 @@ function validateBlueprint(bp, opts) {
     if (kind !== 'fanout') {
       if (n.items !== undefined) err('$.nodes[' + n.id + '].items', 'items 仅允许用于 kind=fanout 节点')
       if (n.failOn !== undefined) err('$.nodes[' + n.id + '].failOn', 'failOn 仅允许用于 kind=fanout 节点')
-      if (n.mechanical !== undefined) {
-        if (typeof n.mechanical !== 'string' || !String(n.mechanical).trim()) {
-          err('$.nodes[' + n.id + '].mechanical', 'mechanical 须为非空字符串（机械节点 id，如 construction-preflight）')
-        }
-        if (kind !== 'worker') err('$.nodes[' + n.id + '].mechanical', 'mechanical 仅允许用于 kind=worker 节点')
-      }
       return
     }
 
@@ -805,7 +810,7 @@ function validateBlueprint(bp, opts) {
   }
   if (requireModels) {
     bp.nodes.forEach((n) => {
-      if (!n || !n.id) return
+      if (!n || !n.id || n.mechanical) return
       const m = (bp.bindings && bp.bindings.models && bp.bindings.models[n.id]) || null
       const label = n.label || n.id
       if (!m || !m.provider) err('$.nodes[' + n.id + '].model.provider', '节点 ' + label + ' 未绑定 Agent（model.provider 必填）。')
@@ -1259,7 +1264,7 @@ function sanitizeOverride(ov) {
   return out
 }
 function hasActiveModelOverride(dsl, ov) {
-  return !!(ov && (ov[MODEL_OVERRIDE_DEFAULT_KEY] || (dsl && Array.isArray(dsl.nodes) && dsl.nodes.some((n) => n && ov[n.id]))))
+  return !!(ov && (ov[MODEL_OVERRIDE_DEFAULT_KEY] || (dsl && Array.isArray(dsl.nodes) && dsl.nodes.some((n) => n && !n.mechanical && ov[n.id]))))
 }
 function composeModelBindings(dsl, ov) {
   if (!ov || typeof ov !== 'object' || !Object.keys(ov).length) return dsl
@@ -1270,6 +1275,7 @@ function composeModelBindings(dsl, ov) {
   const models = next.bindings.models
   const nodes = (Array.isArray(next.nodes) ? next.nodes : []).filter((n) => n && typeof n.id === 'string' && n.id)
   for (const n of nodes) {
+    if (n.mechanical) continue
     const v = ov[n.id] || ov[MODEL_OVERRIDE_DEFAULT_KEY]
     if (!v || typeof v !== 'object') continue
     const patch = { provider: v.provider, model: v.model }
@@ -1314,6 +1320,7 @@ module.exports = {
   composeModelBindings,
   filterModelOverrideForBuiltin,
   inspectSkillMeta,
+  mechanicalNodeError,
   deriveEntryCandidates,
   // LOC-005 parity 门禁：补导出图语义判定，供 client 副本对拍（行为不变，仅导出）。
   isStructuralEdge,

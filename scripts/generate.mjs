@@ -24,6 +24,7 @@ const { buildSnapshot, readRoleFileSafe, collectReferencedRoleFiles } = roleLibr
 const { projectToVwf } = projectionCore;
 
 const { validateBlueprint, compileInputSizeViolation, COND_RE, HUMAN_DECISION_ID, HD_CONTROL_RESULTS, HD_PACKAGE_REQUIRED, HD_UNKNOWN, HD_EVENT_RECORD_KIND, HD_EVENT_TRIGGER, effectiveHeteroMode, RETRY_POLICY_DEFAULTS, RETRY_POLICY_LIMITS, validateRetryPolicy } = validatorCore;
+const { mechanicalNodeError } = validatorCore;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STATE_RECOVERY_CORE_PATH = path.join(__dirname, 'state-recovery-core.cjs');
@@ -118,6 +119,7 @@ export { projectToVwf };
 function foldableNodes(bp) {
   const folds = {};
   bp.nodes.forEach((n) => {
+    if (n.mechanical) return;
     const out = bp.edges.filter((e) => e.from === n.id && e.on === 'success');
     if (out.length !== 2 || !out.every((e) => e.when)) return;
     const parsed = out.map((e) => { const m = COND_RE.exec(e.when); return m ? { to: e.to, path: m[1], value: m[3] } : null; });
@@ -241,6 +243,11 @@ export function compileBlueprint(bp, opts = {}) {
   // 限额与计量同源自 validate-core（单点定义，防两闸口径漂移）。
   const sizeViolation = compileInputSizeViolation(bp);
   if (sizeViolation) throw new Error('工作流文档过大：' + sizeViolation.message);
+  for (const node of bp.nodes) {
+    const error = mechanicalNodeError(node);
+    if (error) throw new Error('节点 ' + node.id + '：' + error);
+  }
+  const mechanicalNodes = new Set(bp.nodes.filter(n => n.mechanical).map(n => n.id));
   const maxRounds = (bp.control && bp.control.maxRounds) || 9;
   // LOC-031 技术预算策略：蓝图 control.retryPolicy 显式声明逐键覆盖 V1 建议基线，
   // 编译期固化为脚本内默认值（运行起始快照的一部分）。CLI compile 不跑蓝图校验，
@@ -249,7 +256,7 @@ export function compileBlueprint(bp, opts = {}) {
   const rpErrors = validateRetryPolicy(rpDeclared);
   if (rpErrors.length) throw new Error('retryPolicy 非法：' + rpErrors.map((e) => e.at + ' ' + e.message).join('；'));
   const retryPolicy = Object.assign({}, RETRY_POLICY_DEFAULTS, rpDeclared);
-  const models = (bp.bindings && bp.bindings.models) || {};
+  const models = Object.fromEntries(Object.entries(bp.bindings?.models || {}).filter(([id]) => !mechanicalNodes.has(id)));
   // LOC-027：评价基线声明解析（声明非法时 loud-fail，不静默降级）
   const ebDecl = evaluationBaselineDecl(bp);
   const folds = foldableNodes(bp);
@@ -1212,7 +1219,16 @@ export function compileBlueprint(bp, opts = {}) {
     '  const declared = ids.filter(function (k) { return inputModeOf(k) === \'declared\' })',
     '  return declared.length === 0 ? \'legacy\' : (declared.length === ids.length ? \'declared\' : \'mixed\')',
     '})()',
-    'if (A.results && typeof A.results === \'object\') Object.keys(A.results).forEach(function (k) { results[k] = A.results[k]; markExec(k, A.results[k]) })',
+    ...(mechanicalNodes.size ? [
+      // 仅受信宿主可以注入机械结果。公开续跑结果不能提供或改写机械资格证据。
+      'if (A.results && typeof A.results === \'object\') Object.keys(A.results).forEach(function (k) { if (BYID[k] && BYID[k].mechanical) return; results[k] = A.results[k]; markExec(k, A.results[k]) })',
+      'for (const k of ' + JSON.stringify([...mechanicalNodes]) + ') {',
+      '  if (!A.mechanical_results || !Object.prototype.hasOwnProperty.call(A.mechanical_results, k)) continue',
+      '  const value = A.mechanical_results[k]',
+      '  if (!value || typeof value !== \'object\' || Array.isArray(value) || validateNodeInstance(k, value)) return { status: \'TECHNICAL_FAILURE\', stage: k, detail: \'宿主机械结果不符合节点契约\', results: results, history: history }',
+      '  results[k] = value; markExec(k, value)',
+      '}',
+    ] : ['if (A.results && typeof A.results === \'object\') Object.keys(A.results).forEach(function (k) { results[k] = A.results[k]; markExec(k, A.results[k]) })']),
     'if (A.injectHalt) {',
     '  const inj = A.injectHalt',
     '  const reason0 = mapHaltReason(inj.reason)',
@@ -1402,17 +1418,15 @@ export function compileBlueprint(bp, opts = {}) {
     '    ok = !fanoutFailed(n.failOn, res.total, res.failedCount)',
     '    attLog(Object.assign({ a: \'l\', k: ++AWK, n: current, r: round, t: \'logical\', q: res }, attOf(current, res)))',
     '  } else if (n.mechanical) {',
-    '    // LOC-038：机械节点——零 LLM；宿主可预填 results（wf_run 子进程 gate），排练厅用 mechanical 钩子',
+    '    // LOC-038：机械节点零 LLM；只消费宿主预填或受控 mechanical 钩子',
     '    phase(n.label || current)',
-    '    if (results[current] && results[current].mechanical) {',
+    '    if (Object.prototype.hasOwnProperty.call(results, current)) {',
     '      res = results[current]',
     '    } else if (typeof mechanical === \'function\') {',
     '      const mechCtx = { nodeId: current, args: A, runDir: RUNDIR, workBranch: WORK_BRANCH, taskId: TASK }',
     '      const mechOut = await mechanical(String(n.mechanical), mechCtx)',
     '      res = (mechOut && mechOut.result && typeof mechOut.result === \'object\') ? mechOut.result : mechOut',
-    '      if (!res || typeof res !== \'object\') return { status: \'TECHNICAL_FAILURE\', stage: current, round: round, detail: \'机械节点 \' + current + \' 未返回有效结果\', results: results, history: history }',
-    '      results[current] = res',
-    '      markExec(current, res)',
+    '      if (!res || typeof res !== \'object\' || Array.isArray(res) || validateNodeInstance(current, res)) return { status: \'TECHNICAL_FAILURE\', stage: current, round: round, detail: \'机械节点 \' + current + \' 未返回有效结果\', results: results, history: history }',
     '    } else {',
     '      return { status: \'TECHNICAL_FAILURE\', stage: current, round: round, detail: \'机械节点 \' + current + \' 需要 mechanical 钩子或预填 results（\' + n.mechanical + \')\', results: results, history: history }',
     '    }',
@@ -1541,7 +1555,7 @@ export function compileBlueprint(bp, opts = {}) {
     ] : []),
     '  results[current] = res',
     '  markExec(current, res)',
-    '  attEnd(current, round, \'call\', \'completed\', undefined, Object.assign({ q: res, rk: lastAttRk }, attOf(current, res), n.verifyBranch ? { w: { b: res.verified_branch, h: res.verified_head } } : {}, RESOLVED_INPUTS[current] ? { ri: RESOLVED_INPUTS[current] } : {}))',
+    '  if (!n.mechanical) attEnd(current, round, \'call\', \'completed\', undefined, Object.assign({ q: res, rk: lastAttRk }, attOf(current, res), n.verifyBranch ? { w: { b: res.verified_branch, h: res.verified_head } } : {}, RESOLVED_INPUTS[current] ? { ri: RESOLVED_INPUTS[current] } : {}))',
     '  if (ok) emitArtifactSubmit(current, round, null, AWK)',
     '  log((n.label || current) + \' → \' + (ok ? \'通过\' : \'未通过\'))',
     '  if (A.injectHalt && A.injectHalt.node === current) {',

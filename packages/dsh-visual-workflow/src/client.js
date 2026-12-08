@@ -1005,7 +1005,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
     function VwfSelect(props) {
       // 支持分组选项：option 带 group 时按连续 group 渲染 <optgroup>（角色选择区分
       // 内置/自定义；无 group 的选项（占位、兜底值）平铺在 optgroup 之外）。
-      const renderOpt = (o) => h('option', { key: o.value, value: o.value, title: o.title || '' }, o.label)
+      const renderOpt = (o) => h('option', { key: o.value, value: o.value, title: o.title || '', disabled: o.disabled === true }, o.label)
       const groups = []
       const flat = []
       let cur = null
@@ -1025,6 +1025,18 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         title: props.title || '',
         onChange: (ev) => props.onChange(ev.target.value),
       }, flat.map(renderOpt).concat(groups.map(g => h('optgroup', { key: g.group, label: g.group }, g.items.map(renderOpt)))))
+    }
+
+    // 宿主目录只列出可用于隔离执行的路由。已保存但缺席的值仅作当前值展示。
+    const modelChoices = (ids, current) => ids.map(id => ({ value: id, label: id })).concat(
+      current && !ids.includes(current) ? [{ value: current, label: current, disabled: true }] : [])
+    function modelNotice(catalog, provider, model) {
+      if (!provider || !Array.isArray(catalog?.providers)) return null
+      const reason = (catalog.unavailable || []).find(p => p.id === provider)
+      const available = catalog.providers.find(p => p.id === provider)
+      if (reason || !available) return warnNote(reason?.message || t('modelProviderNotListed', { provider }))
+      if (model && available.models?.length && !available.models.includes(model)) return warnNote(t('modelNotListed', { model, provider }))
+      return null
     }
 
     // ── SVG 画布（编辑态与运行看板共用）────────────────────────────────────
@@ -1937,13 +1949,11 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       }
 
       // provider/model 选项（vwf.models 数据源；当前值不在列表时保留显示）
-      const providers = props.providers || []
+      const providers = props.modelCatalog?.providers || []
       const curProv = node.model && node.model.provider ? node.model.provider : ''
       const curModel = node.model && node.model.model ? node.model.model : ''
       const provOpts = providers.map(p => p.id)
-      if (curProv && provOpts.indexOf(curProv) < 0) provOpts.push(curProv)
-      const modelOpts = ((providers.find(p => p.id === curProv) || {}).models || []).slice()
-      if (curModel && modelOpts.indexOf(curModel) < 0) modelOpts.push(curModel)
+      const modelOpts = (providers.find(p => p.id === curProv) || {}).models || []
 
       const roles = props.roles || []
       // 角色选择区分内置/自定义（issue-58）：分组下拉 + 空自定义提示 + 管理入口。
@@ -1967,7 +1977,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const roDis = ro ? { disabled: true, title: t('wbBuiltinStructureReadonly') } : {}
       const basicFields = ['label', 'goal', 'profile', 'output.files']
       const outcomeFields = isFanout ? ['failOn'] : ['output.outcomePath', 'output.completionPath', 'output.successCondition']
-      const advancedFields = ['id', 'kind', 'items', 'failOn', 'model.provider', 'model.model', 'output.schema', 'output.outcomePath']
+      const advancedFields = ['id', 'kind', 'items', 'failOn', 'output.schema', 'output.outcomePath']
+      if (!node.mechanical) advancedFields.push('model.provider', 'model.model')
       const nodeLabelOf = (id) => {
         if (id === END_NODE) return t('endNode')
         const n = (dsl.nodes || []).find(x => x.id === id)
@@ -2171,27 +2182,26 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           })
         ) : null,
         // AI 服务与模型：技术信息按契约收进高级层；内置模板的默认 / 覆盖入口在流程库侧
-        h(Field, { label: t('agent'), required: true, help: t('wbAgentHelp'), errors: errorsFor('model.provider') },
-          provOpts.length
-            ? h(VwfSelect, {
-                value: curProv,
-                options: [{ value: '', label: t('selectAgent') }].concat(provOpts.map(id => ({ value: id, label: id }))),
-                disabled: ro, title: ro ? t('wbBuiltinStructureReadonly') : '',
-                onChange: (v) => { if (!ro) props.onUpdate(node.id, { model: { provider: v || undefined, model: undefined } }) },
-              })
-            : h('input', { className: 'vwf-input', value: curProv, placeholder: 'deepseek-official', ...roDis, onChange: (ev) => { if (!ro) props.onUpdate(node.id, { model: { provider: ev.target.value, model: curModel || undefined } }) } })
+        node.mechanical ? mutedDiv(t('mechanicalNoModel')) : h(React.Fragment, null,
+          h(Field, { label: t('agent'), required: true, help: t('wbAgentHelp'), errors: errorsFor('model.provider') },
+            h(VwfSelect, {
+              value: curProv,
+              options: [{ value: '', label: t('selectAgent') }].concat(modelChoices(provOpts, curProv)),
+              disabled: ro || !provOpts.length, title: ro ? t('wbBuiltinStructureReadonly') : '',
+              onChange: (v) => { if (!ro) props.onUpdate(node.id, { model: { provider: v || undefined, model: undefined } }) },
+            })
+          ),
+          h(Field, { label: t('model'), required: true, errors: errorsFor('model.model') },
+            h(VwfSelect, {
+              value: curModel,
+              options: [{ value: '', label: t('selectModel') }].concat(modelChoices(modelOpts, curModel)),
+              disabled: ro || !modelOpts.length, title: ro ? t('wbBuiltinStructureReadonly') : '',
+              onChange: (v) => { if (!ro) props.onUpdate(node.id, { model: { provider: curProv || undefined, model: v || undefined } }) },
+            })
+          ),
+          modelNotice(props.modelCatalog, curProv, curModel),
+          mutedDiv(t('wbModelScopeNote'), { marginTop: 2 })
         ),
-        h(Field, { label: t('model'), required: true, errors: errorsFor('model.model') },
-          providers.length
-            ? h(VwfSelect, {
-                value: curModel,
-                options: [{ value: '', label: t('selectModel') }].concat(modelOpts.map(id => ({ value: id, label: id }))),
-                disabled: ro, title: ro ? t('wbBuiltinStructureReadonly') : '',
-                onChange: (v) => { if (!ro) props.onUpdate(node.id, { model: { provider: curProv || undefined, model: v || undefined } }) },
-              })
-            : h('input', { className: 'vwf-input', value: curModel, placeholder: 'deepseek-v4-flash', ...roDis, onChange: (ev) => { if (!ro) props.onUpdate(node.id, { model: { provider: curProv || undefined, model: ev.target.value || undefined } }) } })
-        ),
-        mutedDiv(t('wbModelScopeNote'), { marginTop: 2 }),
         isFanout
           ? schemaField({ label: t('outputSchema'), help: t('perItemSchemaHelp') })
           : h('div', null,
@@ -3350,7 +3360,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           h('div', { className: 'vwf-card vwf-inspector' },
             h('div', { className: 'vwf-card-title', style: { marginBottom: 4 } }, t('inspector')),
             selectedNode ? h(NodeInspector, {
-              node: selectedNode, dsl: wf, fieldErrors, liveErrors, providers: props.providers, roles: props.roles,
+              node: selectedNode, dsl: wf, fieldErrors, liveErrors, modelCatalog: props.modelCatalog, roles: props.roles,
               readOnlyStructure, orderOf: rankOf, onPickEdge: pickEdge,
               onUpdate: updateNode, onAddOutcomeEdge: addOutcomeEdge,
             }) : null,
@@ -3931,7 +3941,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const [wsTick, setWsTick] = React.useState(0)
       const [chainOpen, setChainOpen] = React.useState(false)
       const [locDetail, setLocDetail] = React.useState(false)
-      const [providers, setProviders] = React.useState(null)
+      const [modelCatalog, setModelCatalog] = React.useState(null)
       const [modelDraft, setModelDraft] = React.useState({})
       const [decisionChoice, setDecisionChoice] = React.useState('')
       const [decisionReason, setDecisionReason] = React.useState('')
@@ -3959,7 +3969,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         host.call('vwf.state', { runId: head.id }).then((r) => setSnap(r && r.found ? r : null)).catch(() => {})
       }, [head.id, props.tick])
       React.useEffect(() => {
-        host.call('vwf.models', {}).then((r) => setProviders((r && r.providers) || [])).catch(() => setProviders([]))
+        host.call('vwf.models', {}).then(setModelCatalog).catch(() => {})
       }, [])
       const snapState = snap && snap.found ? snap.state : null
       const dsl = (lr && lr.snapshots && lr.snapshots.length ? (lr.snapshots[lr.snapshots.length - 1].workflow || {}).dsl : null) || tplMap[head.workflowId] || null
@@ -4691,9 +4701,19 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       function renderRecoveryCard() {
         if ((lstate || String(head.status)) !== 'BLOCKED') return null
         const rows = []
-        rows.push(warnNote(t('rdBlockedReason') + '：' + String((lr && lr.lifecycle.reason && lr.lifecycle.reason.code) || head.reason || '—'), null, 'r'))
+        const reason = lr?.lifecycle?.reason
+        const code = reason?.code || head.reason || '—'
+        rows.push(warnNote(t('rdBlockedReason') + '：' + code + (reason?.message ? ' · ' + reason.message : ''), null, 'r'))
+        if (['PREFLIGHT_BLOCKED', 'PREFLIGHT_GATE_FAILED', 'LEGACY_MECHANICAL_SNAPSHOT'].includes(code)) {
+          rows.push(mutedDiv(t(code === 'LEGACY_MECHANICAL_SNAPSHOT' ? 'rdLegacyMechanicalStartNew' : 'rdQualificationFix'), null, 'next'))
+          return runCard('rdQualificationBlocked', rows)
+        }
         rows.push(mutedDiv(t('rdBlockedResumeNode', { node: String(head.node || '—') }), null, 'n'))
-        const nodeIds = Object.keys(lrProviderModel)
+        const mechanicalIds = new Set((dsl?.nodes || []).filter(n => n && n.mechanical).map(n => n.id))
+        const nodeIds = Object.keys(lrProviderModel).filter(id => !mechanicalIds.has(id))
+        const providers = modelCatalog?.providers || []
+        const provs = providers.map(p => p.id)
+        const modelsOf = (provider) => providers.find(p => p.id === provider)?.models || []
         const updateModel = (nid, value) => setModelDraft({ ...modelDraft, [nid]: { ...modelDraft[nid], ...value } })
         rows.push(h('div', { key: 'pm', style: { marginTop: 6 } },
           secDiv(t('rdBlockedModel')),
@@ -4703,16 +4723,17 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                 h('tbody', null, nodeIds.map((nid) => {
                   const pm = lrProviderModel[nid] || {}
                   const draft = modelDraft[nid] || {}
-                  const provs = (providers || []).map((p) => String((p && (p.id || p.name)) || '')).filter(Boolean)
-                  const models = (providers || []).filter((p) => String((p && (p.id || p.name)) || '') === String(draft.provider !== undefined ? draft.provider : pm.provider)).flatMap((p) => (p.models || []).map((m) => String(m)))
+                  const chosen = draft.provider || pm.provider || ''
+                  const model = draft.model !== undefined ? draft.model : pm.model || ''
+                  const models = modelsOf(chosen)
+                  const options = (ids, value) => [h('option', { key: '', value: '' }, t('rdBlockedKeepDefault'))].concat(
+                    modelChoices(ids, value).map(o => h('option', { key: o.value, value: o.value, disabled: o.disabled }, o.label)))
                   return h('tr', { key: nid },
                     h('td', null, nid),
-                    h('td', null, String(pm.provider || 'default') + ' / ' + String(pm.model || 'default')),
+                    h('td', null, String(pm.provider || 'default') + ' / ' + String(pm.model || 'default'), modelNotice(modelCatalog, pm.provider, pm.model)),
                     h('td', null, h('div', { className: rowClass, style: { gap: 4 } },
-                      h('select', { className: 'vwf-input', style: { width: 110 }, disabled: !!resumeState, value: String(draft.provider !== undefined ? draft.provider : pm.provider || ''), onChange: (ev) => updateModel(nid, { provider: ev.target.value, model: '' }) },
-                        [h('option', { key: '', value: '' }, t('rdBlockedKeepDefault'))].concat(provs.map((p) => h('option', { key: p, value: p }, p)))),
-                      h('select', { className: 'vwf-input', style: { width: 130 }, disabled: !!resumeState, value: String(draft.model !== undefined ? draft.model : pm.model || ''), onChange: (ev) => updateModel(nid, { model: ev.target.value }) },
-                        [h('option', { key: '', value: '' }, t('rdBlockedKeepDefault'))].concat(models.map((m) => h('option', { key: m, value: m }, m))))
+                      h('select', { className: 'vwf-input', style: { width: 110 }, disabled: !!resumeState || !provs.length, value: draft.provider ?? pm.provider ?? '', onChange: (ev) => updateModel(nid, { provider: ev.target.value, model: '' }) }, options(provs, chosen)),
+                      h('select', { className: 'vwf-input', style: { width: 130 }, disabled: !!resumeState || !models.length, value: model, onChange: (ev) => updateModel(nid, { model: ev.target.value }) }, options(models, model))
                     ))
                   )
                 }))
@@ -4721,12 +4742,15 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         ))
         rows.push(h('div', { key: 'note', className: 'vwf-note' }, t('rdBlockedRestoreNote')))
         const overrides = {}
-        for (const nid of Object.keys(modelDraft)) {
+        let incomplete = false
+        for (const nid of nodeIds) {
           const d = modelDraft[nid] || {}
           if (!d.provider && !d.model) continue
+          const pm = lrProviderModel[nid] || {}
+          if (!modelsOf(d.provider || pm.provider).includes(d.model || (d.provider === pm.provider ? pm.model : ''))) { incomplete = true; continue }
           overrides[nid] = Object.fromEntries(Object.entries(d).filter(([, v]) => v))
         }
-        rows.push(resumeActions('rdBlockedSubmit', !Object.keys(overrides).length, 'recover', { model_overrides: overrides }))
+        rows.push(resumeActions('rdBlockedSubmit', incomplete || !Object.keys(overrides).length, 'recover', { model_overrides: overrides }))
         return runCard('rdBlockedTitle', rows)
       }
 
@@ -4849,7 +4873,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const [dirty, setDirty] = React.useState(false)
       const [saving, setSaving] = React.useState(false)
       const [msg, setMsg] = React.useState(null)
-      const [providers, setProviders] = React.useState([])
+      const [modelCatalog, setModelCatalog] = React.useState(null)
+      const providers = modelCatalog?.providers || []
       const [roles, setRoles] = React.useState([])
       const [confirmDiscardOpen, setConfirmDiscardOpen] = React.useState(false)
       // 未保存三选一（§7.11）：由 Page 触发的「保存并返回」需要回调到编辑器内的保存流程
@@ -4898,7 +4923,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           const saved = (r && r.ok && r.overrides) || {}
           const draft = {}
           if (saved['$default']) draft['$default'] = { provider: saved['$default'].provider, model: saved['$default'].model }
-          for (const n of ((w.dsl && w.dsl.nodes) || [])) if (saved[n.id]) draft[n.id] = { provider: saved[n.id].provider, model: saved[n.id].model }
+          for (const n of ((w.dsl && w.dsl.nodes) || [])) if (!n.mechanical && saved[n.id]) draft[n.id] = { provider: saved[n.id].provider, model: saved[n.id].model }
           setOvW(w); setOvDraft(draft); setOvSaved(ovNorm(ovResolvedOf(w, draft))); setOvConfirm(null); setOvId(w.id)
         }).catch((e) => setMsg(t('modelOverrideLoadFailed') + String(e)))
       }
@@ -4908,7 +4933,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         if (ovNorm(ovDraft) !== ovSaved) { setOvConfirm('close'); return }
         closeOv()
       }
-      const ovSet = (k, field, v) => setOvDraft((d) => ({ ...d, [k]: { ...(d[k] || {}), [field]: v } }))
+      const ovSet = (k, field, v) => setOvDraft((d) => ({ ...d, [k]: field === 'provider' ? { provider: v, model: '' } : { ...d[k], model: v } }))
       // 「还原本节点默认」（FEAT-101 V-7，原型 reset-node-model）＝删掉该节点的草稿项。
       // 不能写成「两列同时留空」：留空列的口径是「沿用该行当前默认」，节点有预设时会被
       // 解析回预设值，于是行仍算覆盖、保存反而把预设固化成了显式覆盖（还原不生效）。
@@ -4926,18 +4951,21 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         const models = (w && w.dsl && w.dsl.bindings && w.dsl.bindings.models && typeof w.dsl.bindings.models === 'object') ? w.dsl.bindings.models : {}
         const out = {}
         for (const n of ((w && w.dsl && w.dsl.nodes) || [])) {
+          if (n.mechanical) continue
           const d = (draft || {})[n.id]
           if (!d) continue
           const eff = (n.model && (n.model.provider || n.model.model)) ? n.model : (models[n.id] || null)
           const provider = String(d.provider || '').trim() || (eff ? String(eff.provider || '') : '')
-          const model = String(d.model || '').trim() || (eff ? String(eff.model || '') : '')
+          const model = String(d.model || '').trim() || (provider === eff?.provider ? String(eff.model || '') : '')
           if (provider && model) out[n.id] = { provider, model }
         }
         return out
       }
+      const ovResolved = ovResolvedOf(ovW, ovDraft)
+      const ovNeedsModel = Object.keys(ovDraft).some(id => id !== '$default' && ovDraft[id].provider && !ovResolved[id])
       const saveOv = () => {
-        if (!ovId || ovBusy) return
-        const overrides = ovResolvedOf(ovW, ovDraft)
+        if (!ovId || ovBusy || ovNeedsModel) return
+        const overrides = ovResolved
         if (!Object.keys(overrides).length) {
           // 各节点都已还原成默认、模板上却还留着已保存覆盖：保存即清空该模板的覆盖，
           // 走既有的 clear 通道（与「全部还原默认」同一路径，仍需一次确认）。
@@ -4992,7 +5020,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       }, [])
       React.useEffect(() => { refresh() }, [])
       React.useEffect(() => {
-        host.call('vwf.models').then(r => { if (r && r.providers) setProviders(r.providers) }).catch(() => {})
+        host.call('vwf.models').then(setModelCatalog).catch(() => {})
         refetchRoles()
       }, [refetchRoles])
       React.useEffect(() => {
@@ -5054,6 +5082,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           rate_limit: t('probeStatusRateLimit'), model_unavailable: t('probeStatusModelUnavailable'), permission_denied: t('probeStatusPermissionDenied'),
           provider_unreachable: t('probeStatusUnreachable'), timeout: t('probeStatusTimeout'), provider_error: t('probeStatusOther'),
           provider_not_configured: t('probeStatusProviderNotConfigured'), model_not_configured: t('probeStatusModelNotConfigured'),
+          isolation_unsupported: t('probeStatusIsolationUnsupported'),
           probe_internal_error: t('probeStatusInternalError'),
           probe_degraded: t('probeStatusDegraded'), unknown: t('probeStatusUnknown'),
         }
@@ -5119,6 +5148,10 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           // 二级节点（同列并行）进第三级缩进；一级节点（单列）进第二级
           const level = seq.indexOf('.') >= 0 ? 3 : 2
           const label = (seq ? seq + ' ' : '') + (n.label || n.id) + '（' + n.id + '）'
+          if (n.mechanical) {
+            rows.push({ level, tone: 'muted', text: '➖ ' + label + ' · ' + t('mechanicalNoModel') })
+            return
+          }
           const m = modelOf(n)
           const x = byNode.get(String(n.id)) || null
           if (!x) {
@@ -5181,25 +5214,22 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       // LOC-014 覆盖对话框行；FEAT-101 V-7：呈现与交互对齐原型 modelRow——
       // 每节点一块：节点名 + 「默认 / 覆盖」徽标同行，下行给出该节点预设（默认供应商 / 模型），
       // 再并排「供应商 / 模型」两个带标签的下拉，最后是「还原本节点默认」。
-      // 两列下拉的「沿用默认」各自带出本列实际值；无 providers 回退文本输入。
+      // 两列下拉的「沿用默认」各自带出本列实际值；旧路由只展示，不加入其他节点选项。
       const ovRows = () => {
         const models = (ovW && ovW.dsl && ovW.dsl.bindings && ovW.dsl.bindings.models && typeof ovW.dsl.bindings.models === 'object') ? ovW.dsl.bindings.models : {}
         const provList = (providers || []).map(p => p.id)
         const modelsOfProv = (pid) => (((providers || []).find(p => p.id === pid) || {}).models || [])
-        const resolved = ovResolvedOf(ovW, ovDraft)
-        return ((ovW && ovW.dsl && ovW.dsl.nodes) || []).map((n) => {
+        return ((ovW && ovW.dsl && ovW.dsl.nodes) || []).filter(n => !n.mechanical).map((n) => {
           const eff = (n.model && (n.model.provider || n.model.model)) ? n.model : (models[n.id] || null)
           const d = (ovDraft || {})[n.id] || {}
           const provKeep = t('modelOverrideKeepDefault') + '（' + (eff ? eff.provider : t('modelOverrideInherit')) + '）'
-          const modelKeep = t('modelOverrideKeepDefault') + '（' + (eff ? eff.model : t('modelOverrideInherit')) + '）'
-          const isOver = !!resolved[n.id]
           const curProv = String(d.provider || '').trim() || (eff ? String(eff.provider || '') : '')
-          const provCtl = provList.length
-            ? h(VwfSelect, { value: d.provider || '', options: [{ value: '', label: provKeep }].concat(provList.map(id => ({ value: id, label: id }))), onChange: (v) => ovSet(n.id, 'provider', v) })
-            : h('input', { className: monoInputClass, value: d.provider || '', placeholder: provKeep, onChange: (ev) => ovSet(n.id, 'provider', ev.target.value) })
-          const modelCtl = provList.length
-            ? h(VwfSelect, { value: d.model || '', options: [{ value: '', label: modelKeep }].concat(modelsOfProv(curProv).map(id => ({ value: id, label: id }))), onChange: (v) => ovSet(n.id, 'model', v) })
-            : h('input', { className: monoInputClass, value: d.model || '', placeholder: modelKeep, onChange: (ev) => ovSet(n.id, 'model', ev.target.value) })
+          const keepModel = !d.provider || curProv === eff?.provider
+          const modelKeep = keepModel ? t('modelOverrideKeepDefault') + '（' + (eff ? eff.model : t('modelOverrideInherit')) + '）' : t('selectModel')
+          const isOver = !!ovResolved[n.id]
+          const availableModels = modelsOfProv(curProv)
+          const provCtl = h(VwfSelect, { value: d.provider || '', disabled: !provList.length, options: [{ value: '', label: provKeep }].concat(modelChoices(provList, d.provider)), onChange: (v) => ovSet(n.id, 'provider', v) })
+          const modelCtl = h(VwfSelect, { value: d.model || '', disabled: !availableModels.length, options: [{ value: '', label: modelKeep }].concat(modelChoices(availableModels, d.model)), onChange: (v) => ovSet(n.id, 'model', v) })
           return h('div', { key: 'ov-row-' + n.id, className: 'vwf-model-row', 'data-vwf-model-node': n.id },
             h('div', { className: rowClass, style: { justifyContent: 'space-between', gap: 6 } },
               h('div', { className: 'vwf-list-name' }, (n.label || n.id) + '（' + n.id + '）'),
@@ -5209,11 +5239,12 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             ),
             // 该节点预设即「默认」，覆盖后仍以此行为准（原型：默认：<供应商> / <模型>）
             h('div', { className: 'vwf-muted-sm vwf-mono' }, t('modelOverrideDefaultLine') + '：' + (eff ? eff.provider + ' / ' + eff.model : t('modelOverrideInherit'))),
+            modelNotice(modelCatalog, curProv, d.model || (keepModel ? eff?.model : '')),
             h('div', { className: 'vwf-two-fields' },
               h(Field, { label: t('modelOverrideProvider') }, provCtl),
               h(Field, { label: t('modelOverrideModel') }, modelCtl)
             ),
-            h('button', { className: smallButtonClass, disabled: ovBusy || !isOver, onClick: () => ovClearRow(n.id) }, t('modelOverrideResetRow'))
+            h('button', { className: smallButtonClass, disabled: ovBusy || (!isOver && !d.provider), onClick: () => ovClearRow(n.id) }, t('modelOverrideResetRow'))
           )
         })
       }
@@ -5309,7 +5340,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           h('div', { className: 'vwf-editor-body' },
             h(Editor, {
               key: editId || 'new',
-              wf, providers, roles, saving, probing,
+               wf, modelCatalog, roles, saving, probing,
               currentId: editId,
               builtin: editingBuiltin,
               setWf: (next) => { setWf(next); setDirty(true) },
@@ -5354,7 +5385,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           h('div', { className: rowClass, style: { justifyContent: 'flex-end', gap: 8, padding: '8px 0' } },
             h('button', { className: smallButtonClass, disabled: ovBusy, onClick: () => setOvConfirm('clear') }, t('modelOverrideClear')),
             h('button', { className: smallButtonClass, disabled: ovBusy, onClick: requestCloseOv }, t('cancelAction')),
-            h('button', { className: 'vwf-btn sm primary', disabled: ovBusy, onClick: saveOv }, t('modelOverrideSave'))
+            h('button', { className: 'vwf-btn sm primary', disabled: ovBusy || ovNeedsModel, onClick: saveOv }, t('modelOverrideSave'))
           ),
           ovConfirm ? h('div', { className: 'vwf-confirm-mask', onClick: () => setOvConfirm(null) },
             h('div', { className: 'vwf-confirm', onClick: (ev) => ev.stopPropagation() },
@@ -5426,13 +5457,18 @@ function ingestEditorJson(raw) {
   const models = (raw.bindings && raw.bindings.models && typeof raw.bindings.models === 'object')
     ? raw.bindings.models : {}
   const hasBindings = Object.keys(models).length > 0
-  if (typeof raw.displayName !== 'string' && !hasBindings) return raw
   const displayName = typeof raw.displayName === 'string' ? raw.displayName : (raw.name || raw.id || '')
   const nodes = raw.nodes.map((n) => {
     if (!n || typeof n !== 'object') return n
+    if (n.mechanical) {
+      if (!Object.hasOwn(n, 'model')) return n
+      const { model: _deprecated, ...step } = n
+      return step
+    }
     if (n.model || !models[n.id]) return n
     return { ...n, model: models[n.id] }
   })
+  if (typeof raw.displayName !== 'string' && !hasBindings) return nodes.some((n, i) => n !== raw.nodes[i]) ? { ...raw, nodes } : raw
   const next = {
     id: raw.id,
     name: displayName,

@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { loadHost } from './helpers/load-host.mjs'
-import { REPO, DSH_HOME, USER_DIR, SKILL_ROOT, makeFs, makeSubprocess, sandboxPolicy } from './helpers/fake-services.mjs'
+import { REPO, DSH_HOME, USER_DIR, SKILL_ROOT, asModelOnlyLlm, makeFs, makeSubprocess, sandboxPolicy } from './helpers/fake-services.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const validatorCoreSrc = readFileSync(join(here, '..', '..', '..', 'scripts', 'validate-core.cjs'), 'utf8')
@@ -64,7 +64,7 @@ const OFFICIAL_BUILTIN = JSON.stringify({
 
 function makeLlm({ fail = {}, noStream = false, internalError = false } = {}) {
   const streams = []
-  const llm = {
+  const llm = asModelOnlyLlm({
     listProviders: () => {
       return ['vendor-http', 'compatible'].map((id) => ({ id }))
     },
@@ -93,7 +93,7 @@ function makeLlm({ fail = {}, noStream = false, internalError = false } = {}) {
         yield { type: 'finish', reason: { kind: 'stop' } }
       })()
     },
-  }
+  })
   llm._streams = streams
   return llm
 }
@@ -677,19 +677,19 @@ test('WFM-1331：实时模型 Probe 静态短路、全可用去重与强刷、�
     assert.ok(retried.results.every((x) => x.status === 'available'))
   }
 
-  // 4. 探针降级（probe_degraded）与探针内部错误（probe_internal_error）均如实上报
+  // 4. 隔离桥失败（noStream → MODEL_BRIDGE_FAILED）与探针内部错误（probe_internal_error / PROBE_INTERNAL_ERROR）均如实上报
   {
     const degradedEnv = setup({ llmOpts: { noStream: true } })
     const deg = await degradedEnv.invoke({ op: 'probe', dsl: blueprintSample(), force: true })
     assert.equal(deg.ok, false)
     assert.equal(deg.stage, 'probe')
-    assert.ok(deg.results.every((r) => r.status === 'probe_degraded' && r.code === 'PROBE_DEGRADED'), JSON.stringify(deg.results))
+    assert.ok(deg.results.every((r) => r.status === 'provider_error' && r.code === 'MODEL_BRIDGE_FAILED'), JSON.stringify(deg.results))
 
     const internalEnv = setup({ llmOpts: { internalError: true } })
     const ie = await internalEnv.invoke({ op: 'probe', dsl: blueprintSample(), force: true })
     assert.equal(ie.ok, false)
     assert.equal(ie.stage, 'probe')
-    assert.ok(ie.results.every((r) => r.status === 'probe_internal_error' && r.code === 'UNKNOWN'), JSON.stringify(ie.results))
+    assert.ok(ie.results.every((r) => r.status === 'probe_internal_error' && r.code === 'PROBE_INTERNAL_ERROR'), JSON.stringify(ie.results))
   }
 
   // 5. llm 服务不可用 → 返回 LLM_SERVICE_UNAVAILABLE 与受影响节点清单
