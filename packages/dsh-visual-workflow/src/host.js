@@ -196,8 +196,11 @@ return {
         return r.sha256
       }
       try {
-        if (old?.result?.route === 'PASS' && old.report_sha256) {
+        // 旧记录（无 base_branch 字段）不参与复用——base 未绑定无法证明资格
+        // 对本次执行基线有效，一律重新核验，不静默沿用。
+        if (old?.result?.route === 'PASS' && old.report_sha256 && typeof old.base_branch === 'string' && old.base_branch) {
           if (cwd !== old.cwd || binding.runDir !== old.run_dir) throw new Error('续跑产物绑定与资格签发时不一致')
+          if (baseBranch !== old.base_branch) throw new Error('资格签发基线为 ' + old.base_branch + '，本次执行基线为 ' + baseBranch + '；请重新核验资格或改回签发分支')
           await recordReport({ expected_sha256: old.report_sha256 })
           return { result: old.result }
         }
@@ -215,7 +218,7 @@ return {
           route: gate.route, blockers: gate.blockers, reasons: gate.reasons, report_sha256,
         })
         const result = { route: gate.route, summary: gate.summary, blockers: gate.blockers, baseline_version: gate.baseline_version }
-        rec.construction_preflight = { result, report_sha256, cwd, run_dir: binding.runDir }
+        rec.construction_preflight = { result, report_sha256, cwd, run_dir: binding.runDir, base_branch: baseBranch }
         requestLogicalPersist(rec.logical_run_id)
         return { result }
       } catch (error) {

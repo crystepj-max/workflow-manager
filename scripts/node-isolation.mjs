@@ -241,7 +241,8 @@ export function buildNodeExecutionProfile(ctx, options = {}) {
     : ''
   const tempRoot = resolveDarwinUserTempRoot()
   const tempException = toolchainExceptionRules(ctx, caps, normalizedReadRoots, normalizedWriteRoots, tempRoot)
-  const tempRead = tempException.allow || tempException.deny ? ' ' + buildTempSubpaths(tempRoot) : ''
+  const tempRead = tempException.tempRead ? ' ' + tempException.tempRead : ''
+  const cacheRead = tempException.cacheRead ? ' ' + tempException.cacheRead : ''
   const tempDeny = tempException.deny ? ' ' + tempException.deny : ''
 
   const rules = [
@@ -249,16 +250,16 @@ export function buildNodeExecutionProfile(ctx, options = {}) {
     '(deny default)',
     `(import ${sbplString(dyldSupport)})`,
     '(allow process-exec process-fork)',
-    `(allow file-read* (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/private/etc") (subpath "/dev") (subpath "/Library/Developer")${tempRead}${toolchainRead})`,
+    `(allow file-read* (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/private/etc") (subpath "/dev") (subpath "/Library/Developer")${tempRead}${cacheRead}${toolchainRead})`,
     ...normalizedReadRoots.map((root) => `(allow file-read* (subpath ${sbplString(root)}))`),
     ...normalizedReadFiles.map((file) => `(allow file-read* (literal ${sbplString(file)}))`),
     '(allow file-read-metadata)',
-    `(allow file-map-executable (subpath "/System") (subpath "/usr/lib") (subpath "/Library/Developer")${tempRead}${toolchainRead})`,
+    `(allow file-map-executable (subpath "/System") (subpath "/usr/lib") (subpath "/Library/Developer")${toolchainRead})`,
     ...normalizedExecutables.map((file) => `(allow file-read* file-map-executable (literal ${sbplString(file)}))`),
     '(allow sysctl-read)',
     '(allow signal (target self))',
     '(allow file-write* (literal "/dev/null"))',
-    ...(tempException.allow ? [`(allow file-write* (subpath ${sbplString(tempRoot)}))`] : []),
+    ...(tempException.tempWrite ? [`(allow file-write* ${tempException.tempWrite})`] : []),
     ...normalizedWriteRoots.map((root) => `(allow file-write* (subpath ${sbplString(root)}))`),
     ...(tempDeny ? [tempDeny.trim()] : []),
   ]
@@ -482,24 +483,34 @@ function buildTempSubpaths(tempRoot) {
 // 覆盖层/只读 extra root），以 deny 显式收窄（SBPL deny 优先于 allow）。
 function toolchainExceptionRules(ctx, caps, normalizedReadRoots, normalizedWriteRoots, tempRoot) {
   if (!tempRoot) return { allow: '', deny: '' }
+  // 例外路径与节点授权矩阵的同一套核对：
+  //  - 写面收窄到用户 temp 的功能子目录 T/（工具缓存、mkdtemp 临时文件）；
+  //    xcrun/git 的缓存目录 C/ 只读（缓存失效仅性能损失，不越权）。
+  //  - 同树内「不在本节点写根覆盖下」的只读区（候选/证据/覆盖层/只读 extra
+  //    root，以及同树内其他进程/节点的临时数据目录不可枚举，靠 deny 兜底
+  //    已知区）逐区 deny file-write*，deny 优先于 allow。
+  const writeTempDir = tempRoot + '/T'
+  const cacheTempDir = tempRoot + '/C'
+  const coveredByWriteRoots = (zone) => normalizedWriteRoots.some((w) => isUnder(zone, w))
   const readOnlyZones = []
   const zoneOf = (zonePath, writable) => {
     if (!zonePath) return
     const real = existsSync(zonePath) ? realpathSync(zonePath) : resolve(zonePath)
-    if (isUnder(real, tempRoot) && writable !== true) readOnlyZones.push(real)
+    if (!isUnder(real, tempRoot)) return
+    if (writable === true || coveredByWriteRoots(real)) return // 本节点合法写根，不得 deny
+    readOnlyZones.push(real)
   }
   zoneOf(ctx.candidate_path, caps.candidate?.write || caps.source?.write)
   zoneOf(ctx.evidence_path, caps.evidence?.write)
   zoneOf(ctx.test_overlay_path, caps.test_overlay?.write)
   zoneOf(ctx.artifact_input_path, false)
-  for (const root of normalizedReadRoots) if (isUnder(root, tempRoot)) readOnlyZones.push(root)
-  // macOS 上 /var 是 /private/var 的别名：getconf 返回 /var 形态，动态根已
-  // realpath 成 /private 形态——两个前缀指向同一目录，须一并放行/收窄。
-  const tempRules = buildTempSubpaths(tempRoot)
-  // 即使写区覆盖了 temp 子树（covered），同树内的只读区仍需 deny 收窄——
-  // allow 的 subpath 会连带放行整个子树，deny 优先保证只读区不可写。
+  for (const root of normalizedReadRoots) zoneOf(root, coveredByWriteRoots(root))
+  // 别名对（/var ↔ /private/var）用于读面；写面只挂 T/ 子目录（含别名）。
+  const tempRead = buildTempSubpaths(tempRoot)
+  const tempWrite = buildTempSubpaths(writeTempDir)
+  const cacheRead = buildTempSubpaths(cacheTempDir)
   const deny = [...new Set(readOnlyZones)].map((zone) => `(deny file-write* (subpath ${sbplString(zone)}))`).join(' ')
-  return { allow: tempRules, deny }
+  return { tempRead, cacheRead, tempWrite, deny }
 }
 
 // 受信宿主解析一个可执行文件的 Homebrew dyld 依赖闭包（otool -L 递归）。
