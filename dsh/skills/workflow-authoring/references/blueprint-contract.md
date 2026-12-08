@@ -71,8 +71,11 @@
 
 需要流程暂停并交由人工选择下一步时，将边目标指向保留节点 `"$human-decision"`：
 
-- 节点 → `$human-decision`：如 `{ "from": "review", "to": "$human-decision", "outcome": "CONFIRM" }`。
-- `$human-decision` 出边使用 `result` 路由（或按运行期标准决策结果如 `USER_ACCEPTED` / `STOP` / `ADD_BUDGET`）。
+- **业务结果边模式（推荐）**：当节点经 `outcome` 边进入 `$human-decision` 时，`$human-decision` **必须至少有一条 `outcome` 出边**，且不得与 `result` 字段混用：
+  - 入边：`{ "from": "review", "to": "$human-decision", "outcome": "CONFIRM" }`
+  - 出边：`{ "from": "$human-decision", "to": "$end", "outcome": "CONFIRM_PROCEED" }` 或 `{ "from": "$human-decision", "to": "dev", "outcome": "REWORK", "countRound": true }`
+- **旧式 `success` 边模式**：当节点经 `on: "success"` 进入 `$human-decision` 时，出边写 `{ "from": "$human-decision", "to": "$end", "on": "success", "result": "SHIP" }`（`result` 须为 `SCREAMING_SNAKE` 业务名，不得与 `outcome` 同边混用）。
+- **控制类 Result 禁作蓝图出边**：`USER_ACCEPTED`、`ADD_BUDGET`、`STOP` 由运行期框架解释（仅可在顶层 `humanDecision.maxRoundsReachedOptions` 中配置），**禁止**用作 `$human-decision` 出边的 `outcome` 或 `result` 值。
 - **禁忌**：使用 `$human-decision` 的蓝图禁止同时使用 `manualCheck: true` 或顶层/节点 `approved` 字段。
 
 ---
@@ -194,8 +197,8 @@
 - **全局生效与引用保护**：`update_role` 仅改正文按 `id` 全局生效；重命名或 `remove_role` 均会结合 `draftDsl` 全量统计引用，存在任何引用即被宿主拒绝。
 
 ### 内置模板模型覆盖映射（`save_model_override`）
-- 仅限官方内置模板（`builtin: true`）；映射键为具体节点 `id` 或兜底键 `"$default"`，值为 `{ "provider": "<provider>", "model": "<model>" }`。
-- 非法空对象会被拒绝；恢复默认必须调用 `clear_model_override({ id })`。
+- 仅限官方内置模板（`builtin: true`）；`save_model_override` 提交的是**完整覆盖映射**（整份覆盖，非增量 patch；保留既有节点覆盖须先用 `get_model_override` 读取合并）。
+- 映射键仅允许该内置模板中真实存在的节点 `id` 或兜底键 `"$default"`，值为 `{ "provider": "<provider>", "model": "<model>" }`；未知节点键、缺字段或空对象均会被宿主拒绝；恢复默认必须调用 `clear_model_override({ id })`。
 
 ### 实时模型连通性探针（`probe`）
 - 入参：`{ dsl, force?: boolean }`（`force: true` 跳过 5 秒短时缓存强刷）。

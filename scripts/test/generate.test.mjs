@@ -638,3 +638,130 @@ test('S4 捆绑角色：profile 含路径穿越被拒绝（Codex 第四轮 P1）
   const out = collectBuiltinRoles(traversal, dir)
   assert.deepEqual([...out.keys()], ['roles/dev.md'], '仅安全标识被捆绑')
 })
+
+test('PR#393 A1：writeUserSkill 换入重命名失败时恢复旧受管技能且零残留', () => {
+  const tmp = makeTmp()
+  try {
+    const first = writeUserSkill(bp, tmp, realIo)
+    assert.equal(first.ok, true, first.error)
+    const sentinel = path.join(first.dir, 'SKILL.md')
+    const prevSkillMd = readFileSync(sentinel, 'utf8')
+
+    let renameCount = 0
+    const failingRenameIo = {
+      ...realIo,
+      lstatSync: (p) => fs.lstatSync(p),
+      renameSync: (from, to) => {
+        renameCount++
+        if (renameCount === 2) throw new Error('模拟换入失败 EIO')
+        return fs.renameSync(from, to)
+      },
+    }
+    const updatedBp = { ...bp, displayName: '更新失败版' }
+    const r = writeUserSkill(updatedBp, tmp, failingRenameIo)
+    assert.equal(r.ok, false)
+    assert.equal(readFileSync(sentinel, 'utf8'), prevSkillMd, '换入失败时旧受管技能必须完整恢复')
+    const kids = fs.readdirSync(tmp)
+    assert.deepEqual(kids, [bp.id], '不得残留 .tmp- 或 .bak- 目录')
+  } finally { rmTmp(tmp) }
+})
+
+test('PR#393 A2：writeUserSkill 与 CLI remove-user 归属守卫拒绝覆盖或误删独立技能与软链', () => {
+  const tmp = makeTmp()
+  try {
+    const genCli = path.join(here, '..', 'generate.mjs')
+    // 1. 独立技能目录（无 meta.json）
+    const foreignDir = path.join(tmp, bp.id)
+    fs.mkdirSync(foreignDir, { recursive: true })
+    fs.writeFileSync(path.join(foreignDir, 'SKILL.md'), '# 独立技能\n')
+    const r1 = writeUserSkill(bp, tmp, realIo)
+    assert.equal(r1.ok, false)
+    assert.equal(r1.code, 'SKILL_CONFLICT')
+    assert.equal(readFileSync(path.join(foreignDir, 'SKILL.md'), 'utf8'), '# 独立技能\n')
+
+    const rmForeign = JSON.parse(execFileSync(process.execPath, [genCli, 'remove-user', foreignDir, bp.id], { encoding: 'utf8' }))
+    assert.equal(rmForeign.removed, false)
+    assert.equal(rmForeign.reason, 'foreign')
+    assert.ok(fs.existsSync(path.join(foreignDir, 'SKILL.md')), 'remove-user 不得误删独立技能')
+    rmSync(foreignDir, { recursive: true, force: true })
+
+    // 2. 符号链接技能
+    const linkTarget = path.join(tmp, '_real-foreign')
+    fs.mkdirSync(linkTarget, { recursive: true })
+    fs.writeFileSync(path.join(linkTarget, 'SKILL.md'), '# 外部目标\n')
+    fs.symlinkSync(linkTarget, foreignDir)
+    const r2 = writeUserSkill(bp, tmp, realIo)
+    assert.equal(r2.ok, false)
+    assert.equal(r2.code, 'SKILL_CONFLICT')
+    const rmLink = JSON.parse(execFileSync(process.execPath, [genCli, 'remove-user', foreignDir, bp.id], { encoding: 'utf8' }))
+    assert.equal(rmLink.removed, false)
+    assert.equal(rmLink.reason, 'foreign')
+    assert.ok(fs.lstatSync(foreignDir).isSymbolicLink(), 'remove-user 不得删软链')
+    fs.unlinkSync(foreignDir)
+
+    // 3. 正常受管技能创建 → --new 撞名拒绝 → 更新放行 → remove-user 正常清理
+    const okNew = writeUserSkill(bp, tmp, realIo, undefined, { isNew: true })
+    assert.equal(okNew.ok, true, okNew.error)
+    const meta = JSON.parse(readFileSync(path.join(okNew.dir, 'meta.json'), 'utf8'))
+    assert.equal(meta.managedBy, 'dsh-visual-workflow')
+    assert.equal(meta.templateId, bp.id)
+    const rejectSecondNew = writeUserSkill(bp, tmp, realIo, undefined, { isNew: true })
+    assert.equal(rejectSecondNew.ok, false)
+    assert.equal(rejectSecondNew.code, 'SKILL_CONFLICT')
+    const rmManaged = JSON.parse(execFileSync(process.execPath, [genCli, 'remove-user', okNew.dir, bp.id], { encoding: 'utf8' }))
+    assert.equal(rmManaged.removed, true)
+    assert.equal(fs.existsSync(okNew.dir), false)
+  } finally { rmTmp(tmp) }
+})
+
+test('PR#393 A5：真实 CLI generate.mjs user 打包并内联独立项目的自定义角色，同时内置角色坚持权威快照', () => {
+  const tmp = makeTmp()
+  try {
+    const projectRoles = path.join(tmp, 'proj', 'dsh', 'roles')
+    const skillOut = path.join(tmp, 'skills')
+    fs.mkdirSync(projectRoles, { recursive: true })
+    fs.mkdirSync(skillOut, { recursive: true })
+    const customBody = '# 项目安全审计员\n\n仅审查独立项目自定义安全边界。\n'
+    fs.writeFileSync(path.join(projectRoles, 'proj-sec.md'), customBody, 'utf8')
+    fs.writeFileSync(path.join(projectRoles, 'dev.md'), '# 伪造的内置开发角色\n', 'utf8')
+
+    const customBp = {
+      id: 'proj-sec-flow',
+      displayName: '项目安全流程',
+      entry: 'dev',
+      control: { maxRounds: 3 },
+      bindings: {
+        models: {
+          dev: { provider: 'deepseek-official', model: 'deepseek-flash' },
+          audit: { provider: 'deepseek-official', model: 'deepseek-v4-pro' },
+        },
+      },
+      nodes: [
+        { id: 'dev', profile: 'dev', label: '开发', goal: '实现变更' },
+        { id: 'audit', profile: 'proj-sec', label: '安全审计', goal: '审计变更' },
+      ],
+      edges: [
+        { from: 'dev', to: 'audit', on: 'success' },
+        { from: 'dev', to: '$end', on: 'failure' },
+        { from: 'audit', to: '$end', on: 'success' },
+        { from: 'audit', to: 'dev', on: 'failure' },
+      ],
+    }
+    const bpFile = path.join(tmp, 'proj-sec-flow.json')
+    fs.writeFileSync(bpFile, JSON.stringify(customBp, null, 2), 'utf8')
+
+    const genCli = path.join(here, '..', 'generate.mjs')
+    execFileSync(process.execPath, [genCli, 'user', bpFile, skillOut, '--custom-roles-dir', projectRoles, '--new'], { encoding: 'utf8' })
+
+    const outDir = path.join(skillOut, 'proj-sec-flow')
+    const bundledCustom = readFileSync(path.join(outDir, 'roles', 'proj-sec.md'), 'utf8')
+    assert.equal(bundledCustom, customBody, '独立项目的自定义角色必须打包进 roles/proj-sec.md')
+    const script = readFileSync(path.join(outDir, 'script.mjs'), 'utf8')
+    assert.ok(script.includes(JSON.stringify(customBody)), '独立项目的自定义角色正文必须内联进 script.mjs ROLE_DEFS')
+
+    const bundledDev = readFileSync(path.join(outDir, 'roles', 'dev.md'), 'utf8')
+    const officialDev = readFileSync(path.join(here, '..', '..', 'dsh', 'roles', 'dev.md'), 'utf8')
+    assert.equal(bundledDev, officialDev, '内置角色必须坚持插件权威快照，不得被项目同名文件覆盖')
+    assert.ok(!script.includes('伪造的内置开发角色'), 'script.mjs 不得内联伪造的内置角色')
+  } finally { rmTmp(tmp) }
+})

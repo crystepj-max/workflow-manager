@@ -285,7 +285,7 @@ test('remove：用户模板可删（蓝图+skill 同步删）；生成物内置/
   assert.ok(!fs._files.has(USER_DIR + '/t1.json'), '蓝图已删')
   const rmCalls = sub._calls.filter(c => c.join(' ').includes('rmSync')).map(c => c.join(' '))
   assert.ok(rmCalls.some(s => s.includes(USER_DIR + '/t1.json')), '蓝图 rm 调用')
-  assert.ok(rmCalls.some(s => s.includes(SKILL_ROOT + '/t1')), 'skill 目录 rm 调用')
+  assert.ok(sub._calls.some(c => c.join(' ').includes('generate.mjs') && c.join(' ').includes('remove-user') && c.join(' ').includes(SKILL_ROOT + '/t1')), 'skill 目录经归属校验 remove-user 清理')
   // 所有子进程 spawn 必须移除宿主注入的 NODE_OPTIONS（WorkBuddy safe-delete 钩子拦截 rmSync）
   const rmSpecs = sub._specs.filter(s => s.argv.join(' ').includes('rmSync'))
   assert.ok(rmSpecs.length >= 1, 'rmSync spawn 调用存在')
@@ -1159,7 +1159,7 @@ test('角色库 三审修复：可选根确认不存在（ENOENT）→ 跳过继
   assert.equal(u.ok, true, '可选根 ENOENT 不阻断 usage')
   assert.equal(u.count, 1, '跳过缺失根后仍统计到引用')
   fs.listDir = origList
-  // 草稿移除全部引用 → 持久化引用被草稿状态取代（不再误阻止删除/重命名）
+  // A4：草稿移除全部引用但未保存 → 落盘模板仍在引用该角色，持久化引用必须保留，不得解除删除/重命名保护
   const draftNoRef = {
     id: 'wf-a', name: 'A', entry: 'n1', control: { maxRounds: 3 },
     nodes: [{ id: 'n1', profile: 'dev', label: 'N1', goal: 'g' }],
@@ -1167,7 +1167,9 @@ test('角色库 三审修复：可选根确认不存在（ENOENT）→ 跳过继
   }
   const u2 = await call(handlers, 'vwf.roles.usage', { id: '需求分析师', draftDsl: draftNoRef })
   assert.equal(u2.ok, true)
-  assert.equal(u2.count, 0, '草稿移除引用后不再计入（待保存状态以草稿为准）')
+  assert.equal(u2.count, 1, '未保存草稿移除引用时，落盘模板引用仍须保留')
+  assert.equal(u2.refs[0].workflowId, 'wf-a')
+  assert.equal(u2.refs[0].draft, undefined)
 })
 
 test('角色库 三审修复：roleDir resolve 瞬时失败按 error fail-closed（ENOENT 才归 missing）', async () => {

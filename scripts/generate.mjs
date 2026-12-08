@@ -280,13 +280,23 @@ export function compileBlueprint(bp, opts = {}) {
   // 上限（host.js:137），JSON.parse 前被截断/拒绝，vwf.script / wf_run 临时图崩溃。
   const referencedProfiles = new Set((bp.nodes || []).map((n) => n && n.profile).filter(Boolean))
   // 角色源目录：opts.rolesDir 可注入（测试用），内置与自定义角色共用同一目录口径。
-  const rolesDir = opts.rolesDir || DEFAULT_ROLES_DIR;
-  const allDefs = opts.builtinRoleDefs || loadBuiltinRoleDefs(builtinRoleIds, rolesDir);
+  // A5：普通项目就地创建的自定义角色位于会话项目 dsh/roles/（customRolesDir），
+  // 与插件权威内置快照（builtinRolesDir / DEFAULT_ROLES_DIR）分离解析，互不覆盖。
+  const builtinRolesDir = opts.builtinRolesDir || opts.rolesDir || DEFAULT_ROLES_DIR;
+  const customRolesDirs = Array.isArray(opts.customRolesDirs) && opts.customRolesDirs.length
+    ? opts.customRolesDirs.filter(Boolean)
+    : [opts.customRolesDir || opts.rolesDir || DEFAULT_ROLES_DIR];
+  const allDefs = opts.builtinRoleDefs || loadBuiltinRoleDefs(builtinRoleIds, builtinRolesDir);
   const builtinRoleDefs = {};
   for (const id of Object.keys(allDefs)) if (referencedProfiles.has(id)) builtinRoleDefs[id] = allDefs[id];
   // FIX-226（决策 3=A）：自定义角色正文与内置角色同源同机制一并内联——运行期不再读工作区
   // 文件，等待期间改 dsh/roles/<id>.md 对已存在的运行不再生效。读不到/超尺寸闸门时降级。
-  const customRoleDefs = loadReferencedCustomRoleDefs(referencedProfiles, builtinRoleIds, rolesDir);
+  const customRoleDefs = {};
+  for (const dir of [...customRolesDirs, builtinRolesDir]) {
+    if (!dir) continue;
+    const found = loadReferencedCustomRoleDefs(referencedProfiles, builtinRoleIds, dir);
+    for (const id of Object.keys(found)) if (!(id in customRoleDefs)) customRoleDefs[id] = found[id];
+  }
   const inlineRoleDefs = Object.assign({}, builtinRoleDefs, customRoleDefs);
 
   const lines = [
@@ -1923,12 +1933,13 @@ export function generateAll(templatesDir) {
 }
 
 // ---------- 用户模板 → 自包含 skill 三件套（T-03 save 即闭环；vwf.save 经 CLI 调用） ----------
-export function generateUserSkill(bp) {
-  const dsh = compileBlueprint(bp);
+export function generateUserSkill(bp, opts = {}) {
+  const dsh = compileBlueprint(bp, opts);
+  const meta = Object.assign({}, buildMeta(bp), { managedBy: 'dsh-visual-workflow', templateId: bp.id });
   return new Map([
     ['SKILL.md', skillWrap(bp)],
     ['script.mjs', dsh.script],
-    ['meta.json', JSON.stringify(buildMeta(bp), null, 2) + '\n'],
+    ['meta.json', JSON.stringify(meta, null, 2) + '\n'],
   ]);
 }
 
@@ -1949,42 +1960,114 @@ export function collectBuiltinRoles(bp, rolesDir = DEFAULT_ROLES_DIR, io = fs) {
   return collectReferencedRoleFiles(bp, rolesDir, io)
 }
 
+// ---------- 技能目录归属校验（A2：防止保存/删除覆盖或误删独立技能） ----------
+// 返回 'missing'（目标不存在）| 'managed'（确由当前工作流模板生成）| 'foreign'（独立技能/软链/其他文件）
+export function inspectSkillOwnership(dir, id, io = fs) {
+  const statFn = typeof io.lstatSync === 'function' ? io.lstatSync : io.statSync;
+  let st = null;
+  try { st = statFn(dir); } catch (e) { return 'missing'; }
+  if (!st || (typeof st.isSymbolicLink === 'function' && st.isSymbolicLink()) || !st.isDirectory()) return 'foreign';
+  for (const rel of ['SKILL.md', 'script.mjs', 'meta.json']) {
+    let fst = null;
+    try { fst = statFn(path.join(dir, rel)); } catch (e) { return 'foreign'; }
+    if (!fst || (typeof fst.isSymbolicLink === 'function' && fst.isSymbolicLink()) || !fst.isFile()) return 'foreign';
+  }
+  try {
+    const meta = JSON.parse(io.readFileSync(path.join(dir, 'meta.json'), 'utf8'));
+    if (!meta || typeof meta !== 'object') return 'foreign';
+    if (meta.managedBy !== undefined) {
+      return (meta.managedBy === 'dsh-visual-workflow' && (meta.templateId === id || meta.name === 'vwf-' + id)) ? 'managed' : 'foreign';
+    }
+    // 兼容历史版本生成的用户工作流技能（无 managedBy 字段但带 vwf-<id> meta + phases）
+    return (meta.name === 'vwf-' + id && Array.isArray(meta.phases)) ? 'managed' : 'foreign';
+  } catch (e) {
+    return 'foreign';
+  }
+}
+
+function collectUserSkillRoles(bp, builtinRolesDir, customRolesDirs, io) {
+  const dirs = (Array.isArray(customRolesDirs) ? customRolesDirs : [customRolesDirs]).filter((d) => d && d !== builtinRolesDir);
+  if (!dirs.length) {
+    return collectBuiltinRoles(bp, builtinRolesDir, io);
+  }
+  const out = new Map();
+  const builtinSet = new Set(builtinRoleIdsCached());
+  const profiles = new Set((bp && Array.isArray(bp.nodes) ? bp.nodes : []).map((n) => n && n.profile).filter(Boolean));
+  for (const profile of profiles) {
+    let content = null;
+    if (builtinSet.has(profile)) {
+      content = readRoleFileSafe(builtinRolesDir, profile, io);
+    } else {
+      for (const dir of dirs) {
+        content = readRoleFileSafe(dir, profile, io);
+        if (content != null) break;
+      }
+      if (content == null) content = readRoleFileSafe(builtinRolesDir, profile, io);
+    }
+    if (content != null) out.set('roles/' + profile + '.md', content);
+  }
+  return out;
+}
+
 // ---------- 用户 skill 原子写盘（候选四 T-IMP-14） ----------
 // 失败零残留：先写暂存目录 → 原子换入（同父目录 rename）→ 任一步失败清理暂存并报错。
-// 更新场景：旧版本目录在换入前整体移除——失败时旧版本不受影响（换入未发生）。
+// 更新场景（A1）：先将旧受管目录改名备份，再换入新目录；换入失败立刻恢复旧目录，绝不丢旧技能。
+// 归属守卫（A2）：目标目录已存在且不是当前工作流生成的受管技能（如独立技能）时明确拒绝。
 // io 可注入（测试用）；删除用 unlink/rmdir（避免宿主 NODE_OPTIONS safe-delete 钩子）。
 // rolesDir 可注入（测试用）：默认 <repo>/dsh/roles/，save 闭环时捆绑蓝图引用的内置角色定义
 // （issue-81：Codex PR#124 第三轮 P1，评论 3889725489——产品工作区无 dsh/roles/ 时
 // 自定义工作流仍可运行）。
-export function writeUserSkill(bp, skillDir, io = fs, rolesDir = DEFAULT_ROLES_DIR) {
+export function writeUserSkill(bp, skillDir, io = fs, rolesDir = DEFAULT_ROLES_DIR, opts = {}) {
   const finalDir = path.join(path.resolve(skillDir), bp.id);
   const stage = finalDir + '.tmp-' + process.pid + '-' + Date.now();
+  const backup = finalDir + '.bak-' + process.pid + '-' + Date.now();
+  const customRolesDirs = Array.isArray(opts && opts.customRolesDirs)
+    ? opts.customRolesDirs.filter(Boolean)
+    : (opts && opts.customRolesDir ? [opts.customRolesDir] : []);
+  const ownership = inspectSkillOwnership(finalDir, bp.id, io);
+  if (ownership === 'foreign') {
+    return { ok: false, code: 'SKILL_CONFLICT', error: '目标技能目录已存在且不是当前工作流生成的受管技能（疑似独立技能），已拒绝覆盖：' + bp.id };
+  }
+  if (opts && opts.isNew === true && ownership !== 'missing') {
+    return { ok: false, code: 'SKILL_CONFLICT', error: '新建工作流与已有技能目录撞名，已拒绝覆盖：' + bp.id };
+  }
   const removeTree = (dir) => {
+    const stFn = typeof io.lstatSync === 'function' ? io.lstatSync : io.statSync;
     let entries = [];
     try { entries = io.readdirSync(dir); } catch (e) { return; }
     for (const f of entries) {
       const p = path.join(dir, f);
       let st = null;
-      try { st = io.statSync(p); } catch (e) { continue; }
-      if (st.isDirectory()) removeTree(p);
+      try { st = stFn(p); } catch (e) { continue; }
+      if (st && !(typeof st.isSymbolicLink === 'function' && st.isSymbolicLink()) && st.isDirectory()) removeTree(p);
       else { try { io.unlinkSync(p); } catch (e) {} }
     }
     try { io.rmdirSync(dir); } catch (e) {}
   };
+  let movedOld = false;
   try {
     io.mkdirSync(stage, { recursive: true });
-    const base = generateUserSkill(bp)
-    // issue-81：捆绑蓝图引用的内置角色定义（产品工作区无 dsh/roles/ 时自定义工作流可运行）
-    for (const [rel, content] of collectBuiltinRoles(bp, rolesDir, io)) base.set(rel, content)
+    const compileOpts = customRolesDirs.length ? { builtinRolesDir: rolesDir, customRolesDirs } : { rolesDir };
+    const base = generateUserSkill(bp, compileOpts);
+    // issue-81 & A5：捆绑蓝图引用的内置（权威快照）与会话项目自定义角色定义
+    for (const [rel, content] of collectUserSkillRoles(bp, rolesDir, customRolesDirs, io)) base.set(rel, content);
     for (const [rel, content] of base) {
       const p = path.join(stage, rel)
       io.mkdirSync(path.dirname(p), { recursive: true })
       io.writeFileSync(p, content)
     }
-    removeTree(finalDir);            // 原子换入前半：移除旧版
+    if (ownership === 'managed') {
+      io.renameSync(finalDir, backup);
+      movedOld = true;
+    }
     io.renameSync(stage, finalDir);  // 同父目录 rename = 原子换入
+    movedOld = false;
+    if (ownership === 'managed') removeTree(backup);
     return { ok: true, dir: finalDir };
   } catch (e) {
+    if (movedOld) {
+      try { io.renameSync(backup, finalDir); } catch (e2) {}
+    }
     removeTree(stage);               // 失败零残留：清理暂存与已写文件
     return { ok: false, error: String((e && e.message) || e) };
   }
@@ -2045,12 +2128,21 @@ function writeAll(files, outDir) {
 }
 
 function main() {
-  // 子命令 user：node scripts/generate.mjs user <蓝图json路径> <skill输出目录>
+  // 子命令 user：node scripts/generate.mjs user <蓝图json路径> <skill输出目录> [--custom-roles-dir <dir>] [--new]
   //   —— vwf.save 落盘后同步生成自包含 skill 三件套（T-03 save 即闭环）
   if (process.argv[2] === 'user') {
-    const [bpPath, skillDir] = process.argv.slice(3);
+    const rest = process.argv.slice(3);
+    const pos = [];
+    const customRolesDirs = [];
+    let isNew = false;
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--custom-roles-dir' && rest[i + 1]) { customRolesDirs.push(path.resolve(rest[++i])); continue; }
+      if (rest[i] === '--new') { isNew = true; continue; }
+      pos.push(rest[i]);
+    }
+    const [bpPath, skillDir] = pos;
     if (!bpPath || !skillDir) {
-      console.error('用法：node scripts/generate.mjs user <蓝图json路径> <skill输出目录>');
+      console.error('用法：node scripts/generate.mjs user <蓝图json路径> <skill输出目录> [--custom-roles-dir <dir>] [--new]');
       process.exit(1);
     }
     const bp = JSON.parse(fs.readFileSync(path.resolve(bpPath), 'utf8'));
@@ -2060,14 +2152,39 @@ function main() {
       if (v.warnings.length) console.error('⚠️ ' + v.warnings.join('；'));
       process.exit(1);
     }
-    // 原子写盘（候选四 T-IMP-14）：暂存 + 换入，失败零残留
-    const r = writeUserSkill(bp, skillDir);
+    // 原子写盘（候选四 T-IMP-14 + A1/A2/A5）：归属守卫 + 暂存 + 备份换入，失败保留旧技能
+    const r = writeUserSkill(bp, skillDir, fs, DEFAULT_ROLES_DIR, { customRolesDirs, isNew });
     if (!r.ok) {
       console.error('❌ 用户 skill 生成失败（已清理，无残留）：' + r.error);
       process.exit(1);
     }
     console.log('✅ 用户 skill 已生成：' + r.dir);
     if (v.warnings.length) console.log('⚠️ ' + v.warnings.join('；'));
+    return;
+  }
+
+  // 子命令 remove-user：node scripts/generate.mjs remove-user <skill目录路径> <模板id>
+  //   —— A2：仅删除确由该工作流模板生成的受管技能目录，绝不误删同名独立技能或符号链接
+  if (process.argv[2] === 'remove-user') {
+    const [targetDir, id] = process.argv.slice(3);
+    if (!targetDir || !id) {
+      console.error('用法：node scripts/generate.mjs remove-user <skill目录路径> <模板id>');
+      process.exit(1);
+    }
+    const dir = path.resolve(targetDir);
+    if (path.basename(dir) !== id) {
+      console.error('❌ 技能目录名与模板 id 不一致：' + dir + ' vs ' + id);
+      process.exit(1);
+    }
+    const ownership = inspectSkillOwnership(dir, id, fs);
+    if (ownership === 'managed') {
+      fs.rmSync(dir, { recursive: true, force: true });
+      console.log(JSON.stringify({ ok: true, removed: true, dir }));
+    } else if (ownership === 'missing') {
+      console.log(JSON.stringify({ ok: true, removed: false, reason: 'missing', dir }));
+    } else {
+      console.log(JSON.stringify({ ok: true, removed: false, reason: 'foreign', dir }));
+    }
     return;
   }
 
@@ -2078,8 +2195,16 @@ function main() {
   //   经 CLI 取译文。宿主先做 DSL 校验（validateDsl），此处不重复校验（保持行为对齐）。
   //   stdout 输出 JSON：{ ok:true, script, meta } 或 { ok:false, error }。
   if (process.argv[2] === 'compile') {
-    const inline = process.argv[3] === '--inline';
-    const src = inline ? process.argv[4] : process.argv[3];
+    const rest = process.argv.slice(3);
+    let inline = false;
+    const customRolesDirs = [];
+    const pos = [];
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--inline') { inline = true; continue; }
+      if (rest[i] === '--custom-roles-dir' && rest[i + 1]) { customRolesDirs.push(path.resolve(rest[++i])); continue; }
+      pos.push(rest[i]);
+    }
+    const src = pos[0];
     if (!src) {
       console.error('用法：node scripts/generate.mjs compile <蓝图json路径> | compile --inline \'<蓝图json>\'');
       process.exit(1);
@@ -2092,7 +2217,7 @@ function main() {
       process.exit(1);
     }
     try {
-      const { script, roles } = compileBlueprint(bp);
+      const { script, roles } = compileBlueprint(bp, customRolesDirs.length ? { customRolesDirs } : {});
       // FIX-226：随译文返回角色元信息（身份/内联与否/内容摘要），宿主据此写 Rev1 快照
       // 并在降级时留控制事件。
       console.log(JSON.stringify({ ok: true, script, meta: buildMeta(bp), roles }));

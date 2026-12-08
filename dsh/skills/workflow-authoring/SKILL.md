@@ -37,7 +37,7 @@ description: "对话式工作流与角色构建入口：通过自然对话在 DS
 | `save_workflow` | `dsl`, `currentId?` | 权威校验 + 原子落盘模板 JSON + 生成 `~/.dsh/skills/<id>/`（任一步失败自动回滚） |
 | `remove_workflow` | `id` | 删除指定**自定义**模板 JSON 与对应 Skill 目录（内置模板硬拒绝） |
 | `get_model_override` | `id` | 读取指定官方内置模板当前的模型覆盖配置（节点级与 `$default`） |
-| `save_model_override` | `id`, `overrides` | 为正式内置模板保存非空模型覆盖映射（仅限内置模板；空覆盖拒绝并引导改用清除） |
+| `save_model_override` | `id`, `overrides` | 为正式内置模板保存**完整**非空模型覆盖映射（整份替换，仅限该模板真实节点 ID 或 `"$default"`；空覆盖拒绝并引导改用清除） |
 | `clear_model_override` | `id` | 清除指定内置模板的模型覆盖，恢复内置默认模型绑定 |
 | `probe` | `dsl`, `force?` | 先静态校验（失败返回 `stage: "static"` 不发网络探测）；通过后对去重 `provider/model` 发起最小真实探针（`force: true` 跳过短时缓存强刷） |
 
@@ -213,7 +213,8 @@ description: "对话式工作流与角色构建入口：通过自然对话在 DS
      - 若 `builtin: true`（官方内置模板）：并行调用 `vwf_author({ op: "get_model_override", id })` 与 `vwf_author({ op: "models" })`。
 2. **查看当前覆盖**：向用户清晰列出该内置模板各节点的当前生效模型、哪些节点来自覆盖层（节点级或 `$default`），以及当前 DSH 真实可用模型列表。
 3. **保存模型覆盖**：
-   - 与用户确认要覆盖的节点映射（如 `{ "diagnose": { "provider": "...", "model": "..." } }` 或 `{ "$default": { "provider": "...", "model": "..." } }`）；若涉及 `dev` 与 `review` 节点，提醒核对异源组合要求。
+   - `save_model_override` 提交的是**完整覆盖映射**（整份替换而非局部增量合并）：若需在既有覆盖上增改单个节点，先用 `get_model_override` 读取现有映射合并后再提交；映射键只允许该内置模板真实存在的节点 ID 或 `"$default"`（未知节点键会被宿主拒绝）。
+   - 与用户确认最终完整的覆盖映射（如 `{ "diagnose": { "provider": "...", "model": "..." } }` 或 `{ "$default": { "provider": "...", "model": "..." } }`）；若涉及 `dev` 与 `review` 节点，提醒核对异源组合要求。
    - **若用户希望清空全部覆盖**：不要调用 `save_model_override` 传 `{}`（宿主会拒绝空覆盖），应直接走下方「清除模型覆盖」。
    - 经用户确认变更清单后，调用 `vwf_author({ op: "save_model_override", id, overrides })`。
    - 成功后汇报已生效的覆盖映射、内置模板身份保持不变且 UI 实时同步（可按需提议用 `probe` 验证新模型连通性），**严禁**自动触发 `wf_run`。

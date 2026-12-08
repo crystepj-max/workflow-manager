@@ -98,7 +98,7 @@ function makeLlm({ fail = {}, noStream = false, internalError = false } = {}) {
   return llm
 }
 
-function setup({ failPattern, withLlm = true, llmOpts = {}, withFs = true, withSubprocess = true, withAgents = true, extraFiles = {} } = {}) {
+function setup({ failPattern, withLlm = true, llmOpts = {}, withFs = true, withSubprocess = true, withAgents = true, extraFiles = {}, subOpts = {}, sessionCwd = null } = {}) {
   const seed = {
     [REPO + '/.generated/official-builtin/vwf-dsl.json']: OFFICIAL_BUILTIN,
     [REPO + '/scripts/validate-core.cjs']: validatorCoreSrc,
@@ -108,13 +108,14 @@ function setup({ failPattern, withLlm = true, llmOpts = {}, withFs = true, withS
     ...extraFiles,
   }
   const fs = withFs ? makeFs(seed) : undefined
-  const sub = withSubprocess ? makeSubprocess({ failPattern, fs }) : undefined
+  const sub = withSubprocess ? makeSubprocess({ failPattern, fs, ...subOpts }) : undefined
   const llm = withLlm ? makeLlm(llmOpts) : undefined
+  const initiator = sessionCwd ? { session: { header: { cwd: sessionCwd } } } : null
   const loaded = loadHost({
     fs,
     subprocess: sub,
     sandboxPolicy,
-    agents: withAgents ? { currentInitiator: () => null, requireInitiator: () => ({}) } : undefined,
+    agents: withAgents ? { currentInitiator: () => initiator, requireInitiator: () => (initiator || {}) } : undefined,
     ...(llm ? { llm } : {}),
   })
   const tool = loaded.definedTools.find((t) => t.name === 'vwf_author')
@@ -700,5 +701,161 @@ test('WFM-1331：实时模型 Probe 静态短路、全可用去重与强刷、�
     assert.equal(unavail.code, 'LLM_SERVICE_UNAVAILABLE')
     assert.equal(unavail.results.length, 2)
     assert.ok(unavail.results.every((r) => r.code === 'LLM_SERVICE_UNAVAILABLE'))
+  }
+})
+
+test('PR#393 审查回归 A1/A2/A3/A4/A5/B2：原地更新回滚、独立技能归属守卫、UI 刷新信号、草稿不遮落盘引用、项目自定义角色透传与严格模型覆盖键校验', async () => {
+  // A1：原地更新生成器失败时，原模板 JSON 完整保留且无暂存残留
+  {
+    let shouldFail = false
+    const { invoke, fs, handlers } = setup({
+      subOpts: {
+        spawnHandler: (spec) => {
+          if (shouldFail && spec.argv.join(' ').includes('generate.mjs') && spec.argv.includes('user')) {
+            return { exitCode: 1, stdout: '', stderr: 'simulated skill gen failure' }
+          }
+          return undefined
+        },
+      },
+    })
+    const v1 = await invoke({ op: 'save_workflow', dsl: blueprintSample({ id: 'inplace-safe', displayName: '原版 V1' }) })
+    assert.equal(v1.ok, true, JSON.stringify(v1))
+    const revBefore = await handlers.get('vwf.catalog.version')({})
+
+    shouldFail = true
+    const badUpd = await invoke({
+      op: 'save_workflow',
+      dsl: blueprintSample({ id: 'inplace-safe', displayName: '失败更新 V2' }),
+      currentId: 'inplace-safe',
+    })
+    assert.equal(badUpd.ok, false)
+    assert.match(badUpd.errors[0].message, /已回滚/)
+    const kept = JSON.parse(fs._files.get(USER_DIR + '/inplace-safe.json'))
+    assert.equal(kept.displayName, '原版 V1', '更新失败不得删除或覆盖原有模板 JSON')
+    const leftovers = [...fs._files.keys()].filter((k) => k.includes('.stage-'))
+    assert.deepEqual(leftovers, [], '失败后不得残留暂存文件')
+    const revAfterFail = await handlers.get('vwf.catalog.version')({})
+    assert.equal(revAfterFail.workflows, revBefore.workflows, '失败写入不得推进修订号')
+  }
+
+  // A2：新建遇到同名独立技能拒绝覆盖；删除模板时不误删同名独立技能
+  {
+    const { invoke, fs, sub } = setup({
+      extraFiles: {
+        [SKILL_ROOT + '/workflow-authoring/SKILL.md']: '# 独立构建技能\n',
+        [USER_DIR + '/orphan-foreign.json']: JSON.stringify(blueprintSample({ id: 'orphan-foreign' }), null, 2),
+        [SKILL_ROOT + '/orphan-foreign/SKILL.md']: '# 同名独立技能\n',
+      },
+    })
+    const clashForeign = await invoke({ op: 'save_workflow', dsl: blueprintSample({ id: 'workflow-authoring' }) })
+    assert.equal(clashForeign.ok, false)
+    assert.equal(clashForeign.errors[0].at, '$.id')
+    assert.match(clashForeign.errors[0].message, /非当前工作流受管技能/)
+    assert.equal(fs._files.has(USER_DIR + '/workflow-authoring.json'), false, '拒绝后不得落盘模板 JSON')
+    assert.equal(fs._files.get(SKILL_ROOT + '/workflow-authoring/SKILL.md'), '# 独立构建技能\n', '独立技能正文不得被改写')
+
+    const rmRes = await invoke({ op: 'remove_workflow', id: 'orphan-foreign' })
+    assert.equal(rmRes.ok, true, JSON.stringify(rmRes))
+    assert.equal(fs._files.has(USER_DIR + '/orphan-foreign.json'), false)
+    assert.equal(fs._files.get(SKILL_ROOT + '/orphan-foreign/SKILL.md'), '# 同名独立技能\n', '删除工作流不得误删同名独立技能')
+    assert.equal(sub._calls.some((c) => c.join(' ').includes('remove-user') && c.join(' ').includes('orphan-foreign')), false, 'host 判定为独立技能时不应触发技能目录删除')
+  }
+
+  // A3：对话侧写入推进 vwf.catalog.version（模板 / 模型覆盖 / 角色各自独立递增）
+  {
+    const { invoke, handlers } = setup()
+    const r0 = await handlers.get('vwf.catalog.version')({})
+    assert.deepEqual(r0, { workflows: 0, roles: 0 })
+
+    assert.equal((await invoke({ op: 'save_workflow', dsl: blueprintSample({ id: 'rev-wf' }) })).ok, true)
+    const r1 = await handlers.get('vwf.catalog.version')({})
+    assert.equal(r1.workflows, 1)
+    assert.equal(r1.roles, 0)
+
+    assert.equal((await invoke({ op: 'save_model_override', id: 'official-builtin', overrides: { dev: { provider: 'compatible', model: 'compat-1' } } })).ok, true)
+    const r2 = await handlers.get('vwf.catalog.version')({})
+    assert.equal(r2.workflows, 2)
+
+    assert.equal((await invoke({ op: 'clear_model_override', id: 'official-builtin' })).ok, true)
+    const r3 = await handlers.get('vwf.catalog.version')({})
+    assert.equal(r3.workflows, 3)
+
+    assert.equal((await invoke({ op: 'remove_workflow', id: 'rev-wf' })).ok, true)
+    const r4 = await handlers.get('vwf.catalog.version')({})
+    assert.equal(r4.workflows, 4)
+
+    assert.equal((await invoke({ op: 'create_role', name: 'rev-role', content: '# 修订角色\n\n职责说明。' })).ok, true)
+    const r5 = await handlers.get('vwf.catalog.version')({})
+    assert.equal(r5.roles, 1)
+
+    assert.equal((await invoke({ op: 'update_role', id: 'rev-role', name: 'rev-role', content: '# 修订角色\n\n更新后职责说明。' })).ok, true)
+    const r6 = await handlers.get('vwf.catalog.version')({})
+    assert.equal(r6.roles, 2)
+
+    assert.equal((await invoke({ op: 'remove_role', id: 'rev-role' })).ok, true)
+    const r7 = await handlers.get('vwf.catalog.version')({})
+    assert.equal(r7.roles, 3)
+  }
+
+  // A4：未保存草稿移除角色引用时，落盘模板引用仍须保留，重命名与删除均须拦截
+  {
+    const { invoke } = setup()
+    assert.equal((await invoke({ op: 'create_role', name: 'guard-role', content: '# 守卫角色\n\n用于验证草稿不遮蔽落盘引用。' })).ok, true)
+    const persistedBp = blueprintSample({ id: 'persisted-uses-guard' })
+    persistedBp.nodes[0].profile = 'guard-role'
+    const savedGuard = await invoke({ op: 'save_workflow', dsl: persistedBp })
+    assert.equal(savedGuard.ok, true, JSON.stringify(savedGuard))
+    const draftRemovedRef = blueprintSample({ id: 'persisted-uses-guard' }) // dev 改回内置 dev
+    const usage = await invoke({ op: 'role_usage', id: 'guard-role', draftDsl: draftRemovedRef })
+    assert.equal(usage.ok, true)
+    assert.equal(usage.count, 1, '未保存草稿移除引用不得遮蔽落盘模板引用')
+    assert.equal(usage.refs[0].workflowId, 'persisted-uses-guard')
+    const rmBlocked = await invoke({ op: 'remove_role', id: 'guard-role', draftDsl: draftRemovedRef })
+    assert.equal(rmBlocked.ok, false, '落盘模板仍在引用时必须拒绝删除角色')
+    const renameBlocked = await invoke({ op: 'update_role', id: 'guard-role', name: 'guard-role-v2', content: '# 守卫\n\n改名', draftDsl: draftRemovedRef })
+    assert.equal(renameBlocked.ok, false, '落盘模板仍在引用时必须拒绝重命名角色')
+  }
+
+  // A5：会话项目创建自定义角色后保存工作流，生成器必须收到会话项目的 --custom-roles-dir
+  {
+    const { invoke, sub } = setup({ sessionCwd: '/session/independent-app' })
+    assert.equal((await invoke({ op: 'create_role', name: 'app-auditor', content: '# 独立项目审计员\n\n检查接口契约。' })).ok, true)
+    const appBp = blueprintSample({ id: 'app-audit-flow' })
+    appBp.nodes[0].profile = 'app-auditor'
+    const saved = await invoke({ op: 'save_workflow', dsl: appBp })
+    assert.equal(saved.ok, true, JSON.stringify(saved))
+    const genCall = sub._calls.find((c) => c.join(' ').includes('generate.mjs') && c.includes('user'))
+    assert.ok(genCall, '应调用 generate.mjs user')
+    const idx = genCall.indexOf('--custom-roles-dir')
+    assert.ok(idx >= 0 && genCall[idx + 1] === '/session/independent-app/dsh/roles', '必须透传会话项目角色目录给生成器: ' + JSON.stringify(genCall))
+  }
+
+  // B2：save_model_override 拒绝未知节点键与缺字段项（即便调用方尝试传 strict:false）
+  {
+    const { invoke } = setup()
+    const badNode = await invoke({
+      op: 'save_model_override',
+      id: 'official-builtin',
+      strict: false,
+      overrides: {
+        dev: { provider: 'compatible', model: 'compat-1' },
+        nonexistent_node: { provider: 'vendor-http', model: 'model-a' },
+      },
+    })
+    assert.equal(badNode.ok, false, '不存在的节点键必须被拒绝')
+    assert.equal(badNode.errors[0].at, '$.overrides')
+    assert.match(badNode.errors[0].message, /不存在的节点.*nonexistent_node/)
+
+    const badVal = await invoke({
+      op: 'save_model_override',
+      id: 'official-builtin',
+      overrides: {
+        dev: { provider: 'compatible', model: 'compat-1' },
+        review: { provider: 'vendor-http', model: '' },
+      },
+    })
+    assert.equal(badVal.ok, false, '缺少 provider 或 model 的节点键必须被拒绝')
+    assert.equal(badVal.errors[0].at, '$.overrides')
+    assert.match(badVal.errors[0].message, /缺少有效 provider 或 model.*review/)
   }
 })

@@ -2357,7 +2357,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           setRoles((r && r.roles) || [])
         }).catch((e) => { setRoles(null); setLoadError(t('roleLoadFailed') + String(e)) })
       }, [])
-      React.useEffect(() => { refetch() }, [])
+      React.useEffect(() => { refetch() }, [props.syncRev])
       // 焦点回收（V-6）：打开详情/表单时焦点进入浮层容器；Escape/返回回到列表时，
       // 焦点归位到该角色的「查看详情」按钮（行按钮是重新渲染的新节点，故按 id 取当次元素）；
       // 没有指定行时（取消新建等）归位到列表头的「新建角色」，不让焦点掉到 body。
@@ -3616,7 +3616,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           for (const w of l || []) m[w.id] = w.dsl || null
           setTplMap(m)
         }).catch(() => {})
-      }, [])
+      }, [props.syncRev])
       const refresh = React.useCallback(() => {
         host.call('vwf.runs.list').then((r) => { setRuns((r && r.runs) || []); setListErr('') }).catch((e) => setListErr(String((e && e.message) || e)))
         setTick((n) => n + 1)
@@ -4970,6 +4970,20 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const refetchRoles = React.useCallback(() => {
         host.call('vwf.roles').then(r => { if (r && r.roles) setRoles(r.roles) }).catch(() => {})
       }, [])
+      const [wfRev, setWfRev] = React.useState(0)
+      const [rolesRev, setRolesRev] = React.useState(0)
+      const catRevRef = React.useRef(null)
+      // A3：轻量监听宿主模板/角色修订号（轮询 + 窗口聚焦 + 切页签），实时反映对话编排变更，绝不覆盖未保存草稿
+      const syncCatalog = React.useCallback(() => {
+        host.call('vwf.catalog.version').then((r) => {
+          if (!r || typeof r.workflows !== 'number' || typeof r.roles !== 'number') return
+          const prev = catRevRef.current
+          catRevRef.current = { workflows: r.workflows, roles: r.roles }
+          if (!prev) return
+          if (r.workflows !== prev.workflows) { refresh(); setWfRev((n) => n + 1) }
+          if (r.roles !== prev.roles) { refetchRoles(); setRolesRev((n) => n + 1) }
+        }).catch(() => {})
+      }, [refresh, refetchRoles])
       React.useEffect(() => {
         host.call('vwf.i18n', { locale: isEn() ? 'en' : 'zh' }).then((r) => {
           messages = (r && r.messages) || {}
@@ -4981,6 +4995,15 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         host.call('vwf.models').then(r => { if (r && r.providers) setProviders(r.providers) }).catch(() => {})
         refetchRoles()
       }, [refetchRoles])
+      React.useEffect(() => {
+        syncCatalog()
+        const stop = ctx.interval(syncCatalog, 3000)
+        const onVis = () => { if (!document.hidden) syncCatalog() }
+        window.addEventListener('focus', syncCatalog)
+        document.addEventListener('visibilitychange', onVis)
+        return () => { if (stop) stop(); window.removeEventListener('focus', syncCatalog); document.removeEventListener('visibilitychange', onVis) }
+      }, [syncCatalog])
+      React.useEffect(() => { if (tab === 'templates' || tab === 'roles') syncCatalog() }, [tab, syncCatalog])
 
       // Escape 分层关闭：未保存三选一在最上层时先关它，不把整个工作区一起带走
       React.useEffect(() => {
@@ -5268,8 +5291,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             list && list.length && !filteredList.length ? emptyDiv(t('wbLibraryFilterEmpty')) : null
           )
         ) : null,
-        tab === 'dashboard' ? h(Dashboard, { wf, onAttention: setAttention }) : null,
-        tab === 'roles' ? h(RoleManager, { onChanged: refetchRoles }) : null,
+        tab === 'dashboard' ? h(Dashboard, { wf, onAttention: setAttention, syncRev: wfRev }) : null,
+        tab === 'roles' ? h(RoleManager, { onChanged: refetchRoles, syncRev: rolesRev }) : null,
         msg ? renderMsg(msg) : null,
         wf ? h('dialog', bigDialogProps(editorDialogRef, t('title'), requestCloseEditor, closeEditor),
           h('div', { className: 'vwf-editor-head' },

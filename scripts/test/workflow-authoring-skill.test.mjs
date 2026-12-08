@@ -71,6 +71,61 @@ test('WFM-1330/WFM-1331：references/blueprint-contract.md 覆盖关键契约且
   bp.bindings.models.review = { provider: 'deepseek-official', model: 'deepseek-v4-pro' }
   const v = validateBlueprint(bp, { requireModels: true })
   assert.equal(v.ok, true, '示例蓝图须通过 validateBlueprint(requireModels:true): ' + JSON.stringify(v.errors))
+
+  // B1：人工决策点契约须区分 outcome 模式与旧式 success+result 模式，且明确禁止控制类 Result 作为蓝图出边
+  assert.match(ref, /CONFIRM_PROCEED/)
+  assert.match(ref, /"result":\s*"SHIP"/)
+  assert.match(ref, /USER_ACCEPTED.*ADD_BUDGET.*STOP.*禁止/s)
+
+  // 验证文档给出的两种 $human-decision 形态均能通过 validateBlueprint
+  const hdOutcomeBp = {
+    id: 'doc-hd-outcome',
+    displayName: '人工决策 outcome 示例',
+    entry: 'dev',
+    control: { maxRounds: 3 },
+    bindings: {
+      models: {
+        dev: { provider: 'deepseek-official', model: 'deepseek-flash' },
+        review: { provider: 'deepseek-official', model: 'deepseek-v4-pro' },
+      },
+    },
+    nodes: [
+      { id: 'dev', profile: 'dev', label: '开发', goal: '实现' },
+      {
+        id: 'review', profile: 'review', label: '审核', goal: '审核',
+        output: {
+          outcomePath: '$.verdict',
+          schema: { type: 'object', properties: { verdict: { enum: ['PASS', 'CONFIRM'] } }, required: ['verdict'] },
+        },
+      },
+    ],
+    edges: [
+      { from: 'dev', to: 'review', on: 'success' },
+      { from: 'dev', to: '$end', on: 'failure' },
+      { from: 'review', to: '$end', outcome: 'PASS' },
+      { from: 'review', to: '$human-decision', outcome: 'CONFIRM' },
+      { from: '$human-decision', to: '$end', outcome: 'CONFIRM_PROCEED' },
+      { from: '$human-decision', to: 'dev', outcome: 'REWORK', countRound: true },
+    ],
+  }
+  const vHd1 = validateBlueprint(hdOutcomeBp, { requireModels: true })
+  assert.equal(vHd1.ok, true, '文档 outcome 模式 $human-decision 示例须通过校验: ' + JSON.stringify(vHd1.errors))
+
+  const hdLegacyBp = {
+    id: 'doc-hd-legacy',
+    displayName: '人工决策 legacy 示例',
+    entry: 'review',
+    control: { maxRounds: 3 },
+    bindings: { models: { review: { provider: 'deepseek-official', model: 'deepseek-v4-pro' } } },
+    nodes: [{ id: 'review', profile: 'review', label: '审核', goal: '审核' }],
+    edges: [
+      { from: 'review', to: '$human-decision', on: 'success' },
+      { from: 'review', to: '$end', on: 'failure' },
+      { from: '$human-decision', to: '$end', on: 'success', result: 'SHIP' },
+    ],
+  }
+  const vHd2 = validateBlueprint(hdLegacyBp, { requireModels: true })
+  assert.equal(vHd2.ok, true, '文档 legacy result 模式 $human-decision 示例须通过校验: ' + JSON.stringify(vHd2.errors))
 })
 
 test('WFM-1330：install-workflow-authoring.sh 默认安装、幂等备份切换、软链与安全边界', (t) => {
@@ -144,4 +199,20 @@ test('WFM-1330：install-workflow-authoring.sh 默认安装、幂等备份切换
   const r6 = runInstaller([path.join(SKILL_DIR, 'nested')])
   assert.notEqual(r6.status, 0)
   assert.match(r6.stderr, /不能位于技能真源内/)
+
+  // 7. A6：已有旧软链被原子替换为新目标，且无临时 .link. 文件残留；失败场景不删除实体目录
+  const oldTarget = path.join(tmp, 'old-skill-target')
+  fs.mkdirSync(oldTarget, { recursive: true })
+  fs.writeFileSync(path.join(oldTarget, 'SKILL.md'), '# old\n')
+  fs.symlinkSync(oldTarget, agentsLink)
+  const r7 = runInstaller()
+  assert.equal(r7.status, 0, r7.stderr)
+  assert.ok(fs.lstatSync(agentsLink).isSymbolicLink())
+  assert.equal(fs.readlinkSync(agentsLink), defaultDest, '已有软链应被原子更新到新真源')
+  const agentEntries = fs.readdirSync(agentsSkills)
+  assert.equal(agentEntries.some((n) => n.includes('.link.')), false, '不得残留临时软链文件')
+
+  // 脚本源码不包含失败分支删除 $host_entry 实体目录的危险逻辑
+  const installerSrc = fs.readFileSync(INSTALLER, 'utf8')
+  assert.equal(/rm -rf "\$host_entry"/.test(installerSrc), false, '失败清理不得删除 $host_entry')
 })

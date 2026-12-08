@@ -363,25 +363,6 @@ return {
       }
       return out
     }
-    // ── LOC-014 模型覆盖层 ────────────────────────────────────────────────────
-    // 覆盖只作用于 bindings.models 的 provider/model；键语义与 #79 model_overrides
-    // 对齐：节点 id 精确覆盖优先，"$default" 兜底未显式覆盖的节点（单一来源常量）。
-    const MODEL_OVERRIDE_DEFAULT_KEY = '$default'
-    // 覆盖清洗：剔除非法键值（非对象 / 缺 provider 或 model）；无效节点键在合成时忽略。
-    // 键禁路径分隔符与 '..'（防覆盖文件出现怪键；id 侧另有 safeTemplateId 双重防线）
-    function sanitizeOverride(ov) {
-      const out = {}
-      for (const k of Object.keys(ov || {})) {
-        if (!safeTemplateId(k)) continue
-        const v = ov[k]
-        if (!v || typeof v !== 'object' || Array.isArray(v)) continue
-        const provider = typeof v.provider === 'string' ? v.provider.trim() : ''
-        const model = typeof v.model === 'string' ? v.model.trim() : ''
-        if (!provider || !model) continue
-        out[k] = { provider, model }
-      }
-      return out
-    }
     // 模板 id 字符集白名单（RPC 三端点共用）：禁路径分隔符 / '..'（防 model-overrides/<id>.json 拼接穿越）
     function safeTemplateId(id) {
       return typeof id === 'string' && id !== '' && !id.includes('/') && !id.includes('\\') && !id.includes('..') && /^[A-Za-z0-9._$-]+$/.test(id)
@@ -394,39 +375,18 @@ return {
       if (!d) return out
       let entries = null
       try { entries = await fs.listDir(await fs.resolve(d.modelOverridesDir)) } catch (e) { return out }
+      const core = await kernel()
       for (const ent of entries || []) {
         if (!ent || typeof ent.name !== 'string' || !/\.json$/i.test(ent.name)) continue
         const id = ent.name.replace(/\.json$/i, '')
         try {
-          const ov = sanitizeOverride(JSON.parse(await fs.readText(ent.target)))
+          const ov = core.sanitizeOverride(JSON.parse(await fs.readText(ent.target)))
           if (Object.keys(ov).length) out.set(id, ov)
         } catch (e) {
           log('模型覆盖文件忽略（解析失败）：' + ent.name + '：' + errMsg(e))
         }
       }
       return out
-    }
-    // 单一合成函数（规格 §9）：深拷贝 DSL，按覆盖替换模型绑定。
-    // 🔴 权威形态 = node.model 内联（.generated 生成物无 bindings，运行时读节点内联模型——
-    // loc-014-r1 产品 UAT 实测纠正：只写 bindings 对运行时无效）；蓝图落盘形态
-    // （bindings.models）存在时双写保持一致。键语义与 #79 运行时对齐（generate.mjs
-    // 编译脚本同源）：节点 id 精确覆盖优先，"$default" 作用于所有未被精确覆盖的节点。
-    function composeModelBindings(dsl, ov) {
-      if (!ov || typeof ov !== 'object' || !Object.keys(ov).length) return dsl
-      if (!dsl || typeof dsl !== 'object') return dsl
-      const next = JSON.parse(JSON.stringify(dsl))
-      if (!next.bindings || typeof next.bindings !== 'object') next.bindings = {}
-      if (!next.bindings.models || typeof next.bindings.models !== 'object') next.bindings.models = {}
-      const models = next.bindings.models
-      const nodes = (Array.isArray(next.nodes) ? next.nodes : []).filter((n) => n && typeof n.id === 'string' && n.id)
-      for (const n of nodes) {
-        const v = ov[n.id] || ov[MODEL_OVERRIDE_DEFAULT_KEY]
-        if (!v || typeof v !== 'object') continue
-        const patch = { provider: v.provider, model: v.model }
-        n.model = { ...(typeof n.model === 'object' && n.model ? n.model : {}), ...patch }
-        models[n.id] = { ...(typeof models[n.id] === 'object' && models[n.id] ? models[n.id] : {}), ...patch }
-      }
-      return next
     }
     // 查找：用户覆盖（整份）→ 正式内置（⊕ 模型覆盖层）
     // userDir 整份覆盖优先（已是用户自定义资产，D3-2）：模型覆盖层对其忽略。
@@ -437,7 +397,7 @@ return {
       const dsl = (await loadGenerated()).get(id) || null
       if (!dsl) return null
       const ov = (await loadModelOverrides()).get(id)
-      return ov ? composeModelBindings(dsl, ov) : dsl
+      return ov ? (await kernel()).composeModelBindings(dsl, ov) : dsl
     }
     // 合并两源为清单条目；同 id 用户整份覆盖优先；
     // 内置条目合成模型覆盖层并携带 modelOverridden 标记（模板库"已覆盖"最小展示，D2）
@@ -448,8 +408,9 @@ return {
       const push = (dsl, name, builtin, extra) => { seen.add(dsl.id); out.push({ id: dsl.id, name: name, description: dsl.description || '', builtin: builtin, dsl: dsl, ...(extra || {}) }) }
       for (const dsl of builtins.values()) {
         const ov = overrides.get(dsl.id)
-        const eff = ov ? composeModelBindings(dsl, ov) : dsl
-        push(eff, eff.name || dsl.name, true, ov ? { modelOverridden: true } : null)
+        const active = core.hasActiveModelOverride(dsl, ov)
+        const eff = active ? core.composeModelBindings(dsl, ov) : dsl
+        push(eff, eff.name || dsl.name, true, active ? { modelOverridden: true } : null)
       }
       for (const bp of users.values()) if (!seen.has(bp.id)) push(core.projectToVwf(bp), bp.displayName, false)
       return out
@@ -458,96 +419,11 @@ return {
       return (await workflowEntries()).sort((a, b) => (a.builtin === b.builtin ? byId(a.id, b.id) : a.builtin ? -1 : 1))
     }
 
-    // ── 校验管道：sanitize（DSL 形态归一）→ 逆投影蓝图 → 内核 validateBlueprint ──
-    // JSON tab / wf_run 可能直接传蓝图落盘格式（displayName）：先投影为 DSL。
-    // FIX-233：蓝图形态判据只认 displayName——「DSL + 顶层 bindings.models」是合法混合形态
-    // （LOC-014 覆盖合成双写、显式部分绑定），不得据此改走蓝图重投影：projectToVwf 按
-    // 蓝图语义重建节点模型，会丢弃未列入 bindings.models 节点的内联 model（真机 UAT 实证）。
-    // 混合形态走 DSL 直传，顶层绑定仅对缺完整内联模型的节点兜底合并（内联权威，双写一致）。
-    function ingestToDsl(raw, core) {
-      if (!raw || typeof raw !== 'object') return raw
-      if (typeof raw.displayName !== 'string') {
-        const hasBindings = !!(raw.bindings && raw.bindings.models && typeof raw.bindings.models === 'object' && Object.keys(raw.bindings.models).length)
-        let dsl = raw
-        if (hasBindings && Array.isArray(raw.nodes)) {
-          const models = raw.bindings.models
-          dsl = {
-            ...raw,
-            nodes: raw.nodes.map((n) => {
-              if (!n || typeof n !== 'object') return n
-              if (n.model && n.model.provider && n.model.model) return n
-              const b = models[n.id]
-              return (b && b.provider && b.model) ? { ...n, model: { provider: b.provider, model: b.model } } : n
-            }),
-          }
-        }
-        // DSL 形态直传：异源档位旧布尔经内核口径归一为三态字符串（LOC-021），
-        // 避免 sanitized/落盘残留 true/false 与「蓝图单一事实源=三态字符串」漂移。
-        if (dsl.heteroCheck === true) return { ...dsl, heteroCheck: 'weak' }
-        if (dsl.heteroCheck === false) return { ...dsl, heteroCheck: 'off' }
-        return dsl
-      }
-      if (!Array.isArray(raw.nodes) || !Array.isArray(raw.edges)) return raw
-      return core.projectToVwf({ ...raw, displayName: raw.displayName })
-    }
-    // 保存前清洗：entry 依拓扑归一、failure 边剔除 when、maxRounds 取整
-    function sanitizeDsl(dsl, core) {
-      const next = JSON.parse(JSON.stringify(dsl || {}))
-      next.edges = Array.isArray(next.edges) ? next.edges : []
-      next.nodes = Array.isArray(next.nodes) ? next.nodes : []
-      const candidates = core.deriveEntryCandidates(next.nodes, next.edges)
-      next.entry = candidates.length === 1 ? candidates[0] : (next.entry || '')
-      next.edges = next.edges.map((e) => {
-        const edge = { ...e }
-        if (edge.on !== 'success') delete edge.when
-        return edge
-      })
-      if (next.control && next.control.maxRounds != null) {
-        const v = Number(next.control.maxRounds)
-        next.control = { ...next.control, maxRounds: Number.isFinite(v) ? Math.trunc(v) : 0 }
-      }
-      return next
-    }
-    // 返回 { ok, errors, fieldErrors, sanitized, warnings }；错误 { at, message, fieldKey? }
-    // （lossless-JSON 守卫：可选键仅在有值时携带，sanitized 早退时显式 null）
+    // ── 校验管道：委托 scripts/validate-core.cjs validateDslPipeline（单一事实源）──
     async function validatePipeline(input) {
-      const bad = (message) => ({ ok: false, errors: [{ at: '$', message: message }], fieldErrors: {}, sanitized: null, warnings: [] })
       let core
-      try { core = await kernel() } catch (e) { return bad('校验内核不可用：' + errMsg(e)) }
-      const dsl = ingestToDsl(input, core)
-      if (!dsl || typeof dsl !== 'object') return bad('dsl 必须是对象')
-      const errors = []
-      const fieldErrors = {}
-      // 内核只产出 fieldKey（逐字段标红）与坐标串；编辑器「关闭弹窗后定位首个问题」
-      // 还需要 nodeId / edgeIndex 才能选中节点/边并滚动过去（LOC-001 §5「定位到该边字段」）。
-      // 坐标串是唯一事实源：从 `at` 反解，不额外引入第二套坐标。
-      const locateOf = (at) => {
-        if (typeof at !== 'string') return null
-        const node = /^\$\.nodes\[([^\]]+)\]/.exec(at)
-        if (node) return { nodeId: node[1] }
-        const edge = /^\$\.edges\[(\d+)\]/.exec(at)
-        if (edge) return { edgeIndex: Number(edge[1]) }
-        return null
-      }
-      const push = (e) => {
-        const entry = { at: e.at, message: e.message }
-        if (e.fieldKey !== undefined) entry.fieldKey = e.fieldKey
-        const loc = locateOf(e.at)
-        if (loc) {
-          if (loc.nodeId !== undefined) entry.nodeId = loc.nodeId
-          if (loc.edgeIndex !== undefined) entry.edgeIndex = loc.edgeIndex
-        }
-        errors.push(entry)
-        if (entry.fieldKey !== undefined) (fieldErrors[entry.fieldKey] = fieldErrors[entry.fieldKey] || []).push(e.message)
-      }
-      // 原始边预检：failure 边带 when 必须报错（sanitize 会剔除 when，须在清洗前拦截）
-      ;(Array.isArray(dsl.edges) ? dsl.edges : []).forEach((e, i) => {
-        if (e && e.when !== undefined && e.on !== 'success') push({ at: '$.edges[' + i + '].when', message: 'when 只允许用于 success 边', fieldKey: 'edge:' + i + ':when' })
-      })
-      const sanitized = sanitizeDsl(dsl, core)
-      const v = core.validateBlueprint(core.projectToBlueprint(sanitized), { requireModels: true })
-      for (const e of v.errors || []) push(e)
-      return { ok: v.ok && errors.length === 0, errors, fieldErrors, sanitized, warnings: v.warnings || [] }
+      try { core = await kernel() } catch (e) { return { ok: false, errors: [{ at: '$', message: '校验内核不可用：' + errMsg(e) }], fieldErrors: {}, sanitized: null, warnings: [] } }
+      return core.validateDslPipeline(input)
     }
 
     // ── 编译：单一编译器 = scripts/generate.mjs compileBlueprint ─────────────────
@@ -573,8 +449,13 @@ return {
       if (subprocess !== undefined && GENERATOR) {
         const bp = JSON.stringify((await kernel()).projectToBlueprint(dsl))
         if (bp.length > 120 * 1024) return { ok: false, detail: '蓝图过大（超过 120KB），无法作为编译参数传递' }
+        const roleDir = await findRoleDir(dsl.id)
+        const argv = [GENERATOR, 'compile', '--inline', bp]
+        const proj = projectRoot()
+        if (proj) argv.push('--custom-roles-dir', proj + '/dsh/roles')
+        if (roleDir) argv.push('--custom-roles-dir', roleDir)
         // 编译输出上限 1MB：全内置角色内联的图约 66KB，默认 64KB 会静默截断
-        const r = await runNode([GENERATOR, 'compile', '--inline', bp], { graceMs: 30000, maxBytes: 1024 * 1024 })
+        const r = await runNode(argv, { graceMs: 30000, maxBytes: 1024 * 1024 })
         if (!r.ok) return { ok: false, detail: r.detail }
         try {
           const out = JSON.parse(r.stdout)
@@ -582,7 +463,6 @@ return {
           const result = { ok: true, script: out.script, meta: out.meta || metaFromDsl(dsl) }
           // FIX-226：角色元信息（身份 / 是否内联 / 内容摘要）随译文带出，由调用方写 Rev1 快照
           if (Array.isArray(out.roles)) result.roles = out.roles
-          const roleDir = await findRoleDir(dsl.id)
           if (roleDir) result.roleDir = roleDir
           return result
         } catch (e) { return { ok: false, detail: '编译器输出不可解析：' + errMsg(e) } }
@@ -1851,6 +1731,22 @@ return {
     }
 
     // ── 模板 / 校验 / 编译 / 运行状态 RPC ─────────────────────────────────────
+    const catalogRev = { workflows: 0, roles: 0 }
+    registerRpc('vwf.catalog.version', () => ({ workflows: catalogRev.workflows, roles: catalogRev.roles }))
+    async function inspectSkillDir(dir, id) {
+      if (typeof fs.stat === 'function') {
+        let st = null
+        try { st = await fs.stat(await fs.resolve(dir)) } catch (e) { st = null }
+        if (!st) return 'missing'
+        if (st.type !== 'directory') return 'foreign'
+      } else {
+        const ents = await listDirOrNull(dir)
+        if (!ents || !ents.length) return (await readTextIfExists(dir)) === null ? 'missing' : 'foreign'
+      }
+      const [m, s, c] = await Promise.all([readTextIfExists(dir + '/meta.json'), readTextIfExists(dir + '/SKILL.md'), readTextIfExists(dir + '/script.mjs')])
+      if (m === null || s === null || c === null) return 'foreign'
+      return (await kernel()).inspectSkillMeta(m, id)
+    }
     registerRpc('vwf.workflows.list', () => listWorkflows())
     registerRpc('vwf.workflows.save', async (a) => {
       const v = await validatePipeline(a.dsl)
@@ -1862,13 +1758,37 @@ return {
       if (builtins.has(id)) return fail('内置模板只读：' + id + ' 属于内置模板，不能覆盖，请改用新 id（另存为新模板）', '$.id')
       if (users.has(id) && a.currentId !== id) return fail('已存在同名模板 ' + id + '：另存为新模板请修改模板 ID；更新当前模板请保持 ID 不变。', '$.id')
       const file = d.userDir + '/' + id + '.json'
-      try { await writeText(file, JSON.stringify((await kernel()).projectToBlueprint(v.sanitized), null, 2) + '\n') } catch (e) { return fail('模板落盘失败：' + errMsg(e)) }
-      // save 即闭环：生成器 user 子命令同步自包含 skill 到 ~/.dsh/skills/<id>/；失败回滚落盘保持原子
-      const gen = await runNode([GENERATOR, 'user', file, d.skillRoot], { graceMs: 60000 })
+      const prevText = await readTextIfExists(file)
+      const isNew = prevText === null
+      const skillDir = d.skillRoot + '/' + id
+      const own = await inspectSkillDir(skillDir, id)
+      if (own === 'foreign' || (isNew && own !== 'missing')) return fail('技能目录已存在且非当前工作流受管技能，已拒绝覆盖：' + id, '$.id')
+      const bpText = JSON.stringify((await kernel()).projectToBlueprint(v.sanitized), null, 2) + '\n'
+      const stageFile = isNew ? file : (d.userDir + '/.' + id + '.stage-' + Date.now() + '.tmp')
+      try { await writeText(stageFile, bpText) } catch (e) { return fail('模板落盘失败：' + errMsg(e)) }
+      // save 即闭环：先暂存并同步自包含 skill，再落盘覆盖旧模板；任一步失败完整回滚两份资产
+      const proj = projectRoot()
+      const makeGenArgs = (bpPath, flagNew) => {
+        const args = [GENERATOR, 'user', bpPath, d.skillRoot]
+        if (proj) args.push('--custom-roles-dir', proj + '/dsh/roles')
+        if (!isNew && own === 'managed') args.push('--custom-roles-dir', skillDir + '/roles')
+        if (flagNew) args.push('--new')
+        return args
+      }
+      const gen = await runNode(makeGenArgs(stageFile, isNew), { graceMs: 60000 })
       if (!gen.ok) {
-        await rm(file)
+        await rm(stageFile)
         return fail('蓝图校验/技能生成失败（save 已回滚）：' + gen.detail)
       }
+      if (!isNew) {
+        try { await writeText(file, bpText) } catch (e) {
+          await rm(stageFile)
+          await runNode(makeGenArgs(file, false), { graceMs: 60000 })
+          return fail('模板落盘失败（save 已回滚）：' + errMsg(e))
+        }
+        await rm(stageFile)
+      }
+      catalogRev.workflows++
       return { ok: true, id: id, dsl: v.sanitized, warnings: v.warnings }
     })
     const requireTemplateId = (a) => {
@@ -1894,7 +1814,13 @@ return {
       if ((await readTextIfExists(file)) === null) return fail('用户模板不存在：' + id, '$.id')
       const r = await rm(file)
       if (!r.ok) return fail('模板删除失败：' + r.detail)
-      await rm(d.skillRoot + '/' + id)
+      const skillDir = d.skillRoot + '/' + id
+      const own = await inspectSkillDir(skillDir, id)
+      if (own !== 'foreign') {
+        if (GENERATOR) await runNode([GENERATOR, 'remove-user', skillDir, id], { graceMs: 30000 })
+        else if (own === 'managed') await rm(skillDir)
+      }
+      catalogRev.workflows++
       return { ok: true, id: id }
     })
     // ── LOC-014 模型覆盖 RPC：仅内置模板可保存/清除（结构改动仍须另存为自定义）──
@@ -1904,11 +1830,13 @@ return {
     })
     registerRpc('vwf.workflows.modelOverride.save', async (a) => {
       const r = await requireModelOv(a, '保存'); if (r.err) return r.err
-      if (!(await loadGenerated()).has(r.id)) return fail('仅内置模板支持模型覆盖：' + r.id + ' 不是内置模板（自定义模板请直接编辑其绑定）', '$.id')
-      const ov = sanitizeOverride(a.overrides && typeof a.overrides === 'object' && !Array.isArray(a.overrides) ? a.overrides : {})
-      if (!Object.keys(ov).length) return fail('覆盖内容为空：请至少填写一个节点（或默认）的 Provider 与 Model；如需恢复默认请使用清除覆盖', '$.overrides')
-      try { await writeText(r.d.modelOverridesDir + '/' + r.id + '.json', JSON.stringify(ov, null, 2) + '\n') } catch (e) { return fail('模型覆盖落盘失败：' + errMsg(e)) }
-      return { ok: true, id: r.id, overrides: ov }
+      const builtinDsl = (await loadGenerated()).get(r.id)
+      if (!builtinDsl) return fail('仅内置模板支持模型覆盖：' + r.id + ' 不是内置模板（自定义模板请直接编辑其绑定）', '$.id')
+      const checked = (await kernel()).filterModelOverrideForBuiltin(a.overrides, builtinDsl, !!a.strict)
+      if (!checked.ok) return fail(checked.error, '$.overrides')
+      try { await writeText(r.d.modelOverridesDir + '/' + r.id + '.json', JSON.stringify(checked.overrides, null, 2) + '\n') } catch (e) { return fail('模型覆盖落盘失败：' + errMsg(e)) }
+      catalogRev.workflows++
+      return { ok: true, id: r.id, overrides: checked.overrides }
     })
     registerRpc('vwf.workflows.modelOverride.clear', async (a) => {
       const r = await requireModelOv(a, '清除'); if (r.err) return r.err
@@ -1916,6 +1844,7 @@ return {
       if (!(await loadGenerated()).has(r.id)) return { ok: true, id: r.id }
       const del = await rm(r.d.modelOverridesDir + '/' + r.id + '.json')
       if (del && del.ok === false) return fail('模型覆盖清除失败：' + (del.detail || ''))
+      catalogRev.workflows++
       return { ok: true, id: r.id }
     })
     registerRpc('vwf.validate', async (a) => {
@@ -2423,6 +2352,7 @@ return {
       if (!r.ok) return r
       const applied = await applyRoleEffect(r.effect)
       if (!applied.ok) return applied
+      catalogRev.roles++
       if (action === 'remove') return { ok: true, id: a.id }
       const nextId = action === 'create' ? r.effect.id : (r.effect.kind === 'rename' ? r.effect.to : a.id)
       return lib.execute({ operation: 'get', id: nextId, facts: await detailFacts(lib) })
@@ -3924,7 +3854,8 @@ return {
       async execute(rawArgs) {
         const op = String((rawArgs && rawArgs.op) || '')
         const method = AUTHOR_OPS[op]
-        return method ? runToolRpc(method, rawArgs, fail) : JSON.stringify(fail('未知 author op：' + op, '$.op'))
+        const payload = op === 'save_model_override' ? Object.assign({}, rawArgs, { strict: true }) : rawArgs
+        return method ? runToolRpc(method, payload, fail) : JSON.stringify(fail('未知 author op：' + op, '$.op'))
       },
     }))
     dtools.register(textTool({
