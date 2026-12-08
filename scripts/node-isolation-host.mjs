@@ -10,7 +10,7 @@ import {
 import { getRunWorkspace } from './workspace-isolation.mjs'
 import { loadRegistryFromWorkRoot } from './workspace-isolation-host-helpers.mjs'
 import { createProviderRoutes } from './node-provider-routes.mjs'
-import { prepareNodeArtifacts, publishNodeArtifacts, failNodeArtifacts } from './node-artifacts.mjs'
+import { prepareNodeArtifacts, publishNodeArtifacts, failNodeArtifacts, constructionPreflightReport } from './node-artifacts.mjs'
 
 const CMD = process.argv[2]
 const INPUT = process.argv[3] ? JSON.parse(process.argv[3]) : {}
@@ -83,6 +83,10 @@ try {
       if (!work_root || !logical_run_id || !context || !artifact_binding || !node) err('缺少失败产物留痕参数')
       failNodeArtifacts(resolveWorkspace(work_root, logical_run_id), context, artifact_binding, node, error)
       out({ ok: true })
+      break
+    }
+    case 'writeConstructionPreflight': {
+      out({ ok: true, ...constructionPreflightReport(INPUT.artifact_binding, INPUT) })
       break
     }
     case 'buildProfile': {

@@ -4,7 +4,7 @@
 import { readFileSync, readdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
-import { makeFs, makeSubprocess, sandboxPolicy, HOME, DSH_HOME, REPO } from './fake-services.mjs'
+import { makeFs, makeSubprocess, makeFixtureLlm, sandboxPolicy, HOME, DSH_HOME, REPO } from './fake-services.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const repoRoot = join(here, '..', '..', '..', '..')
@@ -44,6 +44,7 @@ export const DIST_KERNEL_SEED = {
   [DIST + '/ui-resume.cjs']: readFileSync(join(repoRoot, 'scripts', 'ui-resume.cjs'), 'utf8'),
   [DIST + '/route.cjs']: nodeProviderCoreSrc,
   [DIST + '/node-isolation-host-client.cjs']: nodeIsolationHostClientSrc,
+  [DIST + '/node-model-policy.cjs']: readFileSync(join(repoRoot, 'scripts', 'node-model-policy.cjs'), 'utf8'),
   [DIST + '/dashboard-projection.cjs']: readFileSync(join(repoRoot, 'scripts', 'dashboard-projection.cjs'), 'utf8'),
 }
 
@@ -79,7 +80,8 @@ export function loadHost(overrides = {}) {
       return () => providers.delete(provider.name)
     },
   }
-  const svc = { fs: makeFs({}), subprocess: makeSubprocess({}), sandboxPolicy, subagents: defaultSubagents, credentials: { resolve: async () => undefined }, ...serviceOverrides }
+  const svc = { fs: makeFs({}), subprocess: makeSubprocess({}), sandboxPolicy, subagents: defaultSubagents,
+    ...(serviceOverrides.workflowEngine || serviceOverrides.agentPresets ? { llm: makeFixtureLlm() } : {}), ...serviceOverrides }
   if (overrides.roleCoreSeed !== false && svc.fs && svc.fs._files) {
     for (const [k, v] of Object.entries(ROLE_CORE_SEED)) if (!svc.fs._files.has(k)) svc.fs._files.set(k, v)
   }
@@ -119,7 +121,8 @@ export function loadStaticHost(overrides = {}) {
       return () => providers.delete(provider.name)
     },
   }
-  const svc = { fs: makeFs({}), subprocess: makeSubprocess({}), sandboxPolicy, subagents: defaultSubagents, credentials: { resolve: async () => undefined }, ...serviceOverrides }
+  const svc = { fs: makeFs({}), subprocess: makeSubprocess({}), sandboxPolicy, subagents: defaultSubagents,
+    ...(serviceOverrides.workflowEngine || serviceOverrides.agentPresets ? { llm: makeFixtureLlm() } : {}), ...serviceOverrides }
   if (overrides.distKernelSeed !== false) seedDistKernels(svc.fs)
   const ctx = {
     get: (name) => {

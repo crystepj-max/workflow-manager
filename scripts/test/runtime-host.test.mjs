@@ -20,7 +20,7 @@ import { generateAll, generateUserSkill, projectToVwf } from '../generate.mjs'
 import { generateBaseline } from './helpers/baseline-harness.mjs'
 import { runGeneratedScript, makeAgentScript } from './helpers/runtime-harness.mjs'
 import { loadHost } from '../../packages/dsh-visual-workflow/tests/helpers/load-host.mjs'
-import { REPO, USER_DIR, SKILL_ROOT, makeFs, makeSubprocess, sandboxPolicy } from '../../packages/dsh-visual-workflow/tests/helpers/fake-services.mjs'
+import { REPO, USER_DIR, SKILL_ROOT, makeFs, makeSubprocess, makeFixtureLlm, sandboxPolicy } from '../../packages/dsh-visual-workflow/tests/helpers/fake-services.mjs'
 import { createProviderRoutes } from '../node-provider-routes.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -75,7 +75,7 @@ function wfRunEnv({ fsSeed = {}, compileScript = '//MOCK-SCRIPT', failCompile = 
   }
   const { handlers, definedTools } = loadHost({
     fs, subprocess: sub, sandboxPolicy, workflowEngine: engine,
-    agents: { requireInitiator: () => ({}) },
+    agents: { requireInitiator: () => ({}) }, llm: makeFixtureLlm(),
   })
   return { tool: definedTools.find((t) => t.name === 'wf_run'), handlers, fs, sub, captured }
 }

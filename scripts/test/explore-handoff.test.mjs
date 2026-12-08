@@ -12,11 +12,15 @@ import { exploreHandoffContract } from '../explore-handoff.mjs'
 import { compileBlueprint } from '../generate.mjs'
 import { runGeneratedScript } from './helpers/runtime-harness.mjs'
 
+// 真机 Seatbelt 用例要求本进程可 sandbox_apply；嵌套沙箱（CI/代理会话）不可验证
+// 时跳过并如实标注，不冒充已验证。
+const seatbeltApplicable = process.platform === 'darwin' && spawnSync('/usr/bin/sandbox-exec', ['-p', '(version 1)', '/bin/true'], { encoding: 'utf8' }).status === 0
+
 const require = createRequire(import.meta.url)
 const provider = require('../node-provider-core.cjs')
 const blueprint = JSON.parse(readFileSync(new URL('../../templates/wf-explore.json', import.meta.url)))
 const seatbeltTestOptions = {
-  skip: process.platform !== 'darwin' ? '真实 Seatbelt 仅支持 macOS；本平台未验证隔离保证' : false,
+  skip: !seatbeltApplicable ? '真实 Seatbelt 仅支持 macOS 且要求本进程可 sandbox_apply；本环境未验证隔离保证' : false,
 }
 const plan = {
   route: 'PLAN_READY', round_type: 'BROAD', research_question: '实际文件能否交接？',

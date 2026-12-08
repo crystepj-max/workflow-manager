@@ -47,7 +47,6 @@ try {
     runtime_files: config.runtime_files,
     dsh_home: config.dsh_home,
     loopback_port: config.loopback_port,
-    api_key: process.env.DEEPSEEK_API_KEY,
     argv: process.argv.slice(2),
   })
 
