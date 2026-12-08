@@ -187,9 +187,9 @@ test('usage：跨内置+用户模板统计；profile 大小写/规范化不敏�
   assert.equal(r.refs[0].builtin, true)
 })
 
-test('usage：草稿取代同 id 持久化版本；无 id 草稿独立计入；失败 fail-closed', async () => {
+test('usage：未保存草稿不得遮蔽同 id 落盘引用；草稿新增引用独立计入；失败 fail-closed (A4)', async () => {
   const l = lib()
-  // 草稿移除全部引用 → 持久化版本被取代（零引用）
+  // 草稿移除全部引用 → 落盘模板仍在使用，持久化引用必须保留（草稿须保存后才解除拦截）
   let r = await l.execute({
     operation: 'usage', id: 'dev',
     facts: {
@@ -200,7 +200,22 @@ test('usage：草稿取代同 id 持久化版本；无 id 草稿独立计入；�
       },
     },
   })
-  assert.equal(r.count, 0, '草稿无引用时持久化引用被取代')
+  assert.equal(r.count, 1, '未保存草稿移除引用时，落盘模板引用仍须保留')
+  assert.equal(r.refs[0].workflowId, 'wf-a')
+  assert.equal(r.refs[0].draft, undefined)
+  // 同 id 落盘模板无引用但草稿新增引用 → 草稿引用同样计入并标记 draft:true
+  r = await l.execute({
+    operation: 'usage', id: 'dev',
+    facts: {
+      workflows: {
+        state: 'ok',
+        records: [wf('wf-a', 'A', false, ['review'])],
+        draft: { id: 'wf-a', name: 'A', nodes: [{ id: 'n0', label: 'N0', profile: 'dev' }] },
+      },
+    },
+  })
+  assert.equal(r.count, 1)
+  assert.equal(r.refs[0].draft, true)
   // 无 id 草稿独立计入
   r = await l.execute({
     operation: 'usage', id: 'dev',

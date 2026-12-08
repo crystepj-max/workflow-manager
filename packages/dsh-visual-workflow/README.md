@@ -7,13 +7,14 @@ DSH 动态双半插件：在 Web 设置页提供「工作流」section——模�
 ```
 packages/dsh-visual-workflow/
 ├── src/
-│   ├── host.js            # 宿主半：DSL 校验（Gold-Band 同构规则）+ 编译 + RPC + wf_run 工具 + 运行状态跟踪
+│   ├── host.js            # 宿主半：DSL 校验（Gold-Band 同构规则）+ 编译 + RPC + wf_run / wf_control / vwf_workspace / vwf_author / vwf_debug 工具 + 运行状态跟踪
 │   └── client.js          # 客户端半：模板库 + 全局编辑层（画布/配置面板/校验弹窗/JSON tab）+ 运行看板
 ├── scripts/
 │   ├── build-bundle.mjs   # src → dist + .src-stamp.json
 │   └── check-dist-fresh.mjs
 ├── tests/
 │   ├── host.test.mjs      # host 单测（双根加载/校验/编译/撞名/RPC/回退/异源）
+│   ├── vwf-author.test.mjs # vwf_author 对话构建工具单测与集成测试（模板/角色/内置模型覆盖/Probe）
 │   ├── client.smoke.mjs   # jsdom 冒烟
 │   ├── static-bundle.test.mjs  # 无 harness 静态 Host / dist apply
 │   └── dist-fresh.test.mjs     # dist 新鲜度 + dsh-tools 声明可移植/同源校验
@@ -124,13 +125,18 @@ dsh --profile web --dump-config | grep visual-workflow   # 可见 patch 层
 | RPC | 说明 |
 |---|---|
 | `vwf.workflows.list / save / remove` | 模板库 CRUD：双根加载（内置 `.generated/` 只读 + 用户 `~/.dsh/visual-workflow/templates/` 可写）；save 撞名拒绝 + 同步编译 skill（save 即闭环）；remove 仅用户 + 同步删 skill。内置模板不经 save，其技能包由 `npm run install:builtin-skills` 单独安装到 `~/.dsh/skills/<id>/` |
+| `vwf.workflows.modelOverride.get / save / clear` | 官方内置模板模型覆盖读取、保存（仅限正式内置模板且拒绝空覆盖）与清除恢复默认 |
 | `vwf.validate` | 统一校验管道（T-IMP-13）：sanitize → 逆投影蓝图 → 校验内核 validateBlueprint（含业务规则层与 requireModels），返回 `{ok, errors, fieldErrors, sanitized, warnings}`（fieldErrors 键形如 `node:<id>:<field>` / `edge:<i>:<field>` / `control:<field>`） |
+| `vwf.probe` | 实时模型连通性探针：先静态校验（失败短路 `stage: "static"`），通过后对去重 `provider/model` 发起最小真实探测（支持 `force` 跳过短时缓存） |
 | `vwf.script` | 统一编译器管道（T-IMP-12）：DSL → `scripts/generate.mjs compileBlueprint` 译文（CLI 兜底），返回脚本全文、meta 与 engineAvailable。`vwf.compile` 已随统一编译器删除 |
 | `vwf.run.control` | 原 Run 控制：pause / interrupt / guidance 保持原语义；decision / recover 接收 logical_run_id、当前 run_id 与 snapshot_revision，决定额外携 decision_id / user_choice / reason，恢复按 `record.recovery` 规则携 `model_overrides`（模型类受阻必填，非模型可恢复受阻可选）。来源由宿主确定 |
 | `vwf.state` | 运行状态（runId → status/phase/agents/logs） |
 | `vwf.models` | 对接 DSH 宿主 `llm` 服务的 provider/model 列表（编辑器的 Agent/模型下拉数据源） |
+| `vwf.outcomePresets.list` | 内置业务结果预设（Outcome Presets）清单 |
 | `vwf.roles / roles.get / roles.usage / roles.validate` | 角色库（issue-58/81）：内置 12 角色（清单事实源 `dsh/roles/builtin-roles.json`）+ 自定义（工作区 `dsh/roles/*.md`）+ 打包回退；决策内核 `scripts/role-library.cjs`（名称规则/来源优先级/摘要/引用统计/CRUD 裁决），`vwf.roles.validate` 为客户端权威名称校验；core 不可用时降级为内置只读清单 |
 | `vwf.roles.create / update / remove` | 自定义角色生命周期：内核裁决（内置只读、重命名零引用、引用阻止删除）→ Host 适配器执行（写盘/重命名回滚/删除） |
+
+配套 AI 工具 `vwf_author`（在 `agents` 可用时随宿主一起注册）直接复用上述 17 个权威 RPC，与 `dsh/skills/workflow-authoring/` 共同构成对话式工作流与角色构建闭环。
 
 ## 测试
 

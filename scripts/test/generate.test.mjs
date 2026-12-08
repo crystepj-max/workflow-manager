@@ -3,11 +3,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { readFileSync, writeFileSync, readdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
-import { compileBlueprint, generateAll, generateUserSkill, projectToVwf, skillWrap, writeUserSkill, collectBuiltinRoles, loadBuiltinRoleIds, loadBuiltinRoleDefs } from '../generate.mjs';
+import { compileBlueprint, generateAll, generateUserSkill, projectToVwf, skillWrap, writeUserSkill, restoreUserSkill, collectBuiltinRoles, loadBuiltinRoleIds, loadBuiltinRoleDefs } from '../generate.mjs';
 import { generateBaseline, generateInTemp, loadBaseline, makeFixtureRolesDir } from './helpers/baseline-harness.mjs';
 import { runGeneratedScript } from './helpers/runtime-harness.mjs';
 
@@ -637,4 +637,342 @@ test('S4 捆绑角色：profile 含路径穿越被拒绝（Codex 第四轮 P1）
   const traversal = { nodes: [{ id: 'n1', profile: '../../AGENTS' }, { id: 'n2', profile: 'a/b' }, { id: 'n3', profile: 'dev' }] }
   const out = collectBuiltinRoles(traversal, dir)
   assert.deepEqual([...out.keys()], ['roles/dev.md'], '仅安全标识被捆绑')
+})
+
+test('PR#393 A1：writeUserSkill 换入重命名失败时恢复旧受管技能且零残留', () => {
+  const tmp = makeTmp()
+  try {
+    const first = writeUserSkill(bp, tmp, realIo)
+    assert.equal(first.ok, true, first.error)
+    const sentinel = path.join(first.dir, 'SKILL.md')
+    const prevSkillMd = readFileSync(sentinel, 'utf8')
+
+    let renameCount = 0
+    const failingRenameIo = {
+      ...realIo,
+      lstatSync: (p) => fs.lstatSync(p),
+      renameSync: (from, to) => {
+        renameCount++
+        if (renameCount === 2) throw new Error('模拟换入失败 EIO')
+        return fs.renameSync(from, to)
+      },
+    }
+    const updatedBp = { ...bp, displayName: '更新失败版' }
+    const r = writeUserSkill(updatedBp, tmp, failingRenameIo)
+    assert.equal(r.ok, false)
+    assert.equal(readFileSync(sentinel, 'utf8'), prevSkillMd, '换入失败时旧受管技能必须完整恢复')
+    const kids = fs.readdirSync(tmp)
+    assert.deepEqual(kids, [bp.id], '不得残留 .tmp- 或 .bak- 目录')
+  } finally { rmTmp(tmp) }
+})
+
+test('PR#393 A2：writeUserSkill 与 CLI remove-user 归属守卫拒绝覆盖或误删独立技能与软链', () => {
+  const tmp = makeTmp()
+  try {
+    const genCli = path.join(here, '..', 'generate.mjs')
+    // 1. 独立技能目录（无 meta.json）
+    const foreignDir = path.join(tmp, bp.id)
+    fs.mkdirSync(foreignDir, { recursive: true })
+    fs.writeFileSync(path.join(foreignDir, 'SKILL.md'), '# 独立技能\n')
+    const r1 = writeUserSkill(bp, tmp, realIo)
+    assert.equal(r1.ok, false)
+    assert.equal(r1.code, 'SKILL_CONFLICT')
+    assert.equal(readFileSync(path.join(foreignDir, 'SKILL.md'), 'utf8'), '# 独立技能\n')
+
+    const rmForeign = JSON.parse(execFileSync(process.execPath, [genCli, 'remove-user', foreignDir, bp.id], { encoding: 'utf8' }))
+    assert.equal(rmForeign.removed, false)
+    assert.equal(rmForeign.reason, 'foreign')
+    assert.ok(fs.existsSync(path.join(foreignDir, 'SKILL.md')), 'remove-user 不得误删独立技能')
+    rmSync(foreignDir, { recursive: true, force: true })
+
+    // 2. 符号链接技能
+    const linkTarget = path.join(tmp, '_real-foreign')
+    fs.mkdirSync(linkTarget, { recursive: true })
+    fs.writeFileSync(path.join(linkTarget, 'SKILL.md'), '# 外部目标\n')
+    fs.symlinkSync(linkTarget, foreignDir)
+    const r2 = writeUserSkill(bp, tmp, realIo)
+    assert.equal(r2.ok, false)
+    assert.equal(r2.code, 'SKILL_CONFLICT')
+    const rmLink = JSON.parse(execFileSync(process.execPath, [genCli, 'remove-user', foreignDir, bp.id], { encoding: 'utf8' }))
+    assert.equal(rmLink.removed, false)
+    assert.equal(rmLink.reason, 'foreign')
+    assert.ok(fs.lstatSync(foreignDir).isSymbolicLink(), 'remove-user 不得删软链')
+    fs.unlinkSync(foreignDir)
+
+    // 3. 正常受管技能创建 → --new 撞名拒绝 → 更新放行 → remove-user 正常清理
+    const okNew = writeUserSkill(bp, tmp, realIo, undefined, { isNew: true })
+    assert.equal(okNew.ok, true, okNew.error)
+    const meta = JSON.parse(readFileSync(path.join(okNew.dir, 'meta.json'), 'utf8'))
+    assert.equal(meta.managedBy, 'dsh-visual-workflow')
+    assert.equal(meta.templateId, bp.id)
+    const rejectSecondNew = writeUserSkill(bp, tmp, realIo, undefined, { isNew: true })
+    assert.equal(rejectSecondNew.ok, false)
+    assert.equal(rejectSecondNew.code, 'SKILL_CONFLICT')
+    const rmManaged = JSON.parse(execFileSync(process.execPath, [genCli, 'remove-user', okNew.dir, bp.id], { encoding: 'utf8' }))
+    assert.equal(rmManaged.removed, true)
+    assert.equal(fs.existsSync(okNew.dir), false)
+  } finally { rmTmp(tmp) }
+})
+
+test('PR#393 A5：真实 CLI generate.mjs user 打包并内联独立项目的自定义角色，同时内置角色坚持权威快照', () => {
+  const tmp = makeTmp()
+  try {
+    const projectRoles = path.join(tmp, 'proj', 'dsh', 'roles')
+    const skillOut = path.join(tmp, 'skills')
+    fs.mkdirSync(projectRoles, { recursive: true })
+    fs.mkdirSync(skillOut, { recursive: true })
+    const customBody = '# 项目安全审计员\n\n仅审查独立项目自定义安全边界。\n'
+    fs.writeFileSync(path.join(projectRoles, 'proj-sec.md'), customBody, 'utf8')
+    fs.writeFileSync(path.join(projectRoles, 'dev.md'), '# 伪造的内置开发角色\n', 'utf8')
+
+    const customBp = {
+      id: 'proj-sec-flow',
+      displayName: '项目安全流程',
+      entry: 'dev',
+      control: { maxRounds: 3 },
+      bindings: {
+        models: {
+          dev: { provider: 'deepseek-official', model: 'deepseek-flash' },
+          audit: { provider: 'deepseek-official', model: 'deepseek-v4-pro' },
+        },
+      },
+      nodes: [
+        { id: 'dev', profile: 'dev', label: '开发', goal: '实现变更' },
+        { id: 'audit', profile: 'proj-sec', label: '安全审计', goal: '审计变更' },
+      ],
+      edges: [
+        { from: 'dev', to: 'audit', on: 'success' },
+        { from: 'dev', to: '$end', on: 'failure' },
+        { from: 'audit', to: '$end', on: 'success' },
+        { from: 'audit', to: 'dev', on: 'failure' },
+      ],
+    }
+    const bpFile = path.join(tmp, 'proj-sec-flow.json')
+    fs.writeFileSync(bpFile, JSON.stringify(customBp, null, 2), 'utf8')
+
+    const genCli = path.join(here, '..', 'generate.mjs')
+    execFileSync(process.execPath, [genCli, 'user', bpFile, skillOut, '--custom-roles-dir', projectRoles, '--new'], { encoding: 'utf8' })
+
+    const outDir = path.join(skillOut, 'proj-sec-flow')
+    const bundledCustom = readFileSync(path.join(outDir, 'roles', 'proj-sec.md'), 'utf8')
+    assert.equal(bundledCustom, customBody, '独立项目的自定义角色必须打包进 roles/proj-sec.md')
+    const script = readFileSync(path.join(outDir, 'script.mjs'), 'utf8')
+    assert.ok(script.includes(JSON.stringify(customBody)), '独立项目的自定义角色正文必须内联进 script.mjs ROLE_DEFS')
+
+    const bundledDev = readFileSync(path.join(outDir, 'roles', 'dev.md'), 'utf8')
+    const officialDev = readFileSync(path.join(here, '..', '..', 'dsh', 'roles', 'dev.md'), 'utf8')
+    assert.equal(bundledDev, officialDev, '内置角色必须坚持插件权威快照，不得被项目同名文件覆盖')
+    assert.ok(!script.includes('伪造的内置开发角色'), 'script.mjs 不得内联伪造的内置角色')
+  } finally { rmTmp(tmp) }
+})
+
+test('PR#393 R2 A1：keepBackupPath + restoreUserSkill 按原始备份逐字节恢复（含项目中已删自定义角色）且拒绝覆盖独立技能', () => {
+  const tmp = makeTmp()
+  try {
+    const projectRoles = path.join(tmp, 'proj', 'dsh', 'roles')
+    const skillOut = path.join(tmp, 'skills')
+    fs.mkdirSync(projectRoles, { recursive: true })
+    fs.mkdirSync(skillOut, { recursive: true })
+    const legacyRole = '# 历史自定义角色 V1\n\n项目随后将删除此文件，用于验证必须按备份原样恢复。\n'
+    fs.writeFileSync(path.join(projectRoles, 'legacy-r2.md'), legacyRole, 'utf8')
+
+    const v1Bp = {
+      id: 'r2-backup-flow',
+      displayName: '原版 V1',
+      entry: 'audit',
+      control: { maxRounds: 2 },
+      bindings: { models: { audit: { provider: 'deepseek-official', model: 'deepseek-v4-pro' } } },
+      nodes: [{ id: 'audit', profile: 'legacy-r2', label: '审计 V1', goal: '按 V1 角色审计' }],
+      edges: [
+        { from: 'audit', to: '$end', on: 'success' },
+        { from: 'audit', to: '$end', on: 'failure' },
+      ],
+    }
+    const v2Bp = {
+      id: 'r2-backup-flow',
+      displayName: '新版 V2',
+      entry: 'dev',
+      control: { maxRounds: 2 },
+      bindings: { models: { dev: { provider: 'deepseek-official', model: 'deepseek-flash' } } },
+      nodes: [{ id: 'dev', profile: 'dev', label: '开发 V2', goal: '移除历史角色的新版' }],
+      edges: [
+        { from: 'dev', to: '$end', on: 'success' },
+        { from: 'dev', to: '$end', on: 'failure' },
+      ],
+    }
+
+    const r1 = writeUserSkill(v1Bp, skillOut, realIo, undefined, { customRolesDirs: [projectRoles], isNew: true })
+    assert.equal(r1.ok, true, r1.error)
+    const finalDir = r1.dir
+    const v1Snapshot = {
+      skill: readFileSync(path.join(finalDir, 'SKILL.md'), 'utf8'),
+      script: readFileSync(path.join(finalDir, 'script.mjs'), 'utf8'),
+      meta: readFileSync(path.join(finalDir, 'meta.json'), 'utf8'),
+      role: readFileSync(path.join(finalDir, 'roles', 'legacy-r2.md'), 'utf8'),
+    }
+    assert.equal(v1Snapshot.role, legacyRole)
+
+    // 删除项目中的 legacy-r2.md：若靠重新编译根本无法还原 V1 原始字节
+    fs.unlinkSync(path.join(projectRoles, 'legacy-r2.md'))
+
+    const bakPath = path.join(skillOut, '.r2-backup-flow.bak-test')
+    const r2 = writeUserSkill(v2Bp, skillOut, realIo, undefined, { customRolesDirs: [projectRoles], keepBackupPath: bakPath })
+    assert.equal(r2.ok, true, r2.error)
+    assert.equal(r2.backupDir, bakPath)
+    assert.ok(fs.existsSync(bakPath), 'keepBackupPath 模式下旧技能备份必须保留')
+    assert.equal(fs.existsSync(path.join(finalDir, 'roles', 'legacy-r2.md')), false, 'V2 已不再包含旧角色')
+
+    // 经 CLI restore-user 从原始备份原样恢复
+    const genCli = path.join(here, '..', 'generate.mjs')
+    const rbOut = JSON.parse(execFileSync(process.execPath, [genCli, 'restore-user', finalDir, 'r2-backup-flow', bakPath], { encoding: 'utf8' }))
+    assert.equal(rbOut.ok, true)
+    assert.equal(rbOut.restored, true)
+    assert.equal(readFileSync(path.join(finalDir, 'SKILL.md'), 'utf8'), v1Snapshot.skill)
+    assert.equal(readFileSync(path.join(finalDir, 'script.mjs'), 'utf8'), v1Snapshot.script)
+    assert.equal(readFileSync(path.join(finalDir, 'meta.json'), 'utf8'), v1Snapshot.meta)
+    assert.equal(readFileSync(path.join(finalDir, 'roles', 'legacy-r2.md'), 'utf8'), v1Snapshot.role, '已从项目删除的旧角色必须原样字节恢复')
+    assert.deepEqual(fs.readdirSync(skillOut), ['r2-backup-flow'], '恢复后不得残留 .bak- 或 .rb- 目录')
+
+    // 归属守卫：若目标被换成独立技能，restoreUserSkill 必须拒绝覆盖
+    const bak2 = path.join(skillOut, '.r2-backup-flow.bak-guard')
+    fs.renameSync(finalDir, bak2)
+    fs.mkdirSync(finalDir, { recursive: true })
+    fs.writeFileSync(path.join(finalDir, 'SKILL.md'), '# 独立技能\n', 'utf8')
+    const guard = restoreUserSkill(finalDir, 'r2-backup-flow', bak2, realIo)
+    assert.equal(guard.ok, false)
+    assert.match(guard.error, /不是当前工作流受管技能/)
+    assert.equal(readFileSync(path.join(finalDir, 'SKILL.md'), 'utf8'), '# 独立技能\n')
+  } finally { rmTmp(tmp) }
+})
+
+test('PR#393 R4 A7：detach-user 只做原子摘下（内容完整），purge 失败绝不把残缺目录移回正式路径', () => {
+  const tmp = makeTmp()
+  try {
+    const skillOut = path.join(tmp, 'skills')
+    fs.mkdirSync(skillOut, { recursive: true })
+    const created = writeUserSkill(bp, skillOut, realIo, undefined, { isNew: true })
+    assert.equal(created.ok, true, created.error)
+    const finalDir = created.dir
+    const trashDir = path.join(skillOut, '.detached-' + bp.id)
+    const genCli = path.join(here, '..', 'generate.mjs')
+
+    // 1) detach-user：正式路径消失，隔离目录内容完整（三件套齐全）
+    const det = JSON.parse(execFileSync(process.execPath, [genCli, 'detach-user', finalDir, bp.id, '--to', trashDir], { encoding: 'utf8' }))
+    assert.equal(det.ok, true)
+    assert.equal(det.detached, true)
+    assert.equal(fs.existsSync(finalDir), false, '正式路径已摘除')
+    for (const rel of ['SKILL.md', 'script.mjs', 'meta.json']) {
+      assert.ok(fs.existsSync(path.join(trashDir, rel)), '隔离目录必须是完整备份：' + rel)
+    }
+
+    // 2) purge-user 正常清理
+    const pg = JSON.parse(execFileSync(process.execPath, [genCli, 'purge-user', trashDir], { encoding: 'utf8' }))
+    assert.equal(pg.purged, true)
+    assert.equal(fs.existsSync(trashDir), false)
+
+    // 3) 注入「单次 unlink 失败」：残件只能留在隔离路径，正式路径绝不被残缺目录占回
+    //    用进程级 fs hook 命中 geteuid==0 / Windows 上 chmod 不生效的环境也无所谓：
+    //    直接改写 js 层的 unlinkSync 行为，跨平台稳定命中目标分支。
+    const r2 = writeUserSkill(bp, skillOut, realIo, undefined, { isNew: true })
+    assert.equal(r2.ok, true, r2.error)
+    const trash2 = path.join(skillOut, '.detached-2')
+    execFileSync(process.execPath, [genCli, 'detach-user', r2.dir, bp.id, '--to', trash2], { encoding: 'utf8' })
+    const hookDir = path.join(tmp, 'hook')
+    fs.mkdirSync(hookDir, { recursive: true })
+    const hookFile = path.join(hookDir, 'fail-unlink.cjs')
+    fs.writeFileSync(hookFile, [
+      "const fs = require('fs');",
+      "const target = process.env.FAIL_UNLINK_TARGET;",
+      "const orig = fs.unlinkSync;",
+      "fs.unlinkSync = function (p) {",
+      "  if (String(p) === target) { const e = new Error('simulated EACCES unlink'); e.code = 'EACCES'; throw e; }",
+      "  return orig.apply(fs, arguments);",
+      "};",
+    ].join('\n'), 'utf8')
+    const blockedRel = path.join(trash2, 'script.mjs')
+    const res = spawnSync(process.execPath, ['-r', hookFile, genCli, 'purge-user', trash2], {
+      encoding: 'utf8',
+      env: { ...process.env, FAIL_UNLINK_TARGET: blockedRel },
+    })
+    assert.notEqual(res.status, 0, '清理不完整必须返回非零退出码：' + (res.stderr || ''))
+    assert.equal(fs.existsSync(r2.dir), false, '清理失败时正式路径必须保持已摘除状态，不得被残缺目录占回')
+    assert.ok(fs.existsSync(blockedRel), '未被删除的残件留在隔离路径')
+    assert.equal(fs.existsSync(path.join(trash2, 'SKILL.md')), false, '其余文件已删——正因如此绝不可移回正式路径')
+  } finally { rmTmp(tmp) }
+})
+
+test('PR#393 R5 A6：首次安装以单次原子拒绝覆盖发布，中断任何时刻都不留空占位，能力缺失时在创建入口前失败', () => {
+  const tmp = makeTmp()
+  try {
+    const installer = path.join(here, '..', '..', 'dsh', 'install-workflow-authoring.sh')
+    const src = readFileSync(installer, 'utf8')
+
+    // 源码不变量
+    assert.match(src, /atomic_publish_exclusive\(\)/, '必须使用单次原子拒绝覆盖发布原语')
+    assert.match(src, /RENAME_EXCL|renameatx_np/, 'macOS 走 renameatx_np(RENAME_EXCL)')
+    assert.match(src, /RENAME_NOREPLACE|renameat2/, 'Linux 走 renameat2(RENAME_NOREPLACE)')
+    assert.doesNotMatch(src, /atomic_publish_new_dir/, '不得保留 mkdir 占位 + 二次 rename 的中间态实现')
+    assert.doesNotMatch(src, /lexists\(dst\)[\s\S]{0,200}os\.rename\(/, '不得保留 lexists+os.rename 检查窗口')
+    assert.doesNotMatch(src, /mv "\$src" "\$dst"/, '不得用 mv 发布（目标为目录时是移入而非替换）')
+
+    // 该原语依赖 renameatx_np(RENAME_EXCL) / renameat2(RENAME_NOREPLACE)，仅 Darwin/Linux 可用。
+    // Windows（含 Git Bash）上能力缺失，按脚本契约只应「创建正式入口前失败」——
+    // 成功路径与占用路径只在支持原语的平台断言，避免平台差异导致用例失真。
+    const supportsExclusiveRename = process.platform === 'darwin' || process.platform === 'linux'
+
+    // 用真实 python3 的 ctypes 原语不方便注入中断，这里直接抽取 shell 函数独立驱动
+    const driver = path.join(tmp, 'drive.sh')
+    const fnSrc = src.slice(src.indexOf('atomic_publish_exclusive() {'), src.indexOf('\n}', src.indexOf('atomic_publish_exclusive() {')) + 2)
+    fs.writeFileSync(driver, 'set -uo pipefail\n' + fnSrc + '\natomic_publish_exclusive "$1" "$2"\necho "rc=$?"\n', 'utf8')
+    const runDriver = (stage, dest, env) => spawnSync('bash', [driver, stage, dest], { encoding: 'utf8', ...(env ? { env } : {}) })
+
+    if (supportsExclusiveRename) {
+      // 行为 1：目标不存在 → 单次发布成功，正式入口一次成型（无空目录中间态可观察）
+      const okStage = path.join(tmp, 'ok/.stage')
+      fs.mkdirSync(okStage, { recursive: true })
+      fs.writeFileSync(path.join(okStage, 'SKILL.md'), '# v1\n', 'utf8')
+      const okDest = path.join(tmp, 'ok/workflow-authoring')
+      const r1 = runDriver(okStage, okDest)
+      assert.match(r1.stdout, /rc=0/)
+      assert.equal(readFileSync(path.join(okDest, 'SKILL.md'), 'utf8'), '# v1\n')
+      assert.equal(fs.existsSync(okStage), false, '暂存目录已被整体重命名，不留残壳')
+
+      // 行为 2：目标已被占用（含「他进程刚建的空目录」）→ rc=2，双方都保持原样
+      const concurrent = path.join(tmp, 'occupied/workflow-authoring')
+      fs.mkdirSync(concurrent, { recursive: true })
+      const s2 = path.join(tmp, 'occupied/.stage')
+      fs.mkdirSync(s2, { recursive: true })
+      fs.writeFileSync(path.join(s2, 'SKILL.md'), '# v2\n', 'utf8')
+      const r2 = runDriver(s2, concurrent)
+      assert.match(r2.stdout, /rc=2/, '目标已存在必须返回 2（保留现场失败）')
+      assert.equal(fs.existsSync(path.join(s2, 'SKILL.md')), true, '失败时暂存目录必须完整保留')
+      assert.equal(fs.readdirSync(concurrent).length, 0, '并发出现的空目录不得被替换成安装内容')
+    } else {
+      // 不支持原语的平台：任何一次发布都必须失败，且正式路径不得被创建
+      const stage = path.join(tmp, 'nonsup/.stage')
+      fs.mkdirSync(stage, { recursive: true })
+      fs.writeFileSync(path.join(stage, 'SKILL.md'), '# non\n', 'utf8')
+      const dest = path.join(tmp, 'nonsup/workflow-authoring')
+      const r = runDriver(stage, dest)
+      assert.match(r.stdout, /rc=1/, '不支持原子拒绝覆盖时必须返回 1')
+      assert.equal(fs.existsSync(dest), false, '能力缺失时不得创建正式入口')
+      assert.equal(fs.existsSync(path.join(stage, 'SKILL.md')), true, '暂存目录保持完整')
+    }
+
+    // 行为 3：能力不可用（无 python3）→ rc=1，且在创建正式入口前失败（目标始终不存在）
+    const noPyBin = path.join(tmp, 'nopy')
+    fs.mkdirSync(noPyBin, { recursive: true })
+    for (const tool of ['bash']) {
+      const resolved = spawnSync('which', [tool], { encoding: 'utf8' }).stdout.trim()
+      if (resolved && fs.existsSync(resolved)) fs.symlinkSync(resolved, path.join(noPyBin, tool))
+    }
+    const s3 = path.join(tmp, 'nopy-case/.stage')
+    fs.mkdirSync(s3, { recursive: true })
+    fs.writeFileSync(path.join(s3, 'SKILL.md'), '# v3\n', 'utf8')
+    const noPyDest = path.join(tmp, 'nopy-case/workflow-authoring')
+    const r3 = runDriver(s3, noPyDest, { PATH: noPyBin })
+    assert.match(r3.stdout, /rc=1/, '能力不可用必须返回 1')
+    assert.equal(fs.existsSync(noPyDest), false, '能力不可用时绝不在正式路径留下任何东西')
+    assert.equal(fs.existsSync(path.join(s3, 'SKILL.md')), true, '暂存目录保持完整')
+  } finally { rmTmp(tmp) }
 })

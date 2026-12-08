@@ -226,34 +226,44 @@ function createRoleLibrary(rawManifest) {
     return null
   }
 
-  // 引用统计：全部工作流 + 可选开放草稿；草稿取代同 id 持久化版本；profile 按 roleKey 匹配。
+  // 引用统计：全部落盘工作流 + 可选开放草稿；profile 按 roleKey 匹配。
+  // A4：持久化模板的引用必须始终保留——未保存草稿中移除角色不得遮蔽磁盘上仍在
+  // 使用该角色的模板；草稿解除引用须在模板保存落盘后才生效。
   // workflows 事实 = { state:'ok'|'error', message?, records:[{workflowId,workflowName,builtin,nodes:[{id,label,profile}]}], draft? }
   function usage(facts, id) {
     const wf = (facts && facts.workflows) || { state: 'error', message: '引用事实缺失' }
     if (wf.state === 'error') return { error: wf.message || '引用统计失败' }
     const target = roleKey(id)
-    const wfRefs = new Map()
-    const add = (rec) => {
+    const refs = []
+    const persistedById = new Map()
+    const matchNodes = (list) => {
       const nodes = []
-      for (const n of rec.nodes || []) {
+      for (const n of list || []) {
         if (n && typeof n.profile === 'string' && roleKey(n.profile) === target) nodes.push({ id: n.id, label: n.label || n.id })
       }
-      if (!nodes.length) {
-        // 草稿里已移除全部引用 → 草稿状态取代持久化快照
-        if (rec.draft) wfRefs.delete(String(rec.workflowId))
-        return
-      }
+      return nodes
+    }
+    for (const rec of wf.records || []) {
+      const nodes = matchNodes(rec.nodes)
+      if (!nodes.length) continue
       const ref = { workflowId: String(rec.workflowId), workflowName: String(rec.workflowName), builtin: !!rec.builtin, nodes }
-      if (rec.draft) ref.draft = true
-      wfRefs.set(ref.workflowId, ref)
+      refs.push(ref)
+      persistedById.set(ref.workflowId, ref)
     }
-    for (const rec of wf.records || []) add(rec)
     if (wf.draft) {
-      // 草稿键：有 id 取代同 id 持久化版本；无 id 以 draft: 前缀独立计入（与线上语义一致）
-      const draftId = wf.draft.id || ('draft:' + String(wf.draft.name || '未保存草稿'))
-      add({ workflowId: draftId, workflowName: wf.draft.name || '未保存草稿', builtin: false, nodes: wf.draft.nodes, draft: true })
+      const nodes = matchNodes(wf.draft.nodes)
+      if (nodes.length) {
+        const rawId = wf.draft.id ? String(wf.draft.id) : null
+        const persisted = rawId ? persistedById.get(rawId) : null
+        const extraNodes = persisted
+          ? nodes.filter((n) => !persisted.nodes.some((p) => p.id === n.id))
+          : nodes
+        if (extraNodes.length) {
+          const draftId = rawId ? ('draft:' + rawId) : ('draft:' + String(wf.draft.name || '未保存草稿'))
+          refs.push({ workflowId: draftId, workflowName: wf.draft.name || rawId || '未保存草稿', builtin: false, nodes: extraNodes, draft: true })
+        }
+      }
     }
-    const refs = Array.from(wfRefs.values())
     const count = refs.reduce((sum, r) => sum + (r.nodes || []).length, 0)
     return { count, refs }
   }
