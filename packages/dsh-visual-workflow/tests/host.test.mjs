@@ -285,7 +285,9 @@ test('remove：用户模板可删（蓝图+skill 同步删）；生成物内置/
   assert.ok(!fs._files.has(USER_DIR + '/t1.json'), '蓝图已删')
   const rmCalls = sub._calls.filter(c => c.join(' ').includes('rmSync')).map(c => c.join(' '))
   assert.ok(rmCalls.some(s => s.includes(USER_DIR + '/t1.json')), '蓝图 rm 调用')
-  assert.ok(sub._calls.some(c => c.join(' ').includes('generate.mjs') && c.join(' ').includes('remove-user') && c.join(' ').includes(SKILL_ROOT + '/t1')), 'skill 目录经归属校验 remove-user 清理')
+  const cliCalls = sub._calls.map(c => c.join(' '))
+  assert.ok(cliCalls.some(s => s.includes('generate.mjs') && s.includes('detach-user') && s.includes(SKILL_ROOT + '/t1')), '受管技能经 detach-user 原子摘下')
+  assert.ok(cliCalls.some(s => s.includes('generate.mjs') && s.includes('purge-user')), '模板删除提交后经 purge-user 清理隔离目录')
   // 所有子进程 spawn 必须移除宿主注入的 NODE_OPTIONS（WorkBuddy safe-delete 钩子拦截 rmSync）
   const rmSpecs = sub._specs.filter(s => s.argv.join(' ').includes('rmSync'))
   assert.ok(rmSpecs.length >= 1, 'rmSync spawn 调用存在')

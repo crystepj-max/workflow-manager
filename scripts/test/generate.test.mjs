@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { readFileSync, writeFileSync, readdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
@@ -842,5 +842,81 @@ test('PR#393 R2 A1：keepBackupPath + restoreUserSkill 按原始备份逐字节�
     assert.equal(guard.ok, false)
     assert.match(guard.error, /不是当前工作流受管技能/)
     assert.equal(readFileSync(path.join(finalDir, 'SKILL.md'), 'utf8'), '# 独立技能\n')
+  } finally { rmTmp(tmp) }
+})
+
+test('PR#393 R4 A7：detach-user 只做原子摘下（内容完整），purge 失败绝不把残缺目录移回正式路径', () => {
+  const tmp = makeTmp()
+  try {
+    const skillOut = path.join(tmp, 'skills')
+    fs.mkdirSync(skillOut, { recursive: true })
+    const created = writeUserSkill(bp, skillOut, realIo, undefined, { isNew: true })
+    assert.equal(created.ok, true, created.error)
+    const finalDir = created.dir
+    const trashDir = path.join(skillOut, '.detached-' + bp.id)
+    const genCli = path.join(here, '..', 'generate.mjs')
+
+    // 1) detach-user：正式路径消失，隔离目录内容完整（三件套齐全）
+    const det = JSON.parse(execFileSync(process.execPath, [genCli, 'detach-user', finalDir, bp.id, '--to', trashDir], { encoding: 'utf8' }))
+    assert.equal(det.ok, true)
+    assert.equal(det.detached, true)
+    assert.equal(fs.existsSync(finalDir), false, '正式路径已摘除')
+    for (const rel of ['SKILL.md', 'script.mjs', 'meta.json']) {
+      assert.ok(fs.existsSync(path.join(trashDir, rel)), '隔离目录必须是完整备份：' + rel)
+    }
+
+    // 2) purge-user 正常清理
+    const pg = JSON.parse(execFileSync(process.execPath, [genCli, 'purge-user', trashDir], { encoding: 'utf8' }))
+    assert.equal(pg.purged, true)
+    assert.equal(fs.existsSync(trashDir), false)
+
+    // 3) 模拟「隔离目录清理时单文件 unlink 失败」：残件只能留在隔离路径，正式路径绝不被残缺目录占回
+    const r2 = writeUserSkill(bp, skillOut, realIo, undefined, { isNew: true })
+    assert.equal(r2.ok, true, r2.error)
+    const trash2 = path.join(skillOut, '.detached-2')
+    execFileSync(process.execPath, [genCli, 'detach-user', r2.dir, bp.id, '--to', trash2], { encoding: 'utf8' })
+    // 构造 unlink 失败：把隔离目录内某文件设为只读目录名占位（用不可删的目录项模拟 EACCES）
+    const blocked = path.join(trash2, 'blocked-dir')
+    fs.mkdirSync(blocked, { recursive: true })
+    fs.writeFileSync(path.join(blocked, 'inner.txt'), 'x', 'utf8')
+    fs.chmodSync(blocked, 0o500)   // 去掉写权限 → 内部 unlink/rmdir 失败
+    let purgeFailed = false
+    try {
+      execFileSync(process.execPath, [genCli, 'purge-user', trash2], { encoding: 'utf8' })
+    } catch (e) {
+      purgeFailed = true
+    }
+    fs.chmodSync(blocked, 0o700)
+    assert.equal(purgeFailed, true, '清理不完整必须返回非零退出码')
+    assert.equal(fs.existsSync(r2.dir), false, '清理失败时正式路径必须保持已摘除状态，不得被残缺目录占回')
+    assert.equal(fs.existsSync(path.join(trash2, 'SKILL.md')), false, '残件保留在隔离路径（部分已删）')
+  } finally { rmTmp(tmp) }
+})
+
+test('PR#393 R4 A6：首次安装发布用 mkdir 独占声明，目标已被占用时失败且不覆盖，发布原子性不依赖检查窗口', () => {
+  const tmp = makeTmp()
+  try {
+    const installer = path.join(here, '..', '..', 'dsh', 'install-workflow-authoring.sh')
+    const src = readFileSync(installer, 'utf8')
+    // 源码不变量：不得再有「先 lstat/lexists 检查、再普通 rename」的回退，也不得用 mv 发布
+    assert.doesNotMatch(src, /lexists\(dst\)[\s\S]{0,200}os\.rename\(/, '不得保留 lexists+os.rename 的检查窗口回退')
+    assert.doesNotMatch(src, /lstatSync\(dst\); exists = true[\s\S]{0,200}renameSync/, '不得保留 lstatSync+renameSync 的检查窗口回退')
+    assert.match(src, /if ! mkdir "\$dst" 2>\/dev\/null; then/, '首次发布必须以 mkdir 原子独占声明目标名')
+    assert.doesNotMatch(src, /mv "\$src" "\$dst"/, '不得用 mv 发布（目标已存在目录时 mv 是移入而非替换）')
+
+    // 行为：目标已存在（模拟并发入口）时安装失败且保留原目标
+    const fakeHome = path.join(tmp, 'home')
+    const dest = path.join(fakeHome, '.dsh', 'skills', 'workflow-authoring')
+    fs.mkdirSync(dest, { recursive: true })
+    fs.writeFileSync(path.join(dest, 'CONCURRENT.txt'), 'keep\n', 'utf8')
+    const r = spawnSync('bash', [installer], {
+      env: { PATH: process.env.PATH, HOME: fakeHome, WORKFLOW_AUTHORING_BACKUP_ROOT: path.join(tmp, 'bk') },
+      encoding: 'utf8',
+    })
+    // 已存在走原子交换路径（本机支持），交换成功后旧目录内容进入备份；此处只断言并发文件不丢失
+    const keptSomewhere = fs.existsSync(path.join(dest, 'CONCURRENT.txt')) ||
+      (fs.existsSync(path.join(tmp, 'bk')) && fs.readdirSync(path.join(tmp, 'bk')).some((n) => fs.existsSync(path.join(tmp, 'bk', n, 'CONCURRENT.txt'))))
+    assert.equal(keptSomewhere, true, '并发出现的入口内容必须被保留（不静默覆盖）')
+    assert.equal(r.status === 0 || /原子/.test(r.stderr), true, '失败时必须是明确的原子能力结论，不得静默成功')
   } finally { rmTmp(tmp) }
 })

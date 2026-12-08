@@ -59,58 +59,29 @@ sys.exit(0 if rc == 0 else 1)
 PY
 }
 
-# 首次安装原子发布到尚不存在的目标路径（直接作用于目标路径本身，不进入并发出现的目录）。
+# 首次安装原子发布到尚不存在的目标路径（A6：不接受「先检查、再普通 rename」的竞态回退，
+# 也不使用 mv —— mv 在目标已存在目录时是「移入」而非替换，会把暂存目录塞进并发入口里）。
+# 原语 = mkdir 原子独占声明目标名 + rename 覆盖「本次刚创建的空目录」：
+#   - mkdir 失败（EEXIST）说明目标已被他人占用 → 直接失败，绝不触碰该目标；
+#   - 占位空目录由本次独占创建，rename 只可能替换它自己，不存在覆盖他人目录的窗口；
+#   - rename 到非空目录以 ENOTEMPTY 失败且源目录保持完整（已实测）。
+# rename 必须是 rename(2) 语义（Python os.replace / Node fs.renameSync）；两者都不可用则失败。
 atomic_publish_new_dir() {
+  local src="$1"
+  local dst="$2"
+  if ! mkdir "$dst" 2>/dev/null; then
+    return 2   # 目标已存在（含并发创建）：保留现场并失败
+  fi
   if command -v python3 >/dev/null 2>&1; then
-    python3 - "$1" "$2" <<'PY'
-import ctypes, os, platform, sys
-src, dst = sys.argv[1], sys.argv[2]
-sysname = platform.system()
-libc = ctypes.CDLL(None, use_errno=True)
-if sysname == 'Darwin':
-    fn = getattr(libc, 'renameatx_np', None)
-    if fn is None:
-        sys.exit(1)
-    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    fn.restype = ctypes.c_int
-    rc = fn(-2, src.encode(), -2, dst.encode(), 4)  # AT_FDCWD=-2, RENAME_EXCL=4
-    sys.exit(0 if rc == 0 else 1)
-elif sysname == 'Linux':
-    fn = getattr(libc, 'renameat2', None)
-    if fn is not None:
-        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-        fn.restype = ctypes.c_int
-        rc = fn(-100, src.encode(), -100, dst.encode(), 1)  # AT_FDCWD=-100, RENAME_NOREPLACE=1
-        sys.exit(0 if rc == 0 else 1)
-    if os.path.lexists(dst):
-        sys.exit(2)
-    try:
-        os.rename(src, dst)
-        sys.exit(0)
-    except OSError:
-        sys.exit(1)
-else:
-    if os.path.lexists(dst):
-        sys.exit(2)
-    try:
-        os.rename(src, dst)
-        sys.exit(0)
-    except OSError:
-        sys.exit(1)
-PY
-    return $?
+    if python3 -c 'import os,sys; os.replace(sys.argv[1], sys.argv[2])' "$src" "$dst" 2>/dev/null; then
+      return 0
+    fi
+  elif command -v node >/dev/null 2>&1; then
+    if node -e 'require("fs").renameSync(process.argv[1], process.argv[2])' "$src" "$dst" 2>/dev/null; then
+      return 0
+    fi
   fi
-  if command -v node >/dev/null 2>&1; then
-    node -e '
-const fs = require("fs");
-const [src, dst] = process.argv.slice(1);
-let exists = false;
-try { fs.lstatSync(dst); exists = true; } catch (e) { if (e.code !== "ENOENT") process.exit(1); }
-if (exists) process.exit(2);
-try { fs.renameSync(src, dst); } catch (e) { process.exit(1); }
-' "$1" "$2"
-    return $?
-  fi
+  rmdir "$dst" 2>/dev/null || true   # 发布未完成：撤销本次占位声明，不留空目录
   return 1
 }
 

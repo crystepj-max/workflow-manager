@@ -2256,9 +2256,87 @@ function main() {
     return;
   }
 
+  // 子命令 detach-user：node scripts/generate.mjs detach-user <skill目录路径> <模板id> --to <隔离目录路径>
+  //   —— A7：只做一次原子 rename 把「完整」受管技能目录摘到隔离目录，不删除任何内容。
+  //      调用方（宿主）在模板删除成功后再 purge 隔离目录；模板删除失败则用 restore-user 原样换回。
+  //      因此隔离目录永远是一份完整备份，绝不会出现「已部分删除的目录被当作回滚备份」。
+  if (process.argv[2] === 'detach-user') {
+    const rest = process.argv.slice(3);
+    const pos = [];
+    let toDir = null;
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--to' && rest[i + 1]) { toDir = path.resolve(rest[++i]); continue; }
+      pos.push(rest[i]);
+    }
+    const [targetDir, id] = pos;
+    if (!targetDir || !id || !toDir) {
+      console.error('用法：node scripts/generate.mjs detach-user <skill目录路径> <模板id> --to <隔离目录路径>');
+      process.exit(1);
+    }
+    const dir = path.resolve(targetDir);
+    if (path.basename(dir) !== id) {
+      console.error('❌ 技能目录名与模板 id 不一致：' + dir + ' vs ' + id);
+      process.exit(1);
+    }
+    if (toDir === dir || path.dirname(toDir) !== path.dirname(dir)) {
+      console.error('❌ 隔离目录必须与目标技能同父目录且不是同一路径：' + toDir);
+      process.exit(1);
+    }
+    const ownership = inspectSkillOwnership(dir, id, fs);
+    if (ownership === 'missing') {
+      console.log(JSON.stringify({ ok: true, detached: false, reason: 'missing', dir }));
+      return;
+    }
+    if (ownership !== 'managed') {
+      console.log(JSON.stringify({ ok: true, detached: false, reason: 'foreign', dir }));
+      return;
+    }
+    let taken = false;
+    try { fs.lstatSync(toDir); taken = true; } catch (e) { if (e.code !== 'ENOENT') taken = true; }
+    if (taken) {
+      console.error('❌ 隔离目录已存在，已拒绝覆盖：' + toDir);
+      process.exit(1);
+    }
+    try {
+      fs.renameSync(dir, toDir);   // 同父目录 rename = 原子摘下，内容完整
+    } catch (e) {
+      console.error('❌ 受管技能摘除失败（正式目录未改动）：' + String((e && e.message) || e));
+      process.exit(1);
+    }
+    console.log(JSON.stringify({ ok: true, detached: true, dir, trash: toDir }));
+    return;
+  }
+
+  // 子命令 purge-user：node scripts/generate.mjs purge-user <隔离目录路径>
+  //   —— A7：仅在模板与技能两侧都已提交后清理隔离目录。清理失败返回非零但不影响已提交状态，
+  //      残件保留在隔离路径等待重试；绝不再把隔离目录移回正式路径。
+  if (process.argv[2] === 'purge-user') {
+    const target = process.argv[3];
+    if (!target) {
+      console.error('用法：node scripts/generate.mjs purge-user <隔离目录路径>');
+      process.exit(1);
+    }
+    const dir = path.resolve(target);
+    let exists = false;
+    try { fs.lstatSync(dir); exists = true; } catch (e) { if (e.code !== 'ENOENT') exists = true; }
+    if (!exists) {
+      console.log(JSON.stringify({ ok: true, purged: false, reason: 'missing', dir }));
+      return;
+    }
+    removeTreeSafe(dir, fs);
+    let still = false;
+    try { fs.lstatSync(dir); still = true; } catch (e) { if (e.code !== 'ENOENT') still = true; }
+    if (still) {
+      console.error('❌ 隔离目录清理未完成，残件保留待重试：' + dir);
+      process.exit(1);
+    }
+    console.log(JSON.stringify({ ok: true, purged: true, dir }));
+    return;
+  }
+
   // 子命令 remove-user：node scripts/generate.mjs remove-user <skill目录路径> <模板id>
-  //   —— A2/A7：仅删除确由该工作流模板生成的受管技能目录，绝不误删同名独立技能或符号链接；
-  //      先同目录改名再移除，清理失败时尽量恢复原目录并明确返回非零退出码。
+  //   —— A2/A7 兼容入口：原子摘下完整目录后立即清理；清理失败保留隔离残件并返回非零，
+  //      绝不把已部分清理的目录移回正式路径。
   if (process.argv[2] === 'remove-user') {
     const [targetDir, id] = process.argv.slice(3);
     if (!targetDir || !id) {
@@ -2271,27 +2349,29 @@ function main() {
       process.exit(1);
     }
     const ownership = inspectSkillOwnership(dir, id, fs);
-    if (ownership === 'managed') {
-      const trash = dir + '.rm-' + process.pid + '-' + Date.now();
-      let moved = false;
-      try {
-        fs.renameSync(dir, trash);
-        moved = true;
-        removeTreeSafe(trash, fs);
-        if (fs.existsSync(trash)) throw new Error('受管技能暂存删除后仍存在：' + trash);
-      } catch (e) {
-        if (moved && !fs.existsSync(dir)) {
-          try { fs.renameSync(trash, dir); } catch (e2) {}
-        }
-        console.error('❌ 受管技能删除失败：' + String((e && e.message) || e));
-        process.exit(1);
-      }
-      console.log(JSON.stringify({ ok: true, removed: true, dir }));
-    } else if (ownership === 'missing') {
+    if (ownership === 'missing') {
       console.log(JSON.stringify({ ok: true, removed: false, reason: 'missing', dir }));
-    } else {
-      console.log(JSON.stringify({ ok: true, removed: false, reason: 'foreign', dir }));
+      return;
     }
+    if (ownership !== 'managed') {
+      console.log(JSON.stringify({ ok: true, removed: false, reason: 'foreign', dir }));
+      return;
+    }
+    const trash = dir + '.rm-' + process.pid + '-' + Date.now();
+    try {
+      fs.renameSync(dir, trash);   // 先原子摘下完整目录
+    } catch (e) {
+      console.error('❌ 受管技能摘除失败（正式目录未改动）：' + String((e && e.message) || e));
+      process.exit(1);
+    }
+    removeTreeSafe(trash, fs);
+    let still = false;
+    try { fs.lstatSync(trash); still = true; } catch (e) { if (e.code !== 'ENOENT') still = true; }
+    if (still) {
+      console.error('❌ 隔离目录清理未完成（残件保留待重试，正式路径已摘除）：' + trash);
+      process.exit(1);
+    }
+    console.log(JSON.stringify({ ok: true, removed: true, dir }));
     return;
   }
 

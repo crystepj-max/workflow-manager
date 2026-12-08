@@ -1640,20 +1640,38 @@ return {
       const file = d.userDir + '/' + id + '.json'
       const prevText = await readTextIfExists(file)
       if (prevText === null) return fail('用户模板不存在：' + id, '$.id')
-      const r = await rm(file)
-      if (!r.ok) return fail('模板删除失败：' + r.detail)
       const skillDir = d.skillRoot + '/' + id
       const own = await inspectSkillDir(skillDir, id)
+      // A7：受管技能先原子摘下到同父隔离目录（内容完整），模板删除成功后再清理隔离目录。
+      // 任一步失败都以「完整」目录为恢复源，绝不让已部分清理的残件回到正式路径。
+      const trashDir = d.skillRoot + '/.' + id + '.rm-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+      let detached = false
       if (own !== 'foreign') {
-        const srRaw = GENERATOR
-          ? await runNode([GENERATOR, 'remove-user', skillDir, id], { graceMs: 30000 })
-          : (own === 'managed' ? await rm(skillDir) : { ok: true })
-        const sr = cliResultOk(srRaw)
-        if (!sr.ok) {
-          try { await writeText(file, prevText) } catch (re) {
-            return fail('受管技能删除失败，且模板恢复失败：技能错误=' + sr.err + '；恢复错误=' + errMsg(re))
+        const detRaw = GENERATOR
+          ? await runNode([GENERATOR, 'detach-user', skillDir, id, '--to', trashDir], { graceMs: 30000 })
+          : await rm(skillDir)
+        const det = cliResultOk(detRaw)
+        if (!det.ok) return fail('受管技能摘除失败（模板未改动）：' + det.err)
+        // detached 仅当 CLI 确实摘下了目录（missing 时返回 detached:false，无需恢复/清理）
+        const detJson = String((detRaw && detRaw.stdout) || '').trim()
+        try { detached = JSON.parse(detJson).detached === true } catch (e) { detached = true }
+      }
+      const r = await rm(file)
+      if (!r.ok) {
+        const parts = ['模板删除失败=' + (r.detail || '未知错误')]
+        if (detached) {
+          const rb = cliResultOk(await runNode([GENERATOR, 'restore-user', skillDir, id, trashDir], { graceMs: 30000 }))
+          if (!rb.ok) parts.push('受管技能恢复失败=' + rb.err + '（完整备份保留于 ' + trashDir + '）')
+        }
+        return fail('模板删除失败，删除已中止：' + parts.join('；'))
+      }
+      if (detached) {
+        const pg = cliResultOk(await runNode([GENERATOR, 'purge-user', trashDir], { graceMs: 30000 }))
+        if (!pg.ok) {
+          catalogRev.workflows++
+          return {
+            ok: true, id: id, warnings: ['删除已提交；隔离目录清理未完成，残件保留待重试：' + trashDir + '（' + pg.err + '）'],
           }
-          return fail('受管技能删除失败（模板已恢复）：' + sr.err)
         }
       }
       catalogRev.workflows++

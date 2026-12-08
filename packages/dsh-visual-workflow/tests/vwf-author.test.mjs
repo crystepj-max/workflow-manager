@@ -354,7 +354,9 @@ test('WFM-1330：save_workflow 新建、防撞名、更新、内置只读与 For
   const rmOk = await invoke({ op: 'remove_workflow', id: 'official-builtin-fork' })
   assert.equal(rmOk.ok, true, JSON.stringify(rmOk.errors))
   assert.ok(!fs._files.has(USER_DIR + '/official-builtin-fork.json'))
-  assert.ok(sub._calls.some((argv) => argv.join(' ').includes(SKILL_ROOT + '/official-builtin-fork')), '应同步清理 Skill 目录')
+  const cliCalls = sub._calls.map((argv) => argv.join(' '))
+  assert.ok(cliCalls.some((s) => s.includes('detach-user') && s.includes(SKILL_ROOT + '/official-builtin-fork')), '受管技能经 detach-user 原子摘下')
+  assert.ok(cliCalls.some((s) => s.includes('purge-user')), '提交后经 purge-user 清理隔离目录')
   const afterList = await invoke({ op: 'list_workflows' })
   assert.equal(afterList.some((w) => w.id === 'official-builtin-fork'), false)
 })
@@ -1013,51 +1015,69 @@ test('PR#393 R2 审查回归 A1/A7：最终模板写盘失败按原始备份逐�
     assert.equal((await loaded.handlers.get('vwf.catalog.version')({})).workflows, revBefore.workflows)
   }
 
-  // A7：删除工作流时 remove-user 失败 → 必须恢复模板并返回失败（且不推进修订号）；若模板恢复亦失败则如实报双失败
+  // A7：删除采用「先原子摘下完整技能 → 删模板 → 提交后清理隔离目录」
+  //   2a) 摘下失败 → 模板未动，返回失败，修订号不变
+  //   2b) 模板删除失败 → 用完整备份原样换回技能，返回失败并如实说明
+  //   2c) 清理失败 → 删除已提交（ok:true + warnings 指明残件路径），不把残件移回正式路径
   {
-    let failRemoveUser = false
-    let failRestoreTpl = false
-    const { invoke, fs, handlers } = setup({
+    let detachFail = false
+    let tplDeleteFail = false
+    let purgeFail = false
+    const { invoke, fs, handlers, sub } = setup({
       subOpts: {
         spawnHandler: (spec) => {
-          if (failRemoveUser && spec.argv.join(' ').includes('generate.mjs') && spec.argv.includes('remove-user')) {
-            return { exitCode: 1, stdout: '', stderr: 'simulated remove-user EACCES' }
-          }
+          const argv = spec.argv.join(' ')
+          if (!argv.includes('generate.mjs')) return undefined
+          if (detachFail && spec.argv.includes('detach-user')) return { exitCode: 1, stdout: '', stderr: 'simulated detach failed' }
+          if (purgeFail && spec.argv.includes('purge-user')) return { exitCode: 1, stdout: '', stderr: 'simulated purge failed' }
           return undefined
         },
       },
     })
-    const origWriteText = fs.writeText.bind(fs)
-    fs.writeText = async (target, content) => {
-      const p = target.displayPath || target.targetKey
-      if (failRestoreTpl && p === USER_DIR + '/rm-atomic.json') throw new Error('simulated template restore EIO')
-      return origWriteText(target, content)
+    const origRm = sub.spawn.bind(sub)
+    sub.spawn = (spec) => {
+      if (tplDeleteFail && spec.argv.join(' ').includes('rmSync') && spec.argv.join(' ').includes('/rm-atomic.json')) {
+        return { pid: 1, done: Promise.resolve({ exitCode: 1, signal: null }), collected: { stdout: { readFrom: () => ({ text: '', nextOffset: 0, lossy: false }) }, stderr: { readFrom: () => ({ text: 'simulated rm EACCES', nextOffset: 0, lossy: false }) } }, terminate() {}, waitForExit: async () => true }
+      }
+      return origRm(spec)
     }
 
     const created = await invoke({ op: 'save_workflow', dsl: blueprintSample({ id: 'rm-atomic', displayName: '删除原子性测试' }) })
     assert.equal(created.ok, true, JSON.stringify(created))
-    // 种下受管技能三件套
     fs._files.set(SKILL_ROOT + '/rm-atomic/SKILL.md', '# managed\n')
     fs._files.set(SKILL_ROOT + '/rm-atomic/script.mjs', '// managed\n')
     fs._files.set(SKILL_ROOT + '/rm-atomic/meta.json', JSON.stringify({ managedBy: 'dsh-visual-workflow', templateId: 'rm-atomic', name: 'vwf-rm-atomic' }))
     const tplBefore = fs._files.get(USER_DIR + '/rm-atomic.json')
     const revBefore = await handlers.get('vwf.catalog.version')({})
 
-    // 2a) remove-user 失败 → 模板自动恢复，返回失败，修订号不变，且技能仍在
-    failRemoveUser = true
-    const rmFail1 = await invoke({ op: 'remove_workflow', id: 'rm-atomic' })
-    assert.equal(rmFail1.ok, false, '受管技能删除失败不得返回成功')
-    assert.match(rmFail1.errors[0].message, /受管技能删除失败（模板已恢复）.*EACCES/)
-    assert.equal(fs._files.get(USER_DIR + '/rm-atomic.json'), tplBefore, '受管技能删除失败时模板 JSON 必须完整恢复')
-    assert.equal(fs._files.has(SKILL_ROOT + '/rm-atomic/SKILL.md'), true)
-    assert.equal((await handlers.get('vwf.catalog.version')({})).workflows, revBefore.workflows, '删除失败不得推进修订号')
-
-    // 2b) remove-user 失败且模板恢复亦失败 → 如实报双失败，不得声称「模板已恢复」
-    failRestoreTpl = true
-    const rmFail2 = await invoke({ op: 'remove_workflow', id: 'rm-atomic' })
-    assert.equal(rmFail2.ok, false)
-    assert.doesNotMatch(rmFail2.errors[0].message, /模板已恢复/)
-    assert.match(rmFail2.errors[0].message, /受管技能删除失败，且模板恢复失败/)
+    // 2a) 摘下失败：模板与技能都保持原样
+    detachFail = true
+    const rmFail0 = await invoke({ op: 'remove_workflow', id: 'rm-atomic' })
+    assert.equal(rmFail0.ok, false)
+    assert.match(rmFail0.errors[0].message, /受管技能摘除失败（模板未改动）/)
+    assert.equal(fs._files.get(USER_DIR + '/rm-atomic.json'), tplBefore, '摘下失败不得删除模板')
+    assert.equal(fs._files.has(SKILL_ROOT + '/rm-atomic/SKILL.md'), true, '摘下失败不得影响技能')
     assert.equal((await handlers.get('vwf.catalog.version')({})).workflows, revBefore.workflows)
+    detachFail = false
+
+    // 2b) 模板删除失败 → 从完整备份恢复技能，返回失败，修订号不变
+    tplDeleteFail = true
+    const rmFail1 = await invoke({ op: 'remove_workflow', id: 'rm-atomic' })
+    assert.equal(rmFail1.ok, false)
+    assert.match(rmFail1.errors[0].message, /模板删除失败，删除已中止/)
+    assert.equal(fs._files.has(SKILL_ROOT + '/rm-atomic/SKILL.md'), true, '模板删除失败时技能必须恢复')
+    assert.ok(sub._calls.some((c) => c.join(' ').includes('restore-user')), '模板删除失败应经 restore-user 从完整备份恢复')
+    assert.equal((await handlers.get('vwf.catalog.version')({})).workflows, revBefore.workflows)
+    tplDeleteFail = false
+
+    // 2c) 清理失败 → 删除已提交，返回 ok:true + 明确 warnings，残件留在隔离路径
+    purgeFail = true
+    const rmOk = await invoke({ op: 'remove_workflow', id: 'rm-atomic' })
+    assert.equal(rmOk.ok, true, JSON.stringify(rmOk))
+    assert.ok(Array.isArray(rmOk.warnings) && rmOk.warnings.length === 1, '清理未完成必须以 warnings 如实告知')
+    assert.match(rmOk.warnings[0], /隔离目录清理未完成.*残件保留待重试/)
+    assert.equal(fs._files.has(USER_DIR + '/rm-atomic.json'), false, '模板已删除')
+    assert.ok(sub._calls.some((c) => c.join(' ').includes('purge-user')), '提交后应调用 purge-user 清理隔离目录')
+    assert.equal((await handlers.get('vwf.catalog.version')({})).workflows, revBefore.workflows + 1, '成功删除推进修订号')
   }
 })
