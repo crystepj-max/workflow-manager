@@ -78,6 +78,11 @@ return {
     // 共用类名常量减少动态载荷，实际 class 保持不变。
     const smallButtonClass = 'vwf-btn sm', monoInputClass = 'vwf-input vwf-mono'
     const fieldLabelClass = 'vwf-field-label', rowClass = 'vwf-row', badgeClass = 'vwf-badge'
+    const inputClass = 'vwf-input', cardClass = 'vwf-card', cardTitleClass = 'vwf-card-title'
+    const btnClass = 'vwf-btn', primaryBtnClass = 'vwf-btn primary', mutedSmClass = 'vwf-muted-sm'
+    const fieldClass = 'vwf-field', codeClass = 'vwf-code', accentBadgeClass = 'vwf-badge accent'
+    const tableClass = 'vwf-table', cardHeadClass = 'vwf-card-head', noteClass = 'vwf-note'
+    const kvClass = 'vwf-rd-kv', tabPanelClass = 'vwf-tab-panel'
 
     // ── i18n：文案不进闭包。启动时按当前语言向宿主拉取 locales/<locale>.json ──
     let localeService
@@ -523,10 +528,10 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
     // ── 通用渲染片段（FEAT-84/85/86/100~103 六批各自书写同类结构后归并）──
     // DOM 标签、class 与属性对象形状逐字不变；style / key 未传时与原来直接不写
     // 该项等价（React 对 undefined 的 style / key 视同缺省）。
-    const mutedDiv = (x, st, key) => h('div', { className: 'vwf-muted-sm', style: st, key: key }, x)
-    const mutedSpan = (x) => h('span', { className: 'vwf-muted-sm' }, x)
-    const mutedSmall = (x) => h('small', { className: 'vwf-muted-sm' }, x)
-    const mutedTd = (x, st) => h('td', { className: 'vwf-muted-sm', style: st }, x)
+    const mutedDiv = (x, st, key) => h('div', { className: mutedSmClass, style: st, key: key }, x)
+    const mutedSpan = (x) => h('span', { className: mutedSmClass }, x)
+    const mutedSmall = (x) => h('small', { className: mutedSmClass }, x)
+    const mutedTd = (x, st) => h('td', { className: mutedSmClass, style: st }, x)
     const mutedText = (x, st) => h('div', { className: 'vwf-muted', style: st }, x)
     const secDiv = (x, st, key, attrs) => h('div', { className: 'vwf-sec', style: st, key: key, ...(attrs || {}) }, x)
     const warnNote = (x, st, key) => h('div', { className: 'vwf-note warn', style: st, key: key }, x)
@@ -991,7 +996,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
 
     function Field(props) {
       const errs = props.errors || []
-      return h('div', { className: 'vwf-field' },
+      return h('div', { className: fieldClass },
         h('div', { className: fieldLabelClass + (errs.length ? ' err' : '') },
           h('span', null, props.label),
           props.help ? h(HelpDot, { text: props.help }) : null,
@@ -1445,9 +1450,9 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         return h('iframe', { sandbox: '', title: record.record_id, srcDoc: String(val || ''), style: { width: '100%', height: 220, border: '1px solid var(--vwf-border)', borderRadius: 6, background: '#fff' } })
       }
       if (mt === 'text/markdown' || mt === 'text/plain') {
-        return h('pre', { className: 'vwf-code', style: { maxHeight: 220, overflow: 'auto' } }, String(val ?? ''))
+        return h('pre', { className: codeClass, style: { maxHeight: 220, overflow: 'auto' } }, String(val ?? ''))
       }
-      return h('pre', { className: 'vwf-code', style: { maxHeight: 220, overflow: 'auto' } }, JSON.stringify(val, null, 2))
+      return h('pre', { className: codeClass, style: { maxHeight: 220, overflow: 'auto' } }, JSON.stringify(val, null, 2))
     }
 
     function ArtifactFilesEditor(props) {
@@ -1572,7 +1577,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           },
             h('span', { className: 'vwf-wb-step-seq' }, seqLabels[id] != null ? String(seqLabels[id]) : '·'),
             h('span', { className: 'vwf-wb-step-label' }, node.label || id),
-            summaryIds[id] ? h('span', { className: 'vwf-badge accent' }, t('wbSummaryBadge')) : null,
+            summaryIds[id] ? h('span', { className: accentBadgeClass }, t('wbSummaryBadge')) : null,
             node.kind === 'fanout' ? h('span', { className: badgeClass }, t('wbParallelBadge')) : null,
             node.profile ? h('span', { className: 'vwf-wb-step-role' }, node.profile) : null
           )
@@ -1729,7 +1734,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         h('datalist', { id: listId }, candidates.map(c => h('option', { key: c, value: c }))),
         mutedDiv(t(completion ? 'completionHelp' : 'routingFieldNameHint')),
         shared ? mutedDiv(t('mappingShared')) : null,
-        !name ? mutedDiv(t(out[field] ? 'mappingInvalid' : completion ? 'completionUndeclared' : 'routingNeedFieldName')) : h('div', { className: 'vwf-field' },
+        !name ? mutedDiv(t(out[field] ? 'mappingInvalid' : completion ? 'completionUndeclared' : 'routingNeedFieldName')) : h('div', { className: fieldClass },
           h('div', { className: fieldLabelClass }, t(completion ? 'completionValues' : 'routingValues')),
           values.map((v, i) => {
             const st = status.values.find(x => x.value === v)
@@ -1976,7 +1981,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       // 「从这个步骤往哪走」：出边按连接清单同一套分类，业务结果名与去向都直接可读
       const outEdges = (dsl.edges || []).map((e, i) => ({ e, i })).filter(x => x.e && x.e.from === node.id)
       const outgoingKindLabel = (cls) => cls === 'retry' ? t('wbConnRetry') : cls === 'loop' ? t('wbConnLoop') : t('wbConnNormal')
-      const outgoingBlock = h('div', { className: 'vwf-field', style: { marginTop: 10 } },
+      const outgoingBlock = h('div', { className: fieldClass, style: { marginTop: 10 } },
         h('div', { className: fieldLabelClass }, t('wbOutgoing'),
           h('span', { className: 'vwf-help', title: t('wbOutgoingHelp') }, '?')),
         outEdges.length
@@ -2002,7 +2007,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
 
       const basicSection = h(React.Fragment, null,
         h(Field, { label: t('wbFieldStepName'), errors: errorsFor('label') },
-          h('input', { className: 'vwf-input', value: node.label || '', ...roDis, onChange: (ev) => { if (!ro) props.onUpdate(node.id, { label: ev.target.value }) } })
+          h('input', { className: inputClass, value: node.label || '', ...roDis, onChange: (ev) => { if (!ro) props.onUpdate(node.id, { label: ev.target.value }) } })
         ),
         h(Field, { label: t('wbFieldTask'), required: true, help: isFanout ? t('fanoutItemsHelp') : undefined, errors: errorsFor('goal') },
           h('textarea', { className: 'vwf-textarea' + (errorsFor('goal').length ? ' err' : ''), rows: 3, value: node.goal || '', placeholder: isFanout ? t('fanoutGoalPlaceholder') : t('defaultNodeGoal'), ...roDis, onChange: (ev) => { if (!ro) props.onUpdate(node.id, { goal: ev.target.value }) } })
@@ -2034,7 +2039,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               onChange: (value) => { if (!ro) props.onUpdate(node.id, { failOn: value === 'number' ? 0 : value }) },
             }),
             failOnMode === 'number' ? h('input', {
-              className: 'vwf-input' + (errorsFor('failOn').length ? ' err' : ''),
+              className: inputClass + (errorsFor('failOn').length ? ' err' : ''),
               type: 'number', min: 0, step: 1, value: failOnValue, ...roDis,
               onChange: (ev) => { if (!ro) props.onUpdate(node.id, { failOn: Math.max(0, Math.trunc(Number(ev.target.value) || 0)) }) },
             }) : null
@@ -2045,7 +2050,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         ) : h('div', null,
           h('div', { style: { fontSize: 13, fontWeight: 500, marginTop: 10 } }, t('resultMode')),
           mutedDiv(t('resultModeDescription'), { marginTop: 2 }),
-          h('div', { className: 'vwf-field' },
+          h('div', { className: fieldClass },
             h(VwfSelect, {
               value: resultMode,
               options: [
@@ -2080,11 +2085,11 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           resultMode === 'ai' ? mutedDiv(t('outputValidationDescription'), { marginTop: 6 }) : null,
           resultMode === 'manual' ? mutedDiv(t('manualCheckDescription'), { marginTop: 6 }) : null,
           resultMode === 'routing' ? mutedDiv(t('resultModeRoutingDescription'), { marginTop: 6 }) : null,
-          resultMode === 'routing' && !ro ? h('div', { className: 'vwf-field', style: { marginTop: 6 } },
+          resultMode === 'routing' && !ro ? h('div', { className: fieldClass, style: { marginTop: 6 } },
             h('div', { className: fieldLabelClass }, t('presetSelectorLabel')),
             presets === null
               ? mutedDiv(t('presetUnavailable'))
-              : h('select', { className: 'vwf-input', value: presetId, onChange: (ev) => { setPresetId(ev.target.value); setPresetConfirming(false) } },
+              : h('select', { className: inputClass, value: presetId, onChange: (ev) => { setPresetId(ev.target.value); setPresetConfirming(false) } },
                 h('option', { value: '' }, t('presetNone')),
                 (presets || []).map((p) => h('option', { key: p.id, value: p.id }, p.nameZh || p.id))),
             presetPlan ? (() => {
@@ -2098,7 +2103,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                 : null
               return h('div', { style: { marginTop: 4 } },
                 presetById ? mutedDiv(t('presetSource') + ':' + srcLabel + ' · ' + (presetById.outcomePath || '')) : null,
-                presetById ? presetById.values.map((v) => h('div', { key: v, className: 'vwf-muted-sm' },
+                presetById ? presetById.values.map((v) => h('div', { key: v, className: mutedSmClass },
                   v + (presetById.labelsZh && presetById.labelsZh[v] ? '　' + presetById.labelsZh[v] : ''))) : null,
                 presetPlan.status === 'NOOP' ? mutedDiv(t('presetNoop'), { marginTop: 4 }) : null,
                 conflict ? errLine(t('presetBlocked') + ':' + (messages['presetConflict_' + conflict.code] || t('presetConflict_UNSAFE_SCHEMA_CHANGE')) + (edgeDetail ? ' ' + edgeDetail : ''), { marginTop: 4 }) : null,
@@ -2179,7 +2184,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                 disabled: ro, title: ro ? t('wbBuiltinStructureReadonly') : '',
                 onChange: (v) => { if (!ro) props.onUpdate(node.id, { model: { provider: v || undefined, model: undefined } }) },
               })
-            : h('input', { className: 'vwf-input', value: curProv, placeholder: 'deepseek-official', ...roDis, onChange: (ev) => { if (!ro) props.onUpdate(node.id, { model: { provider: ev.target.value, model: curModel || undefined } }) } })
+            : h('input', { className: inputClass, value: curProv, placeholder: 'deepseek-official', ...roDis, onChange: (ev) => { if (!ro) props.onUpdate(node.id, { model: { provider: ev.target.value, model: curModel || undefined } }) } })
         ),
         h(Field, { label: t('model'), required: true, errors: errorsFor('model.model') },
           providers.length
@@ -2189,7 +2194,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                 disabled: ro, title: ro ? t('wbBuiltinStructureReadonly') : '',
                 onChange: (v) => { if (!ro) props.onUpdate(node.id, { model: { provider: curProv || undefined, model: v || undefined } }) },
               })
-            : h('input', { className: 'vwf-input', value: curModel, placeholder: 'deepseek-v4-flash', ...roDis, onChange: (ev) => { if (!ro) props.onUpdate(node.id, { model: { provider: curProv || undefined, model: ev.target.value || undefined } }) } })
+            : h('input', { className: inputClass, value: curModel, placeholder: 'deepseek-v4-flash', ...roDis, onChange: (ev) => { if (!ro) props.onUpdate(node.id, { model: { provider: curProv || undefined, model: ev.target.value || undefined } }) } })
         ),
         mutedDiv(t('wbModelScopeNote'), { marginTop: 2 }),
         isFanout
@@ -2213,7 +2218,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           h('strong', null, t('nodeConfig')),
           h('span', { className: 'vwf-spacer' }),
           h('span', { className: badgeClass }, isFanout ? 'fanout' : 'worker'),
-          props.readOnlyStructure ? h('span', { className: 'vwf-badge accent' }, t('builtinBadge')) : null
+          props.readOnlyStructure ? h('span', { className: accentBadgeClass }, t('builtinBadge')) : null
         ),
         props.readOnlyStructure
           ? h('div', { className: 'vwf-wb-readonly' }, t('wbBuiltinStructureReadonly'))
@@ -2611,17 +2616,17 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         // V-1/V-2：内置角色用「基于此角色创建」承载复制语义（原型同一入口，位置=固定页脚主操作），
         // 走 create（新稿），绝不写回原内置角色（FEAT-86 权限边界）
         if (view === 'view' && current) foot = h('div', { className: 'vwf-role-mgr-foot' },
-          h('button', { className: 'vwf-btn primary', onClick: () => openCreate(current) }, '＋ ' + t('createFromRole'))
+          h('button', { className: primaryBtnClass, onClick: () => openCreate(current) }, '＋ ' + t('createFromRole'))
         )
       } else {
         const editingCustom = !!(current && current.builtin === false)
         body = h('div', null,
           editingCustom ? mutedDiv(t('roleFromSource', { src: current.id })) : null,
-          h('div', { className: 'vwf-field' },
+          h('div', { className: fieldClass },
             h('label', { className: fieldLabelClass, htmlFor: 'vwf-role-name' }, t('roleName'), h('span', { className: 'req' }, '*')),
             h('input', {
               id: 'vwf-role-name',
-              className: 'vwf-input', value: draftName, placeholder: t('roleNamePlaceholder'),
+              className: inputClass, value: draftName, placeholder: t('roleNamePlaceholder'),
               onChange: (ev) => setDraftName(ev.target.value),
               onBlur: () => {
                 const name = draftName.trim()
@@ -2632,17 +2637,17 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               },
             })
           ),
-          h('div', { className: 'vwf-field' },
+          h('div', { className: fieldClass },
             // V-2：一句话简介（选填）——原型字段顺序为 名称 → 简介 → 完整职责
             h('label', { className: fieldLabelClass, htmlFor: 'vwf-role-summary' }, t('roleSummary')),
             h('input', {
               id: 'vwf-role-summary',
-              className: 'vwf-input', value: draftSummary, placeholder: t('roleSummaryPlaceholder'),
+              className: inputClass, value: draftSummary, placeholder: t('roleSummaryPlaceholder'),
               onChange: (ev) => setDraftSummary(ev.target.value),
             }),
             mutedDiv(t('roleSummaryHelp'))
           ),
-          h('div', { className: 'vwf-field' },
+          h('div', { className: fieldClass },
             h('label', { className: fieldLabelClass, htmlFor: 'vwf-role-content' }, t('roleContent'), h(HelpDot, { text: t('roleContentHelp') }), h('span', { className: 'req' }, '*')),
             h('textarea', {
               id: 'vwf-role-content',
@@ -2652,8 +2657,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           )
         )
         foot = h('div', { className: 'vwf-role-mgr-foot' },
-          h('button', { className: 'vwf-btn', onClick: backToList }, t('cancelRole')),
-          h('button', { className: 'vwf-btn primary', disabled: saving, onClick: save }, t('saveRole'))
+          h('button', { className: btnClass, onClick: backToList }, t('cancelRole')),
+          h('button', { className: primaryBtnClass, disabled: saving, onClick: save }, t('saveRole'))
         )
       }
 
@@ -2665,7 +2670,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             title: t('roleDeleteTitle') + confirm.role.id + t('roleDeleteTitleSuffix'),
             desc: t('roleDeleteDesc'),
             footer: [
-              h('button', { className: 'vwf-btn', onClick: closeConfirm }, t('cancelRole')),
+              h('button', { className: btnClass, onClick: closeConfirm }, t('cancelRole')),
               h('button', { className: 'vwf-btn danger', disabled: saving, onClick: doDelete }, t('deleteRole'))
             ]
           })
@@ -2684,7 +2689,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                 ))
               )
             ) : null],
-            footer: [h('button', { className: 'vwf-btn primary', onClick: closeConfirm }, t('close'))]
+            footer: [h('button', { className: primaryBtnClass, onClick: closeConfirm }, t('close'))]
           })
         } else if (confirm.kind === 'impact') {
           overlay = modalBox({
@@ -2692,8 +2697,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             title: t('roleUsageTitle'),
             desc: t('roleUsageConfirm', { n: confirm.usage.count }),
             footer: [
-              h('button', { className: 'vwf-btn', onClick: closeConfirm }, t('cancelRole')),
-              h('button', { className: 'vwf-btn primary', onClick: confirmSave }, t('confirmSaveRole'))
+              h('button', { className: btnClass, onClick: closeConfirm }, t('cancelRole')),
+              h('button', { className: primaryBtnClass, onClick: confirmSave }, t('confirmSaveRole'))
             ]
           })
         }
@@ -2709,7 +2714,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         view === 'list'
           ? h('div', { className: rowClass, style: { gap: 10, alignItems: 'flex-start' } },
               h('div', { style: { minWidth: 0, flex: 1 } },
-                h('div', { className: 'vwf-card-title' }, t('roleManager')),
+                h('div', { className: cardTitleClass }, t('roleManager')),
                 mutedDiv(t('roleMgmtHint'), { marginTop: 2 })
               ),
               h('div', { className: rowClass, style: { gap: 6 } },
@@ -3135,7 +3140,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             dsl: wf, rankOf, selectedEdgeIndex,
             onPickEdge: (index) => { setConnOpen(false); pickEdge(index) },
           })],
-          footer: [h('button', { className: 'vwf-btn primary', onClick: () => setConnOpen(false) }, t('close'))]
+          footer: [h('button', { className: primaryBtnClass, onClick: () => setConnOpen(false) }, t('close'))]
         }) : null,
         dialogOpen ? modalBox({
           stop: true, dismiss: closeValidationDialog,
@@ -3144,7 +3149,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           body: [h('div', { className: 'vwf-dialog-issues' },
             ((pendingValidation && pendingValidation.errors) || []).map((e2, i) => h('div', { key: i, className: 'vwf-dialog-issue' }, e2.message))
           )],
-          footer: [h('button', { className: 'vwf-btn primary', onClick: closeValidationDialog }, t('validationDialogClose'))]
+          footer: [h('button', { className: primaryBtnClass, onClick: closeValidationDialog }, t('validationDialogClose'))]
         }) : null,
         // 窗格切换条与网格平级：放在网格内会随所在窗格一起被隐藏（配置窗格里无法切回流程）
         h('div', { className: 'vwf-pane-switch', role: 'tablist', 'aria-label': t('wbPaneSwitch') },
@@ -3162,8 +3167,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         h('div', { className: 'vwf-editor pane-' + narrowPane },
           h('div', { className: 'vwf-nav-col' },
             h('div', { className: 'vwf-card vwf-wb-steps-card' },
-              h('div', { className: 'vwf-card-head' },
-                h('div', { className: 'vwf-card-title' }, t('wbSteps')),
+              h('div', { className: cardHeadClass },
+                h('div', { className: cardTitleClass }, t('wbSteps')),
                 h('span', { className: badgeClass }, (wf.nodes || []).length + '')
               ),
               h(StepNavigator, {
@@ -3175,14 +3180,14 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           // FEAT-101 V-5：全局参数配置（原配置面板顶部的工作流控制）落在左列下块，
           // 与节点选择构成 6:4 竖向分割；字段与保存行为不变（仍是同一份 wf.control / meta）。
           h('div', { className: 'vwf-params-col' },
-            h('div', { className: 'vwf-card' },
-              h('div', { className: 'vwf-card-head' },
-                h('div', { className: 'vwf-card-title' }, t('workflowControls'), h(HelpDot, { text: t('workflowControlsHelp') }))
+            h('div', { className: cardClass },
+              h('div', { className: cardHeadClass },
+                h('div', { className: cardTitleClass }, t('workflowControls'), h(HelpDot, { text: t('workflowControlsHelp') }))
               ),
               h('div', { className: 'vwf-params-body' },
                 h(Field, { label: t('maxRounds'), help: t('maxRoundsHelp'), errors: fieldErrors['control:maxRounds'] || [] },
                   h('input', {
-                    className: 'vwf-input' + ((fieldErrors['control:maxRounds'] || []).length ? ' err' : ''),
+                    className: inputClass + ((fieldErrors['control:maxRounds'] || []).length ? ' err' : ''),
                     type: 'number', min: 1, max: 9, step: 1,
                     value: wf.control && wf.control.maxRounds != null ? wf.control.maxRounds : '',
                     placeholder: '9',
@@ -3197,7 +3202,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                 ),
                 h(Field, { label: t('heteroCheck'), help: t('heteroCheckHelp'), errors: fieldErrors['heteroCheck'] || [] },
                   h('select', {
-                    className: 'vwf-input' + ((fieldErrors['heteroCheck'] || []).length ? ' err' : ''),
+                    className: inputClass + ((fieldErrors['heteroCheck'] || []).length ? ' err' : ''),
                     // 异源档位三态（LOC-021）：默认档 = 弱；关档下开发与审核同模型属用户显式选择，系统不提示
                     value: (wf.heteroCheck === true || wf.heteroCheck === undefined || wf.heteroCheck === null || wf.heteroCheck === 'weak')
                       ? 'weak'
@@ -3211,7 +3216,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                 ),
                 h(Field, { label: t('onMaxRounds'), help: t('onMaxRoundsHelp'), errors: fieldErrors['onMaxRounds'] || [] },
                   h('select', {
-                    className: 'vwf-input',
+                    className: inputClass,
                     value: wf.onMaxRounds || 'return',
                     onChange: (ev) => {
                       const v = ev.target.value
@@ -3227,15 +3232,15 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             )
           ),
           h('div', { className: 'vwf-canvas-col' },
-            h('div', { className: 'vwf-card' },
-              h('div', { className: 'vwf-card-head' },
+            h('div', { className: cardClass },
+              h('div', { className: cardHeadClass },
                 h('div', null,
-                  h('div', { className: 'vwf-card-title' }, t('title')),
+                  h('div', { className: cardTitleClass }, t('title')),
                   // 模板信息：名称/ID 必填可编辑（编辑态 ID 变化 → 保存置灰，只能另存为）
                   h('div', { className: rowClass, style: { gap: 8, marginTop: 8 } },
                     h('span', { className: fieldLabelClass }, t('templateName'), h('span', { className: 'req' }, '*')),
                     h('input', {
-                      className: 'vwf-input', style: { width: 220 },
+                      className: inputClass, style: { width: 220 },
                       value: wf.name || '', placeholder: t('templateName'),
                       disabled: readOnlyStructure, title: readOnlyStructure ? t('wbBuiltinStructureReadonly') : '',
                       onChange: (ev) => { if (!readOnlyStructure) syncWorkflow({ ...wf, name: ev.target.value }) },
@@ -3348,7 +3353,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               : null
           ),
           h('div', { className: 'vwf-card vwf-inspector' },
-            h('div', { className: 'vwf-card-title', style: { marginBottom: 4 } }, t('inspector')),
+            h('div', { className: cardTitleClass, style: { marginBottom: 4 } }, t('inspector')),
             selectedNode ? h(NodeInspector, {
               node: selectedNode, dsl: wf, fieldErrors, liveErrors, providers: props.providers, roles: props.roles,
               readOnlyStructure, orderOf: rankOf, onPickEdge: pickEdge,
@@ -3449,10 +3454,22 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       if (s === 'running') return 'running'
       return 'ended'
     }
+    const ISO_TS_RE = /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:[Zz]|([+-])(\d{2}):?(\d{2}))$/
     function fmtAt(ts) {
-      const n = Number(ts) || 0
-      if (!n) return '—'
-      try { return new Date(n).toLocaleString() } catch (e) { return '—' }
+      let n = NaN
+      if (typeof ts === 'number') n = ts > 0 ? ts : NaN
+      else if (typeof ts === 'string') {
+        const s = ts.trim(), m = ISO_TS_RE.exec(s)
+        if (m) {
+          const [, y, mo, d, H, M, S, f, sg, oh, om] = m
+          const dt = new Date(Date.UTC(+y, +mo - 1, +d))
+          if (+H < 24 && +M < 60 && +S < 60 && (!sg || (+oh < 24 && +om < 60)) && dt.getUTCFullYear() === +y && dt.getUTCMonth() === +mo - 1 && dt.getUTCDate() === +d) {
+            n = Date.UTC(+y, +mo - 1, +d, +H, +M, +S, f ? +f.slice(0, 3).padEnd(3, '0') : 0) - (sg ? (sg === '+' ? 1 : -1) * (+oh * 60 + +om) * 6e4 : 0)
+          }
+        } else if (/^\d+(?:\.\d+)?$/.test(s)) n = +s > 0 ? +s : NaN
+      }
+      if (!Number.isFinite(n)) return '—'
+      try { const d = new Date(n); return isNaN(d) ? '—' : d.toLocaleString() } catch (e) { return '—' }
     }
     function shortSha(v) {
       const s = String(v || '')
@@ -3766,12 +3783,12 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         if (el && el.isConnected && el.focus) el.focus()
       }, [detailOpen])
       return h('div', { className: 'vwf-root' },
-        activeCount >= 2 ? h('div', { className: 'vwf-code', style: { borderColor: STATUS_COLOR.human, marginBottom: 8 } },
+        activeCount >= 2 ? h('div', { className: codeClass, style: { borderColor: STATUS_COLOR.human, marginBottom: 8 } },
           t('dashParallel', { n: activeCount })) : null,
         listErr ? errLine(t('dashIntegrityFailed', { err: listErr })) : null,
-        h('div', { className: 'vwf-card', style: { marginBottom: 8 } },
-          h('div', { className: 'vwf-card-head' },
-            h('div', { className: 'vwf-card-title' }, t('dashRunList')),
+        h('div', { className: cardClass, style: { marginBottom: 8 } },
+          h('div', { className: cardHeadClass },
+            h('div', { className: cardTitleClass }, t('dashRunList')),
             h('div', { className: rowClass, style: { gap: 8 } },
               mutedSpan(t('dashTaskCount', { n: visible.length })),
               h('label', { className: rowClass, style: { fontSize: 11 } },
@@ -3783,7 +3800,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           h('div', { className: 'vwf-filters' },
             h('label', { className: 'vwf-filter' },
               mutedSpan(t('dashWsFilterLabel')),
-              h('select', { className: 'vwf-input', value: wsFilter, onChange: (ev) => setWsFilter(ev.target.value) },
+              h('select', { className: inputClass, value: wsFilter, onChange: (ev) => setWsFilter(ev.target.value) },
                 [h('option', { key: 'all', value: 'all' }, t('dashWsAll', { n: wsOptions.length }))]
                   .concat(wsOptions.map((o) => h('option', { key: o.id, value: o.id }, o.label)))
                   .concat([h('option', { key: '__none__', value: '__none__' }, t('dashWsUngrouped')), h('option', { key: '__unknown__', value: '__unknown__' }, t('dashWsUnknown'))])
@@ -3791,20 +3808,20 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             ),
             h('label', { className: 'vwf-filter' },
               mutedSpan(t('dashStatus')),
-              h('select', { className: 'vwf-input', value: bucketFilter, onChange: (ev) => setBucketFilter(ev.target.value) },
+              h('select', { className: inputClass, value: bucketFilter, onChange: (ev) => setBucketFilter(ev.target.value) },
                 [['all', t('dashFilterAll')], ['attention', t('dashFilterAttention')], ['running', t('dashFilterRunning')], ['done', t('dashFilterDone')], ['ended', t('dashFilterEnded')]]
                   .map(([v, l]) => h('option', { key: v, value: v }, l))
               )
             ),
             h('label', { className: 'vwf-filter' },
               mutedSpan(t('dashResultFilterLabel')),
-              h('select', { className: 'vwf-input', value: resultFilter, onChange: (ev) => setResultFilter(ev.target.value) },
+              h('select', { className: inputClass, value: resultFilter, onChange: (ev) => setResultFilter(ev.target.value) },
                 [h('option', { key: 'all', value: 'all' }, t('dashResultAll'))].concat(resultOptions.map((o) => h('option', { key: o, value: o }, o)))
               )
             ),
             h('label', { className: 'vwf-filter' },
               mutedSpan(t('dashCompletionFilterLabel')),
-              h('select', { className: 'vwf-input', value: completionFilter, onChange: (ev) => setCompletionFilter(ev.target.value) },
+              h('select', { className: inputClass, value: completionFilter, onChange: (ev) => setCompletionFilter(ev.target.value) },
                 [h('option', { key: 'all', value: 'all' }, t('dashCompletionAll'))]
                   .concat(completionOptions.map((o) => h('option', { key: o, value: o }, displayWord(o))))
                   .concat([h('option', { key: '__none__', value: '__none__' }, t('dashCompletionNone'))])
@@ -3820,20 +3837,20 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             h('button', { className: smallButtonClass, disabled: safePage === 0, onClick: () => setPage((p) => Math.max(0, p - 1)) }, t('dashPrev')),
             h('button', { className: smallButtonClass, disabled: safePage >= totalPages - 1, onClick: () => setPage((p) => Math.min(totalPages - 1, p + 1)) }, t('dashNext')),
             mutedSpan(t('dashPerPage')),
-            h('select', { className: 'vwf-input', style: { width: 70 }, value: pageSize, onChange: (ev) => setPageSize(Number(ev.target.value)) },
+            h('select', { className: inputClass, style: { width: 70 }, value: pageSize, onChange: (ev) => setPageSize(Number(ev.target.value)) },
               [10, 20, 50, 100].map((n) => h('option', { key: n, value: n }, String(n)))
             )
           )
         ),
-        h('div', { className: 'vwf-card', style: { marginBottom: 8, padding: '10px 14px' } },
-          h('div', { className: 'vwf-card-title' }, t('runMode')),
+        h('div', { className: cardClass, style: { marginBottom: 8, padding: '10px 14px' } },
+          h('div', { className: cardTitleClass }, t('runMode')),
           mutedText(t('runModePrimary'), { marginTop: 4 }),
           mutedText(t('runModeEnhanced'), { marginTop: 2 })
         ),
         h('div', { className: rowClass },
-          h('input', { className: 'vwf-input', style: { flex: 1 }, placeholder: t('dashRunIdPlaceholder'), value: runId, onChange: (ev) => setRunId(ev.target.value) }),
-          h('button', { className: 'vwf-btn', onClick: openByRunId }, t('dashDetails')),
-          h('button', { className: 'vwf-btn', onClick: refresh }, t('refresh'))
+          h('input', { className: inputClass, style: { flex: 1 }, placeholder: t('dashRunIdPlaceholder'), value: runId, onChange: (ev) => setRunId(ev.target.value) }),
+          h('button', { className: btnClass, onClick: openByRunId }, t('dashDetails')),
+          h('button', { className: btnClass, onClick: refresh }, t('refresh'))
         ),
         // 任务在刷新后消失（记录被清理）时不渲染假详情，回列表
         detailTask ? h('dialog', bigDialogProps(detailDialogRef, t('dashRunDetailTitle', { id: detailTask.head.taskId || detailTask.head.id }), () => setView('list'), () => { if (view === 'detail') setView('list') }),
@@ -3890,7 +3907,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               h('strong', null, m.head.taskId || m.head.id),
               h('div', { className: rowClass, style: { gap: 6 } },
                 // 人工门禁位次（一次裁决一张）：并入列表后不丢这条信息
-                gi === undefined ? null : h('span', { className: 'vwf-badge accent' }, gi === 0 ? t('dashDeciding') : t('dashQueued', { n: gi + 1 })),
+                gi === undefined ? null : h('span', { className: accentBadgeClass }, gi === 0 ? t('dashDeciding') : t('dashQueued', { n: gi + 1 })),
                 statusBadge(m.head.status),
                 isolationBadge(m.lr || m.head),
                 m.head.execution_not_started ? mutedSpan(t('isolationNotStarted')) : null,
@@ -3898,7 +3915,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               )
             ),
           h('p', { className: 'vwf-run-row-note' }, m.lr && m.lr.title ? String(m.lr.title) : (m.head.name || m.head.workflowId || '—')),
-          dashInfo ? h('small', { className: 'vwf-muted-sm' }, dashInfo) : null,
+          dashInfo ? h('small', { className: mutedSmClass }, dashInfo) : null,
           h('div', { className: rowClass, style: { justifyContent: 'space-between' } },
             h('small', null, (m.head.name || m.head.workflowId || '—') + ' · ' + (m.lr ? reworkTextOf(m.lr) : t('dashRuntimeLabel'))),
             h('small', null, m.task.segmentCount > 1 ? t('dashSegment', { n: (m.head.segment || m.task.segmentCount), total: m.task.segmentCount }) + ' · ' : '')
@@ -4204,7 +4221,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         })
       }
       const resumeNote = !lrId ? t('rdResumeLegacy') : resumeState ? t(resumeState === 'running' ? 'rdDecisionSubmitting' : 'rdDecisionLocked') : t('rdDecisionNotYetLocked')
-      const mappingRows = (rows) => h('table', { className: 'vwf-table' },
+      const mappingRows = (rows) => h('table', { className: tableClass },
         h('thead', null, h('tr', null, h('th', null, t('dashColNode')), h('th', null, t('rdBlockedPrevValue')))),
         h('tbody', null, rows.map((r) => h('tr', { key: r.k }, h('td', null, r.k), h('td', null, r.v))))
       )
@@ -4254,21 +4271,21 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           h('div', { className: 'vwf-rd-side' },
             // 运行定位（FEAT-103 V-5）：默认只给概要（定位用的基本事实）；「详细」展开全量，
             // 原页面底部的「工作空间信息」区块并入这里，两处不再各说一遍。
-            h('div', { className: 'vwf-card', style: { padding: '10px 12px' } },
+            h('div', { className: cardClass, style: { padding: '10px 12px' } },
               h('div', { className: rowClass, style: { justifyContent: 'space-between', alignItems: 'center' } },
-                h('div', { className: 'vwf-card-title' }, t('rdLocator')),
+                h('div', { className: cardTitleClass }, t('rdLocator')),
                 h('button', {
                   className: smallButtonClass, 'aria-expanded': locDetail ? 'true' : 'false',
                   onClick: () => setLocDetail(!locDetail),
                 }, locDetail ? t('rdCollapse') : t('rdDetail'))
               ),
-              h('div', { className: 'vwf-rd-kv' }, mutedSpan(t('rdWorkspaceLabel', { ws: (lr && lr.workspace && workspaceLabelOf(lr.workspace)) || '—' }))),
-              h('div', { className: 'vwf-rd-kv' }, mutedSpan(t('rdTemplateLabel') + '：' + (head.name || head.workflowId || '—'))),
+              h('div', { className: kvClass }, mutedSpan(t('rdWorkspaceLabel', { ws: (lr && lr.workspace && workspaceLabelOf(lr.workspace)) || '—' }))),
+              h('div', { className: kvClass }, mutedSpan(t('rdTemplateLabel') + '：' + (head.name || head.workflowId || '—'))),
               lr && lr.isolation_probe ? h('details', null, h('summary', null, t('isolationProbe')), renderArtifactBody({ body: { value: lr.isolation_probe } })) : null,
-              h('div', { className: 'vwf-rd-kv' }, mutedSpan(t('dashPhaseLabel', { phase: snapState ? (snapState.phase || '—') : '—' }))),
+              h('div', { className: kvClass }, mutedSpan(t('dashPhaseLabel', { phase: snapState ? (snapState.phase || '—') : '—' }))),
               h('div', { className: 'vwf-rd-kv vwf-row', style: { gap: 6 } }, mutedSpan(t('rdLifecycleLabel')), tierBadgeOf(lr && lr.lifecycle ? lr.lifecycle.state : '')),
-              h('div', { className: 'vwf-rd-kv' }, mutedSpan(t('rdCompletionLabel') + '：' + (lr && lr.completion && lr.completion.type ? displayWord(lr.completion.type) : t('dashCompletionNone')))),
-              h('div', { className: 'vwf-rd-kv' }, mutedSpan(t('rdReworkLabel') + '：' + (lr ? reworkText : '—'))),
+              h('div', { className: kvClass }, mutedSpan(t('rdCompletionLabel') + '：' + (lr && lr.completion && lr.completion.type ? displayWord(lr.completion.type) : t('dashCompletionNone')))),
+              h('div', { className: kvClass }, mutedSpan(t('rdReworkLabel') + '：' + (lr ? reworkText : '—'))),
               // 读取失败不藏进「详细」：定位本身已不可信，必须默认可见并给出重试
               lrError ? h('div', { key: 'wse' },
                 warnNote(t('rdWsReadFailed', { err: lrError })),
@@ -4278,13 +4295,13 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                 )
               ) : null,
               locDetail ? h('div', { 'data-vwf-locator-detail': '' },
-                h('div', { className: 'vwf-rd-kv' }, mutedSpan(t('dashTaskIdLabel', { taskId: head.taskId || '—' }))),
+                h('div', { className: kvClass }, mutedSpan(t('dashTaskIdLabel', { taskId: head.taskId || '—' }))),
                 secDiv(t('rdWsPanel'), { marginTop: 6 }),
                 workspaceFields()
               ) : null
             ),
-            h('div', { className: 'vwf-card', style: { padding: '10px 12px' } },
-              h('div', { className: 'vwf-card-title' }, t('rdNodeDirectory')),
+            h('div', { className: cardClass, style: { padding: '10px 12px' } },
+              h('div', { className: cardTitleClass }, t('rdNodeDirectory')),
               nodes.length ? nodes.map((n, ni) => {
                 const list = logicalAttemptsOf(n.id)
                 const prev = prevRoundOf(n.id)
@@ -4299,7 +4316,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                     list.length ? h('span', { className: badgeClass }, t(list.some((a) => isSegmentScan(a.value)) ? 'rdScanRecords' : 'rdAttemptPicker') + ' ' + list.length) : null,
                     prev ? h('span', { className: badgeClass, style: { color: STATUS_COLOR.human } }, t('rdPrevRoundArtifact')) : null,
                     st[n.id] ? h('span', { className: badgeClass, style: { color: st[n.id] === 'pass' ? STATUS_COLOR.pass : st[n.id] === 'fail' ? STATUS_COLOR.fail : STATUS_COLOR.running } }, displayWord(st[n.id])) : null,
-                    n.id === phaseNodeId ? h('span', { className: 'vwf-badge accent' }, t('rdCurrentNode')) : null
+                    n.id === phaseNodeId ? h('span', { className: accentBadgeClass }, t('rdCurrentNode')) : null
                   )
                 )
               }) : mutedDiv(t('rdNoRecords'))
@@ -4308,7 +4325,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           // 中栏：本次运行的流程（原型 graph 区）——只读画布 + 步骤状态，与详情栏各自滚动
           h('div', { className: 'vwf-rd-canvas' },
             h('div', { className: 'vwf-rd-pane-head' },
-              h('div', { className: 'vwf-card-title' }, t('rdRunFlow')),
+              h('div', { className: cardTitleClass }, t('rdRunFlow')),
               dsl ? mutedSpan(t('wbConnCount', { n: ((dsl.edges || []).length) })) : null
             ),
             // 图例（FIX-107 B5）：中文与形状成对，颜色只作辅助；与画布 / 目录的状态编码同源
@@ -4321,7 +4338,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           ),
           // 右栏：唯一选中节点详情出口
           h('div', { className: 'vwf-rd-body' },
-            selected ? h('div', { className: 'vwf-card', style: { padding: '10px 12px' } },
+            selected ? h('div', { className: cardClass, style: { padding: '10px 12px' } },
               h('div', { className: rowClass, style: { justifyContent: 'space-between', flexWrap: 'wrap' } },
                 h('div', { className: rowClass, style: { gap: 6 } },
                   h('span', { className: 'vwf-badge ' + (historical || isPrevRound ? 'accent' : '') }, historical || isPrevRound ? t('rdHistorical') : t('rdCurrentResult')),
@@ -4331,13 +4348,13 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                 ),
                 mutedSpan((lr && lr.title ? String(lr.title) : (head.taskId || head.id)))
               ),
-              h('div', { className: 'vwf-card-title', style: { marginTop: 6 } }, selected.label || selected.id),
+              h('div', { className: cardTitleClass, style: { marginTop: 6 } }, selected.label || selected.id),
               isolationBadge(pickedIsolation),
               pickedIsolation && typeof pickedIsolation.independent_proof_eligible === 'boolean' ? mutedDiv(t(pickedIsolation.independent_proof_eligible ? 'isolationProofEligible' : 'isolationProofIneligible') + (pickedIsolation.independent_proof_block_reason ? '：' + pickedIsolation.independent_proof_block_reason : '')) : null,
               selectedAttempts.length ? h('label', { className: rowClass, style: { gap: 8, marginTop: 6 } },
                 mutedSpan(t(isSegmentScan(pickedValue) ? 'rdScanRecords' : 'rdAttemptPicker')),
                 h('select', {
-                  className: 'vwf-input', style: { maxWidth: 320 },
+                  className: inputClass, style: { maxWidth: 320 },
                   value: String(pickedIdx),
                   onChange: (ev) => setAttemptSel(Object.assign({}, attemptSel, { [selected.id]: Number(ev.target.value) })),
                 }, selectedAttempts.map((a, i) => {
@@ -4347,7 +4364,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                 }))
               ) : mutedDiv(t('rdNotStarted') + '：' + t('rdNotStartedNote'), { marginTop: 6 }),
               pickedValue ? mutedDiv(attemptMeta(pickedValue)
-                + (pickedValue.ended_at ? ' · ' + t('rdAttemptAt', { at: fmtAt(Date.parse(pickedValue.ended_at)) }) : ''), { marginTop: 4 }) : null,
+                + (pickedValue.ended_at ? ' · ' + t('rdAttemptAt', { at: fmtAt(pickedValue.ended_at) }) : ''), { marginTop: 4 }) : null,
               isPrevRound ? warnNote(t('rdPrevRoundNote')) : null,
               // 三页签：同一区域内切换，页面不同时重复展示同一节点详情
               h('div', { className: 'vwf-tabs', style: { marginTop: 8 }, role: 'tablist' },
@@ -4392,12 +4409,12 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                     e.prev ? h('span', { className: badgeClass, style: { color: STATUS_COLOR.human } }, t('rdPrevRoundArtifact')) : null
                   ),
                   e.note ? h('span', { className: 'vwf-chain-note' }, e.note) : null,
-                  e.meta ? h('span', { className: 'vwf-muted-sm' }, e.meta) : null,
-                  e.tone === 'todo' || !e.id ? null : h('span', { className: 'vwf-muted-sm' }, t('rdChainOpenResult'))
+                  e.meta ? h('span', { className: mutedSmClass }, e.meta) : null,
+                  e.tone === 'todo' || !e.id ? null : h('span', { className: mutedSmClass }, t('rdChainOpenResult'))
                 )
               )))),
             h('div', { className: rowClass, style: { justifyContent: 'flex-end' } },
-              h('button', { className: 'vwf-btn', onClick: () => setChainOpen(false) }, t('close'))
+              h('button', { className: btnClass, onClick: () => setChainOpen(false) }, t('close'))
             )
           )
         ) : null
@@ -4421,18 +4438,18 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         if (showValue !== null && showValue !== undefined) {
           rt.push(h('div', { key: 'body' },
             secDiv(t('rdTabResult')),
-            h('div', { className: 'vwf-code' }, typeof showValue === 'string' ? showValue : safeJson(showValue))
+            h('div', { className: codeClass }, typeof showValue === 'string' ? showValue : safeJson(showValue))
           ))
         } else if (pickedValue) {
-          rt.push(h('div', { className: 'vwf-note', key: 'nobody' }, t('rdNoRecords')))
+          rt.push(h('div', { className: noteClass, key: 'nobody' }, t('rdNoRecords')))
         }
         if (pickedValue && pickedValue.outcome !== undefined && pickedValue.outcome !== null) {
           rt.push(h('div', { className: rowClass, key: 'oc', style: { gap: 6, marginTop: 6 } },
-            h('span', { className: 'vwf-badge accent' }, String(pickedValue.outcome)),
+            h('span', { className: accentBadgeClass }, String(pickedValue.outcome)),
             mutedSpan(pickedValue.outcome_path ? t('rdOutcomePath', { path: pickedValue.outcome_path }) : '')
           ))
         } else if (selected && pickedValue) {
-          rt.push(h('div', { className: 'vwf-muted-sm', key: 'oc0', style: { marginTop: 6 } }, t('rdBusinessOutcomeNone')))
+          rt.push(h('div', { className: mutedSmClass, key: 'oc0', style: { marginTop: 6 } }, t('rdBusinessOutcomeNone')))
         }
         // 扇出：并行组子任务各自独立结果 + 汇总输入来源；部分未完成时不冒充完成
         if (selected && selected.kind === 'fanout') {
@@ -4449,7 +4466,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                   h('span', { className: badgeClass, style: { color: done ? STATUS_COLOR.pass : v.status === 'failed' ? STATUS_COLOR.fail : STATUS_COLOR.running } }, done ? t('rdAttemptPassed') : (v.status === 'failed' ? t('rdAttemptReturned') : t('rdFanoutIncomplete')))
                 ),
                 mutedDiv(attemptMeta(v)),
-                v.result !== undefined && v.result !== null ? h('div', { className: 'vwf-code', style: { marginTop: 4 } }, typeof v.result === 'string' ? v.result : safeJson(v.result)) : null,
+                v.result !== undefined && v.result !== null ? h('div', { className: codeClass, style: { marginTop: 4 } }, typeof v.result === 'string' ? v.result : safeJson(v.result)) : null,
                 v.error ? warnNote(String(v.error)) : null
               )
             }) : mutedDiv(t('rdFanoutNoSub')),
@@ -4459,7 +4476,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               const unfinished = Math.max(pending.length, Math.max(0, expected - items.length))
               return unfinished > 0
                 ? warnNote(t('rdFanoutWaiting', { n: unfinished }) + ' ' + t('rdFanoutWaitingNote'))
-                : (expected > 0 ? h('div', { className: 'vwf-note' }, t('rdFanoutWaitingNote')) : null)
+                : (expected > 0 ? h('div', { className: noteClass }, t('rdFanoutWaitingNote')) : null)
             })()
           ))
         }
@@ -4475,13 +4492,13 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         }
         // 正式产物：结果页签的最后一段（V-6）
         rt.push(artifactsSection())
-        return h('div', { className: 'vwf-tab-panel' }, rt)
+        return h('div', { className: tabPanelClass }, rt)
       }
 
       // 检查页签：本次执行的检查结论与退回意见（意见跟随触发它的审查轮次）
       function renderChecksTab() {
         const rt = []
-        if (!picked) return h('div', { className: 'vwf-tab-panel' }, mutedDiv(t('rdNodeNotRun')))
+        if (!picked) return h('div', { className: tabPanelClass }, mutedDiv(t('rdNodeNotRun')))
         const seg = Number(pickedValue.segment) || 0
         const returns = returnsFor(seg)
         rt.push(secDiv((isSegmentScan(pickedValue) ? attemptText(pickedValue, 0, '') : t('rdAttemptPicker') + ' ' + pickedIdx) + ' · ' + t('rdSegmentLabel', { n: seg }), null, 'head', { 'data-vwf-checks-head': '' }))
@@ -4489,7 +4506,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         rt.push(h('div', { key: 'own', className: rowClass, style: { gap: 6, marginTop: 6 } },
           mutedSpan(t('dashColResult') + '：'),
           pickedValue.outcome !== undefined && pickedValue.outcome !== null
-            ? h('span', { className: 'vwf-badge accent' }, String(pickedValue.outcome))
+            ? h('span', { className: accentBadgeClass }, String(pickedValue.outcome))
             : mutedSpan(t('rdBusinessOutcomeNone'))
         ))
         if (returns.length) {
@@ -4497,14 +4514,14 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             rt.push(h('div', { key: 'ret-' + r.node + '-' + r.round + '-' + r.segment },
               secDiv(t('rdReturnComments') + ' · ' + t('rdReturnFromRound', { n: r.round || r.segment })),
               warnNote(t('rdReturnFromRound', { n: r.round || r.segment }) + '：' + String(r.node) + ' → ' + String(r.outcome)),
-              r.result !== undefined && r.result !== null ? h('div', { className: 'vwf-code' }, typeof r.result === 'string' ? r.result : safeJson(r.result)) : null,
+              r.result !== undefined && r.result !== null ? h('div', { className: codeClass }, typeof r.result === 'string' ? r.result : safeJson(r.result)) : null,
               mutedDiv(t('rdAfterReturn') + '：' + t('rdAfterReturnNote'))
             ))
           }
         } else {
           rt.push(mutedDiv(t('rdReturnNone'), { marginTop: 6 }, 'noret'))
         }
-        return h('div', { className: 'vwf-tab-panel' }, rt)
+        return h('div', { className: tabPanelClass }, rt)
       }
 
       // 活动页签：指导 / 控制事件 / 人工决策 / 基线修订 / 运行日志（日志标注来源分段）
@@ -4518,36 +4535,42 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         if (g.length) {
           rt.push(h('div', { key: 'gl' }, g.map((x) => mutedDiv('#' + x.seq + ' · ' + t(x.mode === 'baseline' ? 'rdPausedGuidanceBaseline' : 'rdPausedGuidanceCoach') + ' · ' + fmtAt(x.at) + ' · ' + (x.mode === 'baseline' ? String(x.new_baseline || '') : String(x.text || '')), null, 'g' + x.seq))))
         }
+        const hasVal = (v) => v !== undefined && v !== null && (typeof v !== 'string' || v.trim() !== '')
+        const pickText = (v) => (typeof v === 'string' ? v.trim() : typeof v === 'number' && Number.isFinite(v) ? String(v) : '')
+        const actSec = (k, title, body) => h('div', { key: k, style: { marginTop: 6 } }, mutedDiv(title), body)
         if (ce.length) {
-          rt.push(h('div', { key: 'ce', style: { marginTop: 6 } },
-            mutedDiv(t('rdActivityControl')),
+          rt.push(actSec('ce', t('rdActivityControl'),
             h('div', null, ce.map((x, i) => mutedDiv((String(x.type || '').startsWith('ui_resume_') ? t(x.type) : String(x.type || '—')) + ' · ' + fmtAt(x.at) + (x.run_id ? ' · ' + t('rdSegmentLabel', { n: (x.run_id === head.id ? (head.segment || activeSeg) : '?') }) : ''), null, 'ce' + i)))))
         }
         if (hd.length) {
-          rt.push(h('div', { key: 'hd', style: { marginTop: 6 } },
-            mutedDiv(t('rdActivityHuman')),
-            h('div', null, hd.map((x, i) => mutedDiv(String(x.decision_id || '—') + ' · ' + String(x.user_choice || '—') + ' · ' + fmtAt(x.at || x.created_at), null, 'hd' + i)))))
+          rt.push(actSec('hd', t('rdActivityHuman'),
+            h('div', null, hd.map((x, i) => {
+              const id = pickText(x && x.decision_id) || '—'
+              const ch = pickText(x && x.choice) || pickText(x && x.user_choice) || '—'
+              const rawAt = x && typeof x === 'object'
+                ? (hasVal(x.decided_at) ? x.decided_at : (hasVal(x.at) && x.at !== 0 && x.at !== '0' ? x.at : (hasVal(x.created_at) ? x.created_at : null)))
+                : null
+              return mutedDiv(id + ' · ' + ch + ' · ' + fmtAt(rawAt), null, 'hd' + i)
+            }))))
         }
         if (br.length) {
-          rt.push(h('div', { key: 'br', style: { marginTop: 6 } },
-            mutedDiv(t('rdActivityBaseline')),
+          rt.push(actSec('br', t('rdActivityBaseline'),
             h('div', null, br.map((x, i) => mutedDiv(t('rdVersionShort', { n: x.revision || i + 1 }) + ' · ' + fmtAt(x.at), null, 'br' + i)))))
         }
         const logs = (snapState && snapState.logs) || []
-        rt.push(h('div', { key: 'lg', style: { marginTop: 6 } },
-          mutedDiv(t('rdActivityLogs') + ' · ' + t('rdSegmentLabel', { n: head.segment || activeSeg })),
-          logs.length ? h('div', { className: 'vwf-code' }, logs.slice(-20).map((line) => t('rdLogSource', { segment: head.segment || activeSeg, text: String(line) })).join('\n')) : mutedDiv(t('rdActivityNone'))
+        rt.push(actSec('lg', t('rdActivityLogs') + ' · ' + t('rdSegmentLabel', { n: head.segment || activeSeg }),
+          logs.length ? h('div', { className: codeClass }, logs.slice(-20).map((line) => t('rdLogSource', { segment: head.segment || activeSeg, text: String(line) })).join('\n')) : mutedDiv(t('rdActivityNone'))
         ))
-        return h('div', { className: 'vwf-tab-panel' }, rt)
+        return h('div', { className: tabPanelClass }, rt)
       }
 
       // 运行控制：按钮名对应实际 action（pause=检查点生效，interrupt=立即中止，guidance 仅 PAUSED）
       function renderControlCard() {
         const lstate = lr && lr.lifecycle ? String(lr.lifecycle.state) : ''
         const badge = statusBadge(head.status)
-        return h('div', { className: 'vwf-card', style: { marginTop: 8, padding: '10px 12px' } },
+        return h('div', { className: cardClass, style: { marginTop: 8, padding: '10px 12px' } },
           h('div', { className: rowClass, style: { justifyContent: 'space-between' } },
-            h('div', { className: 'vwf-card-title' }, t('rdControlTitle')),
+            h('div', { className: cardTitleClass }, t('rdControlTitle')),
             badge
           ),
           mutedDiv(t('dashStatusLabel', { status: displayWord(head.status) }) + ' · ' + t('rdLifecycleLabel') + '：' + (lstate || '—'), { marginTop: 4 }),
@@ -4572,17 +4595,17 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         if (lstate !== 'PAUSED') return null
         const reason = lr && lr.lifecycle && lr.lifecycle.reason ? (lr.lifecycle.reason.code || lr.lifecycle.reason.message) : ''
         const g = (lr && lr.guidance) || []
-        return h('div', { className: 'vwf-card', style: { marginTop: 8 } },
-          h('div', { className: 'vwf-card-head' },
-            h('div', { className: 'vwf-card-title' }, t('rdPausedTitle')),
+        return h('div', { className: cardClass, style: { marginTop: 8 } },
+          h('div', { className: cardHeadClass },
+            h('div', { className: cardTitleClass }, t('rdPausedTitle')),
             h('span', { className: badgeClass, style: { color: STATUS_COLOR.human } }, String(head.status || 'PAUSED'))
           ),
           h('div', { style: { padding: '8px 14px 12px' } },
             mutedText(t('rdPausedWhy') + '：' + String(reason || '—')),
-            h('div', { className: 'vwf-note' }, t('rdPausedNote')),
+            h('div', { className: noteClass }, t('rdPausedNote')),
             secDiv(t('rdPausedGuidance'), { marginTop: 6 }),
             g.length
-              ? h('table', { className: 'vwf-table' },
+              ? h('table', { className: tableClass },
                   h('tbody', null, g.map((x) => h('tr', { key: 'g' + x.seq },
                     mutedTd('#' + x.seq + ' · ' + t(x.mode === 'baseline' ? 'rdPausedGuidanceBaseline' : 'rdPausedGuidanceCoach'), { width: 90 }),
                     h('td', null, x.mode === 'baseline' ? String(x.new_baseline || '') : String(x.text || '')),
@@ -4612,13 +4635,13 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       }
 
       function runCard(title, content) {
-        return h('div', { className: 'vwf-card', style: { marginTop: 8 } },
-          h('div', { className: 'vwf-card-head' }, h('div', { className: 'vwf-card-title' }, t(title))),
+        return h('div', { className: cardClass, style: { marginTop: 8 } },
+          h('div', { className: cardHeadClass }, h('div', { className: cardTitleClass }, t(title))),
           h('div', { style: { padding: '8px 14px 12px' } }, content))
       }
       function resumeActions(label, disabled, action, extra) {
         return h('div', { key: 'act', className: 'vwf-row', style: { marginTop: 6, gap: 8 } },
-          h('button', { className: 'vwf-btn primary', disabled: !lrId || !!resumeState || disabled, onClick: () => resume(action, extra) }, t(label)), mutedSpan(resumeNote))
+          h('button', { className: primaryBtnClass, disabled: !lrId || !!resumeState || disabled, onClick: () => resume(action, extra) }, t(label)), mutedSpan(resumeNote))
       }
       // WAITING_HUMAN 结构化决策卡：选项 / 理由 / 影响说明 / 提交后锁定与续跑中；
       // 仅宿主确认新段启动后显示续跑；失败保留选择与理由，允许重试。
@@ -4654,7 +4677,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           if (opts.length) {
             rows.push(h('div', { key: 'eff', style: { marginTop: 6 } },
               secDiv(t('rdDecisionEffects')),
-              h('table', { className: 'vwf-table' },
+              h('table', { className: tableClass },
                 h('thead', null, h('tr', null, h('th', null, t('rdDecisionOptions')), h('th', null, t('rdDecisionEffects')))),
                 h('tbody', null, opts.map((id) => h('tr', { key: id }, h('td', null, id), h('td', null, effects[id] ? unknownText(effects[id]) : t('rdDecisionUnknown')))))
               )
@@ -4665,7 +4688,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           if (extra.length) {
             rows.push(h('div', { key: 'extra', style: { marginTop: 6 } },
               secDiv(t('rdDecisionCost') + ' / ' + t('rdDecisionBenefit') + ' / ' + t('rdDecisionRisk')),
-              h('table', { className: 'vwf-table' },
+              h('table', { className: tableClass },
                 h('tbody', null, extra.map(([k, l]) => h('tr', { key: k }, h('td', null, l), h('td', null, unknownText(pkg[k])))))
               )
             ))
@@ -4673,7 +4696,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           if (blockedEdge) {
             rows.push(h('div', { key: 'be', style: { marginTop: 6 } },
               secDiv(t('rdDecisionBlockedEdge')),
-              h('div', { className: 'vwf-code' }, safeJson(blockedEdge))
+              h('div', { className: codeClass }, safeJson(blockedEdge))
             ))
           }
         }
@@ -4681,7 +4704,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           h('span', { className: fieldLabelClass }, t('rdDecisionReason')),
           h('textarea', { className: 'vwf-textarea', rows: 2, placeholder: t('rdDecisionReasonPlaceholder'), disabled: !!resumeState, value: decisionReason, onChange: (ev) => setDecisionReason(ev.target.value), style: { width: '100%' } })
         ))
-        rows.push(h('div', { key: 'impact', className: 'vwf-note' }, t('rdDecisionImpact') + '：' + t('rdDecisionImpactNote')))
+        rows.push(h('div', { key: 'impact', className: noteClass }, t('rdDecisionImpact') + '：' + t('rdDecisionImpactNote')))
         if (consumed) rows.push(warnNote(t('rdDecisionConsumed', { id: decisionId }), null, 'cons'))
         rows.push(resumeActions('rdDecisionSubmit', !!consumed || !decisionId || !decisionChoice, 'decision', { decision_id: decisionId, user_choice: decisionChoice, reason: decisionReason.trim() }))
         return runCard('rdDecisionTitle', rows)
@@ -4698,7 +4721,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         rows.push(h('div', { key: 'pm', style: { marginTop: 6 } },
           secDiv(t('rdBlockedModel')),
           nodeIds.length
-            ? h('table', { className: 'vwf-table' },
+            ? h('table', { className: tableClass },
                 h('thead', null, h('tr', null, h('th', null, t('dashColNode')), h('th', null, t('rdBlockedPrevValue')), h('th', null, t('rdBlockedNewValue')))),
                 h('tbody', null, nodeIds.map((nid) => {
                   const pm = lrProviderModel[nid] || {}
@@ -4709,9 +4732,9 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                     h('td', null, nid),
                     h('td', null, String(pm.provider || 'default') + ' / ' + String(pm.model || 'default')),
                     h('td', null, h('div', { className: rowClass, style: { gap: 4 } },
-                      h('select', { className: 'vwf-input', style: { width: 110 }, disabled: !!resumeState, value: String(draft.provider !== undefined ? draft.provider : pm.provider || ''), onChange: (ev) => updateModel(nid, { provider: ev.target.value, model: '' }) },
+                      h('select', { className: inputClass, style: { width: 110 }, disabled: !!resumeState, value: String(draft.provider !== undefined ? draft.provider : pm.provider || ''), onChange: (ev) => updateModel(nid, { provider: ev.target.value, model: '' }) },
                         [h('option', { key: '', value: '' }, t('rdBlockedKeepDefault'))].concat(provs.map((p) => h('option', { key: p, value: p }, p)))),
-                      h('select', { className: 'vwf-input', style: { width: 130 }, disabled: !!resumeState, value: String(draft.model !== undefined ? draft.model : pm.model || ''), onChange: (ev) => updateModel(nid, { model: ev.target.value }) },
+                      h('select', { className: inputClass, style: { width: 130 }, disabled: !!resumeState, value: String(draft.model !== undefined ? draft.model : pm.model || ''), onChange: (ev) => updateModel(nid, { model: ev.target.value }) },
                         [h('option', { key: '', value: '' }, t('rdBlockedKeepDefault'))].concat(models.map((m) => h('option', { key: m, value: m }, m))))
                     ))
                   )
@@ -4719,7 +4742,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               )
             : mutedDiv(t('rdBlockedNoProvider'))
         ))
-        rows.push(h('div', { key: 'note', className: 'vwf-note' }, t('rdBlockedRestoreNote')))
+        rows.push(h('div', { key: 'note', className: noteClass }, t('rdBlockedRestoreNote')))
         const overrides = {}
         for (const nid of Object.keys(modelDraft)) {
           const d = modelDraft[nid] || {}
@@ -4735,7 +4758,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         const segs = (lr && lr.segments) || task.segments || []
         if (!segs.length) return null
         return runCard('rdSegments',
-            h('table', { className: 'vwf-table' },
+            h('table', { className: tableClass },
               h('thead', null, h('tr', null,
                 h('th', null, t('rdColSegment')), h('th', null, t('rdColTrigger')), h('th', null, t('rdColState')),
                 h('th', null, t('rdColStarted')), h('th', null, t('rdColEnded')), h('th', null, t('rdColDecision'))
@@ -4767,7 +4790,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       function renderSnapshotsCard() {
         const snaps = (lr && lr.snapshots) || []
         return runCard('rdSnapshots',
-            snaps.length ? h('table', { className: 'vwf-table' },
+            snaps.length ? h('table', { className: tableClass },
               h('thead', null, h('tr', null,
                 h('th', null, t('rdColRevision')), h('th', null, t('rdColActive')), h('th', null, t('rdColTime')), h('th', null, t('rdColProviderModel')), h('th', null, t('rdColRoles'))
               )),
@@ -4775,8 +4798,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                 h('td', null, t('rdVersionShort', { n: s.revision })),
                 h('td', null, s.active ? t('rdSegmentActive') : '—'),
                 h('td', null, fmtAt(s.created_at)),
-                h('td', null, h('div', { className: 'vwf-muted-sm' }, Object.keys(s.provider_model || {}).map((nid) => nid + '=' + String((s.provider_model[nid] || {}).provider || 'default') + '/' + String((s.provider_model[nid] || {}).model || 'default')).join(' · ') || '—')),
-                h('td', null, h('div', { className: 'vwf-muted-sm' }, roleEntriesText(s)))
+                h('td', null, h('div', { className: mutedSmClass }, Object.keys(s.provider_model || {}).map((nid) => nid + '=' + String((s.provider_model[nid] || {}).provider || 'default') + '/' + String((s.provider_model[nid] || {}).model || 'default')).join(' · ') || '—')),
+                h('td', null, h('div', { className: mutedSmClass }, roleEntriesText(s)))
               )))
             ) : mutedDiv(t('rdNoSnapshots'))
         )
@@ -4798,7 +4821,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           [t('rdWsCleanup'), ws.cleanup ? (typeof ws.cleanup === 'string' ? String(ws.cleanup) : safeJson(ws.cleanup)) : null],
         ]
         return h('div', null,
-          h('table', { className: 'vwf-table' },
+          h('table', { className: tableClass },
             h('tbody', null, kv.map(([k, v]) => h('tr', { key: k },
               mutedTd(k, { width: 90 }),
               h('td', null, v === null || v === undefined || v === '' ? h('span', { className: badgeClass }, t('rdWsUnknown')) : String(v))
@@ -4817,14 +4840,14 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           arts.length ? arts.map((rec) => h('div', { key: rec.record_id + '@' + rec.record_revision, style: { marginBottom: 12, paddingBottom: 12, borderBottom: '1px solid var(--vwf-border)' } },
             h('div', { className: rowClass, style: { gap: 8, flexWrap: 'wrap', marginBottom: 6 } },
               h('strong', null, artifactPathFromRecordId(rec.record_id)),
-              h('span', { className: 'vwf-badge accent' }, t('artifactRevision') + ' ' + rec.record_revision),
+              h('span', { className: accentBadgeClass }, t('artifactRevision') + ' ' + rec.record_revision),
               mutedSpan(rec.body && rec.body.media_type ? rec.body.media_type : ''),
               rec.provenance && rec.provenance.node ? mutedSpan(t('dashArtifactNode', { node: rec.provenance.node })) : null
             ),
             mutedDiv(rec.provenance
               ? t('rdArtifactSource', { segment: rec.provenance.attempt === undefined || rec.provenance.attempt === null ? '—' : rec.provenance.attempt, attempt: rec.record_revision, provider: String(rec.provenance.provider || 'default'), model: String(rec.provenance.model || 'default') })
               : t('rdArtifactSourceUnknown')),
-            h('div', { className: rowClass, style: { gap: 6 } }, rec.provenance && rec.provenance.node_business_outcome ? h('span', { className: 'vwf-badge accent' }, String(rec.provenance.node_business_outcome)) : null),
+            h('div', { className: rowClass, style: { gap: 6 } }, rec.provenance && rec.provenance.node_business_outcome ? h('span', { className: accentBadgeClass }, String(rec.provenance.node_business_outcome)) : null),
             renderArtifactBody(rec)
           )) : mutedDiv(t('noFormalArtifacts'))
         )
@@ -5198,7 +5221,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       // 纯文本消息（保存/删除回执等）按单级普通行渲染。
       const renderMsg = (m) => {
         const rows = (m && Array.isArray(m.lines)) ? m.lines : String(m == null ? '' : m).split('\n').map((line) => ({ text: line }))
-        return h('div', { className: 'vwf-code' },
+        return h('div', { className: codeClass },
           rows.map((row, i) => {
             const text = String(row.text == null ? '' : row.text)
             const tone = row.tone || (text.indexOf('❌') >= 0 ? 'bad'
@@ -5218,16 +5241,16 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           h('button', { className: 'vwf-tab' + (tab === 'templates' ? ' on' : ''), 'data-vwf-nav': 'templates', role: 'tab', 'aria-selected': tab === 'templates' ? 'true' : 'false', onClick: () => setTab('templates') }, t('templates')),
           h('button', { className: 'vwf-tab' + (tab === 'dashboard' ? ' on' : ''), 'data-vwf-nav': 'dashboard', role: 'tab', 'aria-selected': tab === 'dashboard' ? 'true' : 'false', onClick: () => setTab('dashboard') },
             t('dashboard'),
-            attention ? h('span', { className: 'vwf-badge accent', 'aria-label': t('dashFilterAttention') + ' ' + attention }, String(attention)) : null
+            attention ? h('span', { className: accentBadgeClass, 'aria-label': t('dashFilterAttention') + ' ' + attention }, String(attention)) : null
           ),
           h('button', { className: 'vwf-tab' + (tab === 'roles' ? ' on' : ''), 'data-vwf-nav': 'roles', role: 'tab', 'aria-selected': tab === 'roles' ? 'true' : 'false', onClick: () => setTab('roles') }, t('rolesTab'))
         ),
         tab === 'templates' ? h('div', { className: 'vwf-root' },
           h('div', { className: rowClass },
-            h('button', { className: 'vwf-btn', onClick: onNew }, '＋ ' + t('newTemplate')),
-            h('button', { className: 'vwf-btn', onClick: refresh }, t('refresh')),
+            h('button', { className: btnClass, onClick: onNew }, '＋ ' + t('newTemplate')),
+            h('button', { className: btnClass, onClick: refresh }, t('refresh')),
             h('input', {
-              className: 'vwf-input', style: { width: 220, marginLeft: 'auto' },
+              className: inputClass, style: { width: 220, marginLeft: 'auto' },
               value: tplFilter, placeholder: t('wbLibraryFilter'), 'aria-label': t('wbLibraryFilter'),
               onChange: (ev) => setTplFilter(ev.target.value),
             }),
@@ -5252,7 +5275,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                 h('div', { className: rowClass, style: { gap: 6 } },
                   h('span', { className: 'vwf-list-name' }, w.name || w.id),
                   h('span', { className: badgeClass }, w.id),
-                  w.builtin ? h('span', { className: 'vwf-badge accent' }, t('builtinBadge')) : null,
+                  w.builtin ? h('span', { className: accentBadgeClass }, t('builtinBadge')) : null,
                   w.modelOverridden ? h('span', { className: badgeClass, style: { color: 'var(--vwf-info)' } }, t('modelOverrideBadge')) : null
                 ),
                 w.description ? h('div', { className: 'vwf-list-desc' }, w.description) : null
@@ -5274,8 +5297,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         wf ? h('dialog', bigDialogProps(editorDialogRef, t('title'), requestCloseEditor, closeEditor),
           h('div', { className: 'vwf-editor-head' },
             h('strong', null, (wf.name || wf.id) + ''),
-            editId ? h('span', { className: badgeClass }, editId) : h('span', { className: 'vwf-badge accent' }, t('newTemplate')),
-            editingBuiltin ? h('span', { className: 'vwf-badge accent' }, t('builtinBadge')) : null,
+            editId ? h('span', { className: badgeClass }, editId) : h('span', { className: accentBadgeClass }, t('newTemplate')),
+            editingBuiltin ? h('span', { className: accentBadgeClass }, t('builtinBadge')) : null,
             dirty ? h('span', { className: badgeClass, style: { color: 'var(--vwf-warn)' } }, t('unsavedDraft')) : null,
             h('span', { className: 'vwf-spacer' }),
             h('button', { className: smallButtonClass, onClick: requestCloseEditor }, t('close'))
@@ -5301,10 +5324,10 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               h('div', { className: 'vwf-confirm-title' }, t('wbUnsavedTitle')),
               h('div', { className: 'vwf-dialog-desc' }, t('wbUnsavedDesc')),
               h('div', { className: 'vwf-confirm-actions' },
-                h('button', { className: 'vwf-btn', onClick: () => setConfirmDiscardOpen(false) }, t('wbUnsavedKeepEditing')),
+                h('button', { className: btnClass, onClick: () => setConfirmDiscardOpen(false) }, t('wbUnsavedKeepEditing')),
                 h('button', { className: 'vwf-btn danger', onClick: () => { setConfirmDiscardOpen(false); closeEditor() } }, t('wbUnsavedDiscard')),
                 h('button', {
-                  className: 'vwf-btn primary', disabled: saving,
+                  className: primaryBtnClass, disabled: saving,
                   onClick: () => {
                     setConfirmDiscardOpen(false)
                     // 校验失败时编辑器内会给出问题清单并留在原处，不静默丢弃输入
@@ -5337,7 +5360,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             h('div', { className: 'vwf-confirm', onClick: (ev) => ev.stopPropagation() },
               h('div', { className: 'vwf-confirm-title' }, ovConfirm === 'close' ? t('modelOverrideConfirmDiscard') : t('modelOverrideConfirmClear')),
               h('div', { className: 'vwf-confirm-actions' },
-                h('button', { className: 'vwf-btn', onClick: () => setOvConfirm(null) }, t('discardCancel')),
+                h('button', { className: btnClass, onClick: () => setOvConfirm(null) }, t('discardCancel')),
                 ovConfirm === 'close'
                   ? h('button', { className: 'vwf-btn danger', onClick: () => { setOvConfirm(null); closeOv() } }, t('discardConfirm'))
                   : h('button', { className: 'vwf-btn danger', disabled: ovBusy, onClick: doClearOv }, t('modelOverrideClear'))

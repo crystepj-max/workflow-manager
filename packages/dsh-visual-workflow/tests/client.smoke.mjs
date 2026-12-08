@@ -3526,6 +3526,129 @@ test('FIX-224 扫描摘要以段末扫描记录呈现，序号与逐次记录可
   }
 })
 
+test('WFM-606 fmtAt 日期解析：覆盖正式 ISO（含毫秒与时区偏移）、正数字毫秒，并拒绝非法日期与非正值', () => {
+  const match = src.match(/const ISO_TS_RE = [\s\S]*?function fmtAt\(ts\) \{[\s\S]*?\n    \}/)
+  assert.ok(match, '未能从 src/client.js 提取 ISO_TS_RE 与 fmtAt 定义')
+  const fmtAt = new Function(match[0] + '\nreturn fmtAt')()
+  const expectLocal = (v) => new Date(v).toLocaleString()
+
+  assert.equal(fmtAt('2026-10-26T07:02:42.650Z'), expectLocal('2026-10-26T07:02:42.650Z'), '解析宿主标准 toISOString() 时间')
+  assert.equal(fmtAt('2026-09-17T10:00:00Z'), expectLocal('2026-09-17T10:00:00Z'), '解析无毫秒 UTC ISO 时间')
+  assert.equal(fmtAt('2026-10-26T15:02:42.65+08:00'), expectLocal('2026-10-26T07:02:42.650Z'), '解析带冒号时区偏移与两位小数秒')
+  assert.equal(fmtAt('2026-10-26T02:02:42.650999-0500'), expectLocal('2026-10-26T07:02:42.650Z'), '解析无冒号负偏移与微秒截断')
+  assert.equal(fmtAt('2024-02-29T12:00:00Z'), expectLocal('2024-02-29T12:00:00Z'), '闰年 2 月 29 日合法')
+  assert.equal(fmtAt(2800), expectLocal(2800), '兼容已有正数字毫秒')
+  assert.equal(fmtAt(1761462162650), expectLocal(1761462162650), '兼容现代 epoch 毫秒')
+  assert.equal(fmtAt('1761462162650'), expectLocal(1761462162650), '兼容正数字毫秒字符串')
+
+  for (const bad of [
+    null, undefined, '', '   ', 0, -1, '0', '-100', NaN, Infinity, -Infinity, true, false, {}, [],
+    'not-a-date', '2026-10-26', '2026-02-29T10:00:00Z', '2026-02-30T10:00:00Z',
+    '2026-13-01T00:00:00Z', '2026-10-26T24:00:00Z', '2026-10-26T10:00:00+25:00', '99999999999999999999',
+  ]) {
+    assert.equal(fmtAt(bad), '—', `非法或未知时间 ${JSON.stringify(bad)} 必须如实显示 —`)
+  }
+})
+
+test('WFM-606 活动页人工决定摘要：按正式 choice/decided_at 呈现并明确兼容旧档，不改写原记录', async () => {
+  const original = runState.logical['lr-a']
+  const isoFormal = '2026-10-26T07:02:42.650Z'
+  const isoPrio = '2026-10-26T08:00:00.000Z'
+  const decisions = [
+    {
+      decision_id: 'wfm67-recovery-r3:uat:1:1',
+      logical_run_id: 'lr-a',
+      checkpoint_id: 'wfm67-recovery-r3:uat:1:1',
+      candidate_ref: { version: { content_sha256: 'abc123' } },
+      choice: 'ACCEPT',
+      actor_source: 'host_ui',
+      decided_at: isoFormal,
+      initiator: { source: 'ui', execution_session_id: 'sess-1' },
+      reason: '恢复后验收夹具确认',
+    },
+    {
+      decision_id: 'd-prio',
+      choice: 'ACCEPT',
+      user_choice: 'STOP',
+      decided_at: isoPrio,
+      at: 2800,
+      created_at: 3000,
+    },
+    {
+      decision_id: 'd-legacy-at',
+      user_choice: 'ADD_BUDGET',
+      at: 2800,
+    },
+    {
+      decision_id: 'd-legacy-created',
+      choice: '   ',
+      user_choice: 'REJECT',
+      decided_at: '',
+      at: 0,
+      created_at: 9700,
+    },
+    {
+      decision_id: 'd-bad-iso',
+      choice: 'ACCEPT',
+      decided_at: '2026-02-30T07:02:42.650Z',
+      at: 2800,
+    },
+    {
+      decision_id: 'd-empty',
+    },
+  ]
+  runState.logical['lr-a'] = { ...original, human_decisions: decisions }
+  const persisted = JSON.stringify(runState.logical['lr-a'])
+  try {
+    await clickEl(container.querySelector('[data-vwf-nav="templates"]'))
+    await openRunsTab()
+    await openTask('T-A1')
+    await clickEl(nodeDirRows().find((r) => r.textContent.includes('实现')))
+    // 节点执行时间（ISO ended_at）与其他卡片时间不回退
+    const detail = container.querySelector('.vwf-rd-body')
+    assert.ok(detail.textContent.includes(new Date('2026-09-17T10:00:00Z').toLocaleString()), '节点 ended_at ISO 时间正常显示')
+
+    await clickEl(detailTabs().find((t) => t.textContent.trim() === '活动'))
+    const tabPanel = container.querySelector('.vwf-tab-panel')
+    const lines = Array.from(tabPanel.querySelectorAll('.vwf-muted-sm')).map((el) => el.textContent)
+
+    assert.ok(
+      lines.includes('wfm67-recovery-r3:uat:1:1 · ACCEPT · ' + new Date(isoFormal).toLocaleString()),
+      '正式宿主同形决定记录显示 choice 与 decided_at，不漏显为 — · —'
+    )
+    assert.ok(
+      lines.includes('d-prio · ACCEPT · ' + new Date(isoPrio).toLocaleString()),
+      '新旧字段并存时 choice / decided_at 优先于 user_choice / at / created_at'
+    )
+    assert.ok(
+      lines.includes('d-legacy-at · ADD_BUDGET · ' + new Date(2800).toLocaleString()),
+      '旧档 user_choice + 数字毫秒 at 保持兼容'
+    )
+    assert.ok(
+      lines.includes('d-legacy-created · REJECT · ' + new Date(9700).toLocaleString()),
+      'choice 空白且 decided_at 空、at=0 时回退 user_choice 与 created_at'
+    )
+    assert.ok(
+      lines.includes('d-bad-iso · ACCEPT · —'),
+      '正式 decided_at 非法时如实显示 —，不静默回退伪造时间'
+    )
+    assert.ok(
+      lines.includes('d-empty · — · —'),
+      '缺失选项与时间时如实显示 —'
+    )
+    assert.ok(
+      lines.some((l) => l.includes('pause_requested') && l.includes(new Date(4300).toLocaleString())),
+      '活动页控制事件时间（数字毫秒）不回退'
+    )
+    assert.equal(JSON.stringify(runState.logical['lr-a']), persisted, '活动页渲染只读，不改写 human_decisions 等落盘记录')
+
+    await clickEl(detailTabs().find((t) => t.textContent.trim() === '结果'))
+    await backToList()
+  } finally {
+    runState.logical['lr-a'] = original
+  }
+})
+
 test('清理：卸载冒烟测试根节点', async () => {
   await act(async () => {
     root.unmount()
