@@ -3462,9 +3462,13 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         const s = ts.trim(), m = ISO_TS_RE.exec(s)
         if (m) {
           const [, y, mo, d, H, M, S, f, sg, oh, om] = m
-          const dt = new Date(Date.UTC(+y, +mo - 1, +d))
-          if (+H < 24 && +M < 60 && +S < 60 && (!sg || (+oh < 24 && +om < 60)) && dt.getUTCFullYear() === +y && dt.getUTCMonth() === +mo - 1 && dt.getUTCDate() === +d) {
-            n = Date.UTC(+y, +mo - 1, +d, +H, +M, +S, f ? +f.slice(0, 3).padEnd(3, '0') : 0) - (sg ? (sg === '+' ? 1 : -1) * (+oh * 60 + +om) * 6e4 : 0)
+          if (+H < 24 && +M < 60 && +S < 60 && (!sg || (+oh < 24 && +om < 60))) {
+            const dt = new Date(0)
+            dt.setUTCFullYear(+y, +mo - 1, +d)
+            dt.setUTCHours(+H, +M, +S, f ? +f.slice(0, 3).padEnd(3, '0') : 0)
+            if (dt.getUTCFullYear() === +y && dt.getUTCMonth() === +mo - 1 && dt.getUTCDate() === +d) {
+              n = dt.getTime() - (sg ? (sg === '+' ? 1 : -1) * (+oh * 60 + +om) * 6e4 : 0)
+            }
           }
         } else if (/^\d+(?:\.\d+)?$/.test(s)) n = +s > 0 ? +s : NaN
       }
@@ -4548,7 +4552,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               const id = pickText(x && x.decision_id) || '—'
               const ch = pickText(x && x.choice) || pickText(x && x.user_choice) || '—'
               const rawAt = x && typeof x === 'object'
-                ? (hasVal(x.decided_at) ? x.decided_at : (hasVal(x.at) && x.at !== 0 && x.at !== '0' ? x.at : (hasVal(x.created_at) ? x.created_at : null)))
+                ? (hasVal(x.decided_at) ? x.decided_at : (x.at && (typeof x.at !== 'string' || +x.at !== 0) ? x.at : (hasVal(x.created_at) ? x.created_at : null)))
                 : null
               return mutedDiv(id + ' · ' + ch + ' · ' + fmtAt(rawAt), null, 'hd' + i)
             }))))

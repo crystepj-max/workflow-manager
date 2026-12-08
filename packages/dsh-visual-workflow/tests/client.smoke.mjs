@@ -3537,13 +3537,16 @@ test('WFM-606 fmtAt 日期解析：覆盖正式 ISO（含毫秒与时区偏移�
   assert.equal(fmtAt('2026-10-26T15:02:42.65+08:00'), expectLocal('2026-10-26T07:02:42.650Z'), '解析带冒号时区偏移与两位小数秒')
   assert.equal(fmtAt('2026-10-26T02:02:42.650999-0500'), expectLocal('2026-10-26T07:02:42.650Z'), '解析无冒号负偏移与微秒截断')
   assert.equal(fmtAt('2024-02-29T12:00:00Z'), expectLocal('2024-02-29T12:00:00Z'), '闰年 2 月 29 日合法')
+  assert.equal(fmtAt('0099-01-01T00:00:00Z'), expectLocal('0099-01-01T00:00:00Z'), '支持 0000–0099 四位年份（不被 Date.UTC 映射到 19xx）')
+  assert.equal(fmtAt('0000-01-01T00:00:00Z'), expectLocal('0000-01-01T00:00:00Z'), '支持 0000 年四位 ISO 年份')
+  assert.equal(fmtAt('0099-01-01T08:00:00+08:00'), expectLocal('0099-01-01T00:00:00Z'), '支持 0000–0099 年份带时区偏移')
   assert.equal(fmtAt(2800), expectLocal(2800), '兼容已有正数字毫秒')
   assert.equal(fmtAt(1761462162650), expectLocal(1761462162650), '兼容现代 epoch 毫秒')
   assert.equal(fmtAt('1761462162650'), expectLocal(1761462162650), '兼容正数字毫秒字符串')
 
   for (const bad of [
     null, undefined, '', '   ', 0, -1, '0', '-100', NaN, Infinity, -Infinity, true, false, {}, [],
-    'not-a-date', '2026-10-26', '2026-02-29T10:00:00Z', '2026-02-30T10:00:00Z',
+    'not-a-date', '2026-10-26', '2026-02-29T10:00:00Z', '2026-02-30T10:00:00Z', '0099-02-29T00:00:00Z',
     '2026-13-01T00:00:00Z', '2026-10-26T24:00:00Z', '2026-10-26T10:00:00+25:00', '99999999999999999999',
   ]) {
     assert.equal(fmtAt(bad), '—', `非法或未知时间 ${JSON.stringify(bad)} 必须如实显示 —`)
@@ -3588,6 +3591,30 @@ test('WFM-606 活动页人工决定摘要：按正式 choice/decided_at 呈现�
       created_at: 9700,
     },
     {
+      decision_id: 'd-legacy-at-false',
+      user_choice: 'ACCEPT',
+      at: false,
+      created_at: 1761462162650,
+    },
+    {
+      decision_id: 'd-legacy-at-space-zero',
+      user_choice: 'ACCEPT',
+      at: ' 0 ',
+      created_at: 1761462162650,
+    },
+    {
+      decision_id: 'd-legacy-at-float-zero',
+      user_choice: 'ACCEPT',
+      at: '0.0',
+      created_at: 1761462162650,
+    },
+    {
+      decision_id: 'd-legacy-at-blank',
+      user_choice: 'ACCEPT',
+      at: '   ',
+      created_at: 1761462162650,
+    },
+    {
       decision_id: 'd-bad-iso',
       choice: 'ACCEPT',
       decided_at: '2026-02-30T07:02:42.650Z',
@@ -3627,6 +3654,23 @@ test('WFM-606 活动页人工决定摘要：按正式 choice/decided_at 呈现�
     assert.ok(
       lines.includes('d-legacy-created · REJECT · ' + new Date(9700).toLocaleString()),
       'choice 空白且 decided_at 空、at=0 时回退 user_choice 与 created_at'
+    )
+    const legacyCreatedLocal = new Date(1761462162650).toLocaleString()
+    assert.ok(
+      lines.includes('d-legacy-at-false · ACCEPT · ' + legacyCreatedLocal),
+      '旧档 at: false 时按原有空值回退 created_at'
+    )
+    assert.ok(
+      lines.includes('d-legacy-at-space-zero · ACCEPT · ' + legacyCreatedLocal),
+      '旧档 at: " 0 " 归一化为零值并回退 created_at'
+    )
+    assert.ok(
+      lines.includes('d-legacy-at-float-zero · ACCEPT · ' + legacyCreatedLocal),
+      '旧档 at: "0.0" 归一化为零值并回退 created_at'
+    )
+    assert.ok(
+      lines.includes('d-legacy-at-blank · ACCEPT · ' + legacyCreatedLocal),
+      '旧档 at 仅空白字符串时回退 created_at'
     )
     assert.ok(
       lines.includes('d-bad-iso · ACCEPT · —'),
