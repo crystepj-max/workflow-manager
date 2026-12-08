@@ -57,7 +57,7 @@ module.exports = {
       const explicitRefs = (ev.w && sync && sync.record_id && sync.record_revision)
         ? [{ record_id: sync.record_id, record_revision: sync.record_revision }]
         : undefined
-      const p = call('attempt', {
+      const payload = {
         logical_run_id: lrec.logical_run_id,
         attempt_id: 'a' + segNo + 'k' + ev.k,
         segment: segNo,
@@ -69,8 +69,8 @@ module.exports = {
         resolved_inputs: ev.ri || null,
         explicit_refs: explicitRefs,
         ev,
-      })
-      st.f = st.f.then(() => p).then(
+      }
+      st.f = st.f.then(() => call('attempt', payload)).then(
         (r) => { if (!r || r.ok !== true) st.x.push('a' + segNo + 'k' + ev.k + ':' + String((r && r.error) || '提交失败')) },
         (e) => { st.x.push('a' + segNo + 'k' + ev.k + ':' + String((e && e.message) || e)) },
       )
