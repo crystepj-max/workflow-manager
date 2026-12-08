@@ -1567,6 +1567,17 @@ return {
       if (m === null || s === null || c === null) return 'foreign'
       return (await kernel()).inspectSkillMeta(m, id)
     }
+    const cliResultOk = (r) => {
+      if (!r || !r.ok) return { ok: false, err: (r && r.detail) || '子进程执行失败' }
+      const s = String(r.stdout || '').trim()
+      if (s.startsWith('{')) {
+        try {
+          const p = JSON.parse(s)
+          if (p && p.ok === false) return { ok: false, err: p.error || s }
+        } catch (e) {}
+      }
+      return { ok: true }
+    }
     registerRpc('vwf.workflows.list', () => listWorkflows())
     registerRpc('vwf.workflows.save', async (a) => {
       const v = await validatePipeline(a.dsl)
@@ -1584,29 +1595,43 @@ return {
       const own = await inspectSkillDir(skillDir, id)
       if (own === 'foreign' || (isNew && own !== 'missing')) return fail('技能目录已存在且非当前工作流受管技能，已拒绝覆盖：' + id, '$.id')
       const bpText = JSON.stringify((await kernel()).projectToBlueprint(v.sanitized), null, 2) + '\n'
-      const stageFile = isNew ? file : (d.userDir + '/.' + id + '.stage-' + Date.now() + '.tmp')
+      const tok = Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+      const stageFile = isNew ? file : (d.userDir + '/.' + id + '.stage-' + tok + '.tmp')
+      const skillBackup = (!isNew && own === 'managed') ? (d.skillRoot + '/.' + id + '.bak-' + tok) : null
       try { await writeText(stageFile, bpText) } catch (e) { return fail('模板落盘失败：' + errMsg(e)) }
-      // save 即闭环：先暂存并同步自包含 skill，再落盘覆盖旧模板；任一步失败完整回滚两份资产
+      // save 即闭环：保留旧模板与旧技能原始备份直至双边提交成功，失败按原备份恢复并核验结果
       const proj = projectRoot()
-      const makeGenArgs = (bpPath, flagNew) => {
-        const args = [GENERATOR, 'user', bpPath, d.skillRoot]
-        if (proj) args.push('--custom-roles-dir', proj + '/dsh/roles')
-        if (!isNew && own === 'managed') args.push('--custom-roles-dir', skillDir + '/roles')
-        if (flagNew) args.push('--new')
-        return args
-      }
-      const gen = await runNode(makeGenArgs(stageFile, isNew), { graceMs: 60000 })
+      const genArgs = [GENERATOR, 'user', stageFile, d.skillRoot]
+      if (proj) genArgs.push('--custom-roles-dir', proj + '/dsh/roles')
+      if (!isNew && own === 'managed') genArgs.push('--custom-roles-dir', skillDir + '/roles')
+      if (isNew) genArgs.push('--new')
+      if (skillBackup) genArgs.push('--keep-backup', skillBackup)
+      const gen = await runNode(genArgs, { graceMs: 60000 })
       if (!gen.ok) {
-        await rm(stageFile)
+        const del = await rm(stageFile)
+        if (isNew && del && del.ok === false) return fail('蓝图校验/技能生成失败，且模板清理失败：' + gen.detail + '；清理错误=' + (del.detail || ''))
         return fail('蓝图校验/技能生成失败（save 已回滚）：' + gen.detail)
       }
       if (!isNew) {
         try { await writeText(file, bpText) } catch (e) {
           await rm(stageFile)
-          await runNode(makeGenArgs(file, false), { graceMs: 60000 })
-          return fail('模板落盘失败（save 已回滚）：' + errMsg(e))
+          const rbRaw = skillBackup
+            ? await runNode([GENERATOR, 'restore-user', skillDir, id, skillBackup], { graceMs: 30000 })
+            : await runNode([GENERATOR, 'remove-user', skillDir, id], { graceMs: 30000 })
+          const rb = cliResultOk(rbRaw)
+          let tplOk = (await readTextIfExists(file)) === prevText
+          let tplErr = ''
+          if (!tplOk) {
+            try { await writeText(file, prevText); tplOk = true } catch (re) { tplErr = errMsg(re) }
+          }
+          if (rb.ok && tplOk) return fail('模板落盘失败（save 已回滚）：' + errMsg(e))
+          const parts = ['模板错误=' + errMsg(e)]
+          if (!rb.ok) parts.push('旧技能恢复失败=' + rb.err + (skillBackup ? '（原备份保留于 ' + skillBackup + '）' : ''))
+          if (!tplOk) parts.push('原模板恢复失败=' + tplErr)
+          return fail('模板落盘失败，且回滚未完成（模板与技能可能不一致）：' + parts.join('；'))
         }
         await rm(stageFile)
+        if (skillBackup) await rm(skillBackup)
       }
       catalogRev.workflows++
       return { ok: true, id: id, dsl: v.sanitized, warnings: v.warnings }
@@ -1631,14 +1656,23 @@ return {
       if (!d) return fail('宿主文件能力不可用：无法删除用户模板')
       if ((await loadGenerated()).has(id)) return fail('内置模板只读：' + id + ' 属于内置模板，不能删除', '$.id')
       const file = d.userDir + '/' + id + '.json'
-      if ((await readTextIfExists(file)) === null) return fail('用户模板不存在：' + id, '$.id')
+      const prevText = await readTextIfExists(file)
+      if (prevText === null) return fail('用户模板不存在：' + id, '$.id')
       const r = await rm(file)
       if (!r.ok) return fail('模板删除失败：' + r.detail)
       const skillDir = d.skillRoot + '/' + id
       const own = await inspectSkillDir(skillDir, id)
       if (own !== 'foreign') {
-        if (GENERATOR) await runNode([GENERATOR, 'remove-user', skillDir, id], { graceMs: 30000 })
-        else if (own === 'managed') await rm(skillDir)
+        const srRaw = GENERATOR
+          ? await runNode([GENERATOR, 'remove-user', skillDir, id], { graceMs: 30000 })
+          : (own === 'managed' ? await rm(skillDir) : { ok: true })
+        const sr = cliResultOk(srRaw)
+        if (!sr.ok) {
+          try { await writeText(file, prevText) } catch (re) {
+            return fail('受管技能删除失败，且模板恢复失败：技能错误=' + sr.err + '；恢复错误=' + errMsg(re))
+          }
+          return fail('受管技能删除失败（模板已恢复）：' + sr.err)
+        }
       }
       catalogRev.workflows++
       return { ok: true, id: id }

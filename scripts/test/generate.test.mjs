@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
-import { compileBlueprint, generateAll, generateUserSkill, projectToVwf, skillWrap, writeUserSkill, collectBuiltinRoles, loadBuiltinRoleIds, loadBuiltinRoleDefs } from '../generate.mjs';
+import { compileBlueprint, generateAll, generateUserSkill, projectToVwf, skillWrap, writeUserSkill, restoreUserSkill, collectBuiltinRoles, loadBuiltinRoleIds, loadBuiltinRoleDefs } from '../generate.mjs';
 import { generateBaseline, generateInTemp, loadBaseline, makeFixtureRolesDir } from './helpers/baseline-harness.mjs';
 import { runGeneratedScript } from './helpers/runtime-harness.mjs';
 
@@ -763,5 +763,84 @@ test('PR#393 A5：真实 CLI generate.mjs user 打包并内联独立项目的自
     const officialDev = readFileSync(path.join(here, '..', '..', 'dsh', 'roles', 'dev.md'), 'utf8')
     assert.equal(bundledDev, officialDev, '内置角色必须坚持插件权威快照，不得被项目同名文件覆盖')
     assert.ok(!script.includes('伪造的内置开发角色'), 'script.mjs 不得内联伪造的内置角色')
+  } finally { rmTmp(tmp) }
+})
+
+test('PR#393 R2 A1：keepBackupPath + restoreUserSkill 按原始备份逐字节恢复（含项目中已删自定义角色）且拒绝覆盖独立技能', () => {
+  const tmp = makeTmp()
+  try {
+    const projectRoles = path.join(tmp, 'proj', 'dsh', 'roles')
+    const skillOut = path.join(tmp, 'skills')
+    fs.mkdirSync(projectRoles, { recursive: true })
+    fs.mkdirSync(skillOut, { recursive: true })
+    const legacyRole = '# 历史自定义角色 V1\n\n项目随后将删除此文件，用于验证必须按备份原样恢复。\n'
+    fs.writeFileSync(path.join(projectRoles, 'legacy-r2.md'), legacyRole, 'utf8')
+
+    const v1Bp = {
+      id: 'r2-backup-flow',
+      displayName: '原版 V1',
+      entry: 'audit',
+      control: { maxRounds: 2 },
+      bindings: { models: { audit: { provider: 'deepseek-official', model: 'deepseek-v4-pro' } } },
+      nodes: [{ id: 'audit', profile: 'legacy-r2', label: '审计 V1', goal: '按 V1 角色审计' }],
+      edges: [
+        { from: 'audit', to: '$end', on: 'success' },
+        { from: 'audit', to: '$end', on: 'failure' },
+      ],
+    }
+    const v2Bp = {
+      id: 'r2-backup-flow',
+      displayName: '新版 V2',
+      entry: 'dev',
+      control: { maxRounds: 2 },
+      bindings: { models: { dev: { provider: 'deepseek-official', model: 'deepseek-flash' } } },
+      nodes: [{ id: 'dev', profile: 'dev', label: '开发 V2', goal: '移除历史角色的新版' }],
+      edges: [
+        { from: 'dev', to: '$end', on: 'success' },
+        { from: 'dev', to: '$end', on: 'failure' },
+      ],
+    }
+
+    const r1 = writeUserSkill(v1Bp, skillOut, realIo, undefined, { customRolesDirs: [projectRoles], isNew: true })
+    assert.equal(r1.ok, true, r1.error)
+    const finalDir = r1.dir
+    const v1Snapshot = {
+      skill: readFileSync(path.join(finalDir, 'SKILL.md'), 'utf8'),
+      script: readFileSync(path.join(finalDir, 'script.mjs'), 'utf8'),
+      meta: readFileSync(path.join(finalDir, 'meta.json'), 'utf8'),
+      role: readFileSync(path.join(finalDir, 'roles', 'legacy-r2.md'), 'utf8'),
+    }
+    assert.equal(v1Snapshot.role, legacyRole)
+
+    // 删除项目中的 legacy-r2.md：若靠重新编译根本无法还原 V1 原始字节
+    fs.unlinkSync(path.join(projectRoles, 'legacy-r2.md'))
+
+    const bakPath = path.join(skillOut, '.r2-backup-flow.bak-test')
+    const r2 = writeUserSkill(v2Bp, skillOut, realIo, undefined, { customRolesDirs: [projectRoles], keepBackupPath: bakPath })
+    assert.equal(r2.ok, true, r2.error)
+    assert.equal(r2.backupDir, bakPath)
+    assert.ok(fs.existsSync(bakPath), 'keepBackupPath 模式下旧技能备份必须保留')
+    assert.equal(fs.existsSync(path.join(finalDir, 'roles', 'legacy-r2.md')), false, 'V2 已不再包含旧角色')
+
+    // 经 CLI restore-user 从原始备份原样恢复
+    const genCli = path.join(here, '..', 'generate.mjs')
+    const rbOut = JSON.parse(execFileSync(process.execPath, [genCli, 'restore-user', finalDir, 'r2-backup-flow', bakPath], { encoding: 'utf8' }))
+    assert.equal(rbOut.ok, true)
+    assert.equal(rbOut.restored, true)
+    assert.equal(readFileSync(path.join(finalDir, 'SKILL.md'), 'utf8'), v1Snapshot.skill)
+    assert.equal(readFileSync(path.join(finalDir, 'script.mjs'), 'utf8'), v1Snapshot.script)
+    assert.equal(readFileSync(path.join(finalDir, 'meta.json'), 'utf8'), v1Snapshot.meta)
+    assert.equal(readFileSync(path.join(finalDir, 'roles', 'legacy-r2.md'), 'utf8'), v1Snapshot.role, '已从项目删除的旧角色必须原样字节恢复')
+    assert.deepEqual(fs.readdirSync(skillOut), ['r2-backup-flow'], '恢复后不得残留 .bak- 或 .rb- 目录')
+
+    // 归属守卫：若目标被换成独立技能，restoreUserSkill 必须拒绝覆盖
+    const bak2 = path.join(skillOut, '.r2-backup-flow.bak-guard')
+    fs.renameSync(finalDir, bak2)
+    fs.mkdirSync(finalDir, { recursive: true })
+    fs.writeFileSync(path.join(finalDir, 'SKILL.md'), '# 独立技能\n', 'utf8')
+    const guard = restoreUserSkill(finalDir, 'r2-backup-flow', bak2, realIo)
+    assert.equal(guard.ok, false)
+    assert.match(guard.error, /不是当前工作流受管技能/)
+    assert.equal(readFileSync(path.join(finalDir, 'SKILL.md'), 'utf8'), '# 独立技能\n')
   } finally { rmTmp(tmp) }
 })

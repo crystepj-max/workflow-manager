@@ -53,6 +53,8 @@ test('WFM-1330：workflow-authoring SKILL.md 结构、自包含性与硬规则�
   assert.match(md, /LLM_SERVICE_UNAVAILABLE/)
   assert.match(md, /probe_degraded/)
   assert.match(md, /probe_internal_error/)
+  assert.match(md, /MODEL_BRIDGE_FAILED/)
+  assert.match(md, /PROBE_INTERNAL_ERROR/)
 })
 
 test('WFM-1330/WFM-1331：references/blueprint-contract.md 覆盖关键契约且内嵌最小蓝图样例可通过权威校验', () => {
@@ -60,7 +62,8 @@ test('WFM-1330/WFM-1331：references/blueprint-contract.md 覆盖关键契约且
   for (const keyword of [
     'displayName', 'outcomePath', 'countRound', 'maxRounds', '$human-decision',
     'fanout', 'heteroCheck', 'workspace', '$end', 'bindings',
-    'validate_role', 'save_model_override', 'clear_model_override', 'probe', 'LLM_SERVICE_UNAVAILABLE',
+    'validate_role', 'save_model_override', 'clear_model_override', 'probe',
+    'LLM_SERVICE_UNAVAILABLE', 'MODEL_BRIDGE_FAILED', 'PROBE_INTERNAL_ERROR', 'provider_error', 'probe_internal_error',
   ]) {
     assert.ok(ref.includes(keyword), 'blueprint-contract.md 须包含 ' + keyword)
   }
@@ -200,7 +203,7 @@ test('WFM-1330：install-workflow-authoring.sh 默认安装、幂等备份切换
   assert.notEqual(r6.status, 0)
   assert.match(r6.stderr, /不能位于技能真源内/)
 
-  // 7. A6：已有旧软链被原子替换为新目标，且无临时 .link. 文件残留；失败场景不删除实体目录
+  // 7. A6：已有旧软链被原子替换为新目标，且无临时 .link-stage. 目录残留；失败场景不删除实体目录
   const oldTarget = path.join(tmp, 'old-skill-target')
   fs.mkdirSync(oldTarget, { recursive: true })
   fs.writeFileSync(path.join(oldTarget, 'SKILL.md'), '# old\n')
@@ -209,10 +212,69 @@ test('WFM-1330：install-workflow-authoring.sh 默认安装、幂等备份切换
   assert.equal(r7.status, 0, r7.stderr)
   assert.ok(fs.lstatSync(agentsLink).isSymbolicLink())
   assert.equal(fs.readlinkSync(agentsLink), defaultDest, '已有软链应被原子更新到新真源')
+  assert.equal(fs.existsSync(path.join(oldTarget, 'workflow-authoring')), false, '替换旧软链不得把新软链移入旧软链指向的目录')
   const agentEntries = fs.readdirSync(agentsSkills)
-  assert.equal(agentEntries.some((n) => n.includes('.link.')), false, '不得残留临时软链文件')
+  assert.equal(agentEntries.some((n) => n.includes('.link')), false, '不得残留临时软链目录或文件')
 
-  // 脚本源码不包含失败分支删除 $host_entry 实体目录的危险逻辑
+  // 8. A6 R2：原入口是软链时亦经单步原子交换替换，且无空窗与残留
+  const symDest = path.join(tmp, 'sym-dest-parent', 'workflow-authoring')
+  fs.mkdirSync(path.dirname(symDest), { recursive: true })
+  fs.symlinkSync(oldTarget, symDest)
+  const r8 = runInstaller([symDest])
+  assert.equal(r8.status, 0, r8.stderr)
+  assert.equal(fs.lstatSync(symDest).isSymbolicLink(), false, '软链入口应被原子交换为正式目录')
+  assert.ok(fs.existsSync(path.join(symDest, 'SKILL.md')))
+  assert.equal(fs.readFileSync(path.join(oldTarget, 'SKILL.md'), 'utf8'), '# old\n', '原子交换清理旧软链不得影响旧软链所指目标目录')
+  assert.equal(fs.readdirSync(path.dirname(symDest)).some((n) => n.includes('.stage.')), false)
+
+  // 9. A6 R2：模拟原子交换不可用（python3 返回失败）→ 保留原有实体目录且明确返回非零失败，不产生临时残留
+  const fakeBin = path.join(tmp, 'fake-bin')
+  fs.mkdirSync(fakeBin, { recursive: true })
+  const fakePy = path.join(fakeBin, 'python3')
+  fs.writeFileSync(fakePy, '#!/usr/bin/env bash\nexit 1\n', { mode: 0o755 })
+  const keepMarker = path.join(defaultDest, 'KEEP_ATOMIC_FAIL.txt')
+  fs.writeFileSync(keepMarker, 'stay-intact\n')
+  const r9 = runInstaller([], { PATH: `${fakeBin}:${process.env.PATH}` })
+  assert.notEqual(r9.status, 0, '原子交换失败必须返回非零退出码')
+  assert.match(r9.stderr, /原子切换不可用或失败，已保留原入口/)
+  assert.equal(fs.readFileSync(keepMarker, 'utf8'), 'stay-intact\n', '原子切换失败时旧入口必须原样保留')
+  assert.equal(fs.readdirSync(path.dirname(defaultDest)).some((n) => n.includes('.stage.')), false, '失败后不得残留暂存目录')
+  fs.unlinkSync(keepMarker)
+
+  // 10. A6 R2：无 python3 时（仅提供基础工具 + node），首次安装与共享软链替换走针对目标路径本身的原语，不跟随旧软链也不误删实体目录
+  const noPyHome = path.join(tmp, 'nopy-home')
+  const noPyAgents = path.join(noPyHome, '.agents', 'skills')
+  const noPyAgentsLink = path.join(noPyAgents, 'workflow-authoring')
+  const noPyDest = path.join(noPyHome, '.dsh', 'skills', 'workflow-authoring')
+  const noPyBin = path.join(tmp, 'nopy-bin')
+  fs.mkdirSync(noPyAgents, { recursive: true })
+  fs.mkdirSync(noPyBin, { recursive: true })
+  for (const tool of ['bash', 'dirname', 'basename', 'date', 'mkdir', 'mktemp', 'cp', 'rm', 'ln', 'readlink', 'find', 'sort', 'diff', 'cmp']) {
+    const resolved = spawnSync('which', [tool], { encoding: 'utf8' }).stdout.trim()
+    if (resolved && fs.existsSync(resolved)) fs.symlinkSync(resolved, path.join(noPyBin, tool))
+  }
+  fs.symlinkSync(process.execPath, path.join(noPyBin, 'node'))
+  fs.symlinkSync(oldTarget, noPyAgentsLink)
+  const r10 = spawnSync('bash', [INSTALLER], {
+    env: {
+      PATH: noPyBin,
+      HOME: noPyHome,
+      WORKFLOW_AUTHORING_BACKUP_ROOT: path.join(tmp, 'nopy-backups'),
+    },
+    encoding: 'utf8',
+  })
+  assert.equal(r10.status, 0, r10.stderr)
+  assert.ok(fs.existsSync(path.join(noPyDest, 'SKILL.md')))
+  assert.ok(fs.lstatSync(noPyAgentsLink).isSymbolicLink())
+  assert.equal(fs.readlinkSync(noPyAgentsLink), noPyDest, '无 python3 时旧软链仍须被直接替换到新真源')
+  assert.equal(fs.existsSync(path.join(oldTarget, 'workflow-authoring')), false, '无 python3 时绝不可把新软链移入旧软链指向的目录')
+  assert.equal(fs.readdirSync(noPyAgents).some((n) => n.includes('.link')), false, '无 python3 时不得残留独占暂存目录')
+
+  // 源码不变量：禁止先移走正式目录的回退路径、禁止 mv -f 覆盖软链、禁止 mktemp -u 未独占路径、禁止失败删 $host_entry
   const installerSrc = fs.readFileSync(INSTALLER, 'utf8')
   assert.equal(/rm -rf "\$host_entry"/.test(installerSrc), false, '失败清理不得删除 $host_entry')
+  assert.equal(/SKILL_OLD/.test(installerSrc), false, '不得保留先搬走正式入口的 SKILL_OLD 路径')
+  assert.equal(/mv\s+"\$SKILL_DEST"/.test(installerSrc), false, '不得先移走 $SKILL_DEST')
+  assert.equal(/mv\s+-f\s+"\$tmp_link"/.test(installerSrc), false, '不得用 mv -f 替换软链')
+  assert.equal(/mktemp\s+-u/.test(installerSrc), false, '不得使用未独占的 mktemp -u')
 })

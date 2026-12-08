@@ -65,7 +65,7 @@ description: "对话式工作流与角色构建入口：通过自然对话在 DS
 8. **校验自修最多 3 轮**：调用 `validate` 失败时，依据错误中的 `at` / `fieldKey` / `nodeId` / `edgeIndex` 精确修复，最多连续自动修正 **3 轮**。第 3 轮仍未通过时立即停止盲改，向用户完整呈现错误清单、坐标与修复建议由用户决策。
 9. **Probe 诊断不越权**：
    - `probe` 若返回 `stage: "static"`，表明蓝图静态非法、未发起外部探测，须先修复静态错误。
-   - 静态合法但 Probe 失败、降级（`probe_degraded`）、内部错误（`probe_internal_error`）或宿主 `llm` 不可用（`LLM_SERVICE_UNAVAILABLE`）时，必须如实报告原因与受影响节点，**严禁伪造全部连通**；同时遵循与 UI 一致的诊断语义——不强制禁止用户显式确认风险后保存静态合法蓝图。
+   - 静态合法但 Probe 失败、桥接故障（`status: "provider_error", code: "MODEL_BRIDGE_FAILED"` 或 `status: "isolation_unavailable", code: "MODEL_BRIDGE_UNAVAILABLE"`）、探针降级（`status: "probe_degraded"`）、探针内部错误（`status: "probe_internal_error", code: "PROBE_INTERNAL_ERROR"`）或宿主 `llm` 不可用（`code: "LLM_SERVICE_UNAVAILABLE"`）时，必须如实报告 `status`/`code`/原因与受影响节点，**严禁伪造全部连通**；同时遵循与 UI 一致的诊断语义——不强制禁止用户显式确认风险后保存静态合法蓝图。
 10. **落盘前整图总览确认门禁**：调用 `save_workflow` 之前，**必须**先通过 `validate`，向用户展示完整「整图总览」（并提示可按需一键 `probe` 验证模型连通性），等待用户**明确确认**后才能落盘。若用户提出调整或替换模型，修改后必须重新 `validate` 并再次展示总览确认。
 11. **删除必须二次确认**：调用 `remove_workflow` 或 `remove_role` 之前，必须清晰展示目标标识与影响范围，经用户明确二次确认后才执行。
 12. **绝不自动启动运行**：保存工作流、配置或清除模型覆盖、增改删角色或 Probe 全部绿灯后，均只汇报结果，**严禁**自动调用 `wf_run`。
@@ -239,7 +239,7 @@ description: "对话式工作流与角色构建入口：通过自然对话在 DS
 |---|---|---|---|---|
 
 3. **异常、降级与修复闭环**：
-   - 若返回 `LLM_SERVICE_UNAVAILABLE`（宿主 `llm` 服务不可用）、`probe_degraded`（探针降级）或 `probe_internal_error`（探针内部错误），或任意绑定探测失败（如 `quota` / `rate_limit` / `timeout` / `model_unavailable` / `permission_denied` / `unreachable`）：
+   - 若返回 `code: "LLM_SERVICE_UNAVAILABLE"`（宿主 `llm` 服务不可用 / `status: "probe_degraded"`）、桥接故障（`status: "provider_error", code: "MODEL_BRIDGE_FAILED"` 或 `status: "isolation_unavailable", code: "MODEL_BRIDGE_UNAVAILABLE"`）、探针内部错误（`status: "probe_internal_error", code: "PROBE_INTERNAL_ERROR"`），或任意绑定探测失败（如 `provider_not_configured` / `model_not_configured` / `auth_failed` / `permission_denied` / `quota` / `rate_limit` / `timeout` / `model_unavailable` / `provider_unreachable`）：
      - **如实报告**错误码、可操作原因与受影响节点清单，**严禁伪造「全部连通」**。
      - 调用 `vwf_author({ op: "models" })` 列出当前可用替代模型，引导用户为受影响节点（或内置模板覆盖）选择替代模型。
      - 用户选定替换后，更新草稿绑定（或内置模型覆盖）并使用 `force: true` 再次执行 `probe` 复测。

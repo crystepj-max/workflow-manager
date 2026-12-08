@@ -1,7 +1,9 @@
 // WFM-1330 切片 1 + WFM-1331 切片 2：vwf_author 受控构建工具单测与集成测试
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { spawnSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { loadHost } from './helpers/load-host.mjs'
@@ -857,5 +859,205 @@ test('PR#393 审查回归 A1/A2/A3/A4/A5/B2：原地更新回滚、独立技能�
     assert.equal(badVal.ok, false, '缺少 provider 或 model 的节点键必须被拒绝')
     assert.equal(badVal.errors[0].at, '$.overrides')
     assert.match(badVal.errors[0].message, /缺少有效 provider 或 model.*review/)
+  }
+})
+
+test('PR#393 R2 审查回归 A1/A7：最终模板写盘失败按原始备份逐字节恢复、回滚失败如实报错、删除受管技能失败恢复模板并报错', async (t) => {
+  // A1：真实文件系统 + 真实 generate.mjs 故障注入：
+  // 1) 最终模板覆盖失败时，旧技能从原始备份逐字节恢复（即使旧自定义角色已从项目删除）
+  // 2) 最终模板覆盖失败且旧技能恢复亦失败时，绝不谎称「已回滚」
+  {
+    const tmp = mkdtempSync(join(tmpdir(), 'vwf-r2-a1-'))
+    t.after(() => rmSync(tmp, { recursive: true, force: true }))
+    const realHome = join(tmp, 'dsh-home')
+    const realUserDir = join(realHome, 'visual-workflow', 'templates')
+    const realSkillRoot = join(realHome, 'skills')
+    const realProj = join(tmp, 'proj')
+    const realProjRoles = join(realProj, 'dsh', 'roles')
+    mkdirSync(realUserDir, { recursive: true })
+    mkdirSync(realSkillRoot, { recursive: true })
+    mkdirSync(realProjRoles, { recursive: true })
+    const legacyRoleBody = '# R2 历史角色\n\n项目删除后仍须随旧技能备份原样恢复。\n'
+    writeFileSync(join(realProjRoles, 'r2-legacy.md'), legacyRoleBody, 'utf8')
+
+    const realGen = join(here, '..', '..', '..', 'scripts', 'generate.mjs')
+    const virtualSeed = new Map([
+      [REPO + '/.generated/official-builtin/vwf-dsl.json', OFFICIAL_BUILTIN],
+      [REPO + '/scripts/validate-core.cjs', validatorCoreSrc],
+      [REPO + '/scripts/schema-protocol-core.cjs', schemaProtocolCoreSrc],
+      [REPO + '/scripts/projection-core.cjs', projectionCoreSrc],
+      [REPO + '/packages/dsh-visual-workflow/dist/outcome-presets.json', outcomePresetsSrc],
+    ])
+    let failWritePath = null
+    let failRestoreUser = false
+    const hybridFs = {
+      async resolve(p) { return { targetKey: p, displayPath: p } },
+      async stat(t) {
+        const p = t.displayPath || t.targetKey
+        if (virtualSeed.has(p)) return { version: 'v1', type: 'file' }
+        for (const k of virtualSeed.keys()) if (k.startsWith(p + '/')) return { version: 'd', type: 'directory' }
+        if (!existsSync(p)) return undefined
+        const st = statSync(p)
+        return { version: String(st.mtimeMs), type: st.isDirectory() ? 'directory' : 'file' }
+      },
+      async readText(t) {
+        const p = t.displayPath || t.targetKey
+        if (virtualSeed.has(p)) return virtualSeed.get(p)
+        return readFileSync(p, 'utf8')
+      },
+      async writeText(t, content) {
+        const p = t.displayPath || t.targetKey
+        if (failWritePath && p === failWritePath) throw new Error('simulated final template EIO')
+        mkdirSync(dirname(p), { recursive: true })
+        writeFileSync(p, content, 'utf8')
+        return { version: 'v' + content.length }
+      },
+      async listDir(t) {
+        const p = t.displayPath || t.targetKey
+        const kids = new Map()
+        for (const k of virtualSeed.keys()) {
+          if (!k.startsWith(p + '/')) continue
+          const first = k.slice(p.length + 1).split('/')[0]
+          if (!kids.has(first)) kids.set(first, { name: first, type: virtualSeed.has(p + '/' + first) ? 'file' : 'directory', target: { targetKey: p + '/' + first, displayPath: p + '/' + first } })
+        }
+        if (existsSync(p) && statSync(p).isDirectory()) {
+          for (const name of readdirSync(p)) {
+            const full = join(p, name)
+            const st = statSync(full)
+            kids.set(name, { name, type: st.isDirectory() ? 'directory' : 'file', target: { targetKey: full, displayPath: full } })
+          }
+        }
+        return [...kids.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+      },
+      _files: virtualSeed,
+    }
+    const sub = makeSubprocess({
+      spawnHandler: (spec) => {
+        const argvStr = spec.argv.join(' ')
+        if (argvStr.includes('.homedir')) return { exitCode: 0, stdout: realHome, stderr: '' }
+        if (argvStr.includes('generate.mjs')) {
+          if (failRestoreUser && spec.argv.includes('restore-user')) {
+            return { exitCode: 1, stdout: '', stderr: 'simulated restore-user EIO' }
+          }
+          const realArgv = spec.argv.slice(1).map((x) => (x.endsWith('/scripts/generate.mjs') ? realGen : x))
+          const res = spawnSync(process.execPath, realArgv, { encoding: 'utf8' })
+          return { exitCode: res.status ?? 1, stdout: res.stdout || '', stderr: res.stderr || '' }
+        }
+        if (argvStr.includes('rmSync')) {
+          const res = spawnSync(process.execPath, spec.argv.slice(1), { encoding: 'utf8' })
+          return { exitCode: res.status ?? 1, stdout: res.stdout || '', stderr: res.stderr || '' }
+        }
+        return undefined
+      },
+    })
+    const initiator = { session: { header: { cwd: realProj } } }
+    const loaded = loadHost({
+      fs: hybridFs,
+      subprocess: sub,
+      sandboxPolicy,
+      processValue: { env: { DSH_HOME: realHome, HOME: tmp }, cwd: () => realProj },
+      agents: { currentInitiator: () => initiator, requireInitiator: () => initiator },
+      llm: makeLlm(),
+    })
+    const tool = loaded.definedTools.find((x) => x.name === 'vwf_author')
+    const invoke = async (args) => JSON.parse(await tool.execute(args))
+
+    const v1Dsl = blueprintSample({
+      id: 'r2-atomic-wf',
+      displayName: '原子性 V1',
+      nodes: [
+        { ...blueprintSample().nodes[0], profile: 'r2-legacy' },
+        blueprintSample().nodes[1],
+      ],
+    })
+    const savedV1 = await invoke({ op: 'save_workflow', dsl: v1Dsl })
+    assert.equal(savedV1.ok, true, JSON.stringify(savedV1))
+
+    const tplPath = join(realUserDir, 'r2-atomic-wf.json')
+    const skillPath = join(realSkillRoot, 'r2-atomic-wf')
+    const v1TplBytes = readFileSync(tplPath, 'utf8')
+    const v1SkillBytes = {
+      skill: readFileSync(join(skillPath, 'SKILL.md'), 'utf8'),
+      script: readFileSync(join(skillPath, 'script.mjs'), 'utf8'),
+      meta: readFileSync(join(skillPath, 'meta.json'), 'utf8'),
+      role: readFileSync(join(skillPath, 'roles', 'r2-legacy.md'), 'utf8'),
+    }
+    assert.equal(v1SkillBytes.role, legacyRoleBody)
+
+    // 删除项目中的旧角色文件，模拟重新编译无法还原 V1 字节的场景
+    unlinkSync(join(realProjRoles, 'r2-legacy.md'))
+
+    const v2Dsl = blueprintSample({ id: 'r2-atomic-wf', displayName: '原子性 V2' })
+    const revBefore = await loaded.handlers.get('vwf.catalog.version')({})
+
+    // 1a) 最终模板写入失败，restore-user 成功 → 两份资产逐字节还原为 V1，无残留备份/暂存
+    failWritePath = tplPath
+    const fail1 = await invoke({ op: 'save_workflow', dsl: v2Dsl, currentId: 'r2-atomic-wf' })
+    assert.equal(fail1.ok, false)
+    assert.match(fail1.errors[0].message, /save 已回滚/)
+    assert.equal(readFileSync(tplPath, 'utf8'), v1TplBytes, '模板 JSON 必须保持 V1 原始字节')
+    assert.equal(readFileSync(join(skillPath, 'SKILL.md'), 'utf8'), v1SkillBytes.skill)
+    assert.equal(readFileSync(join(skillPath, 'script.mjs'), 'utf8'), v1SkillBytes.script)
+    assert.equal(readFileSync(join(skillPath, 'meta.json'), 'utf8'), v1SkillBytes.meta)
+    assert.equal(readFileSync(join(skillPath, 'roles', 'r2-legacy.md'), 'utf8'), v1SkillBytes.role, '旧技能中已从项目删除的角色必须原样字节恢复')
+    assert.deepEqual(readdirSync(realSkillRoot), ['r2-atomic-wf'], '不得残留 .bak- 或 .rb- 目录')
+    assert.deepEqual(readdirSync(realUserDir), ['r2-atomic-wf.json'], '不得残留 .stage- 文件')
+    assert.equal((await loaded.handlers.get('vwf.catalog.version')({})).workflows, revBefore.workflows)
+
+    // 1b) 最终模板写入失败且 restore-user 亦失败 → 必须如实报错，绝不声称「已回滚」
+    failRestoreUser = true
+    const fail2 = await invoke({ op: 'save_workflow', dsl: v2Dsl, currentId: 'r2-atomic-wf' })
+    assert.equal(fail2.ok, false)
+    assert.doesNotMatch(fail2.errors[0].message, /已回滚/, '回滚失败时绝不可谎称已回滚')
+    assert.match(fail2.errors[0].message, /回滚未完成.*旧技能恢复失败/)
+    assert.equal((await loaded.handlers.get('vwf.catalog.version')({})).workflows, revBefore.workflows)
+  }
+
+  // A7：删除工作流时 remove-user 失败 → 必须恢复模板并返回失败（且不推进修订号）；若模板恢复亦失败则如实报双失败
+  {
+    let failRemoveUser = false
+    let failRestoreTpl = false
+    const { invoke, fs, handlers } = setup({
+      subOpts: {
+        spawnHandler: (spec) => {
+          if (failRemoveUser && spec.argv.join(' ').includes('generate.mjs') && spec.argv.includes('remove-user')) {
+            return { exitCode: 1, stdout: '', stderr: 'simulated remove-user EACCES' }
+          }
+          return undefined
+        },
+      },
+    })
+    const origWriteText = fs.writeText.bind(fs)
+    fs.writeText = async (target, content) => {
+      const p = target.displayPath || target.targetKey
+      if (failRestoreTpl && p === USER_DIR + '/rm-atomic.json') throw new Error('simulated template restore EIO')
+      return origWriteText(target, content)
+    }
+
+    const created = await invoke({ op: 'save_workflow', dsl: blueprintSample({ id: 'rm-atomic', displayName: '删除原子性测试' }) })
+    assert.equal(created.ok, true, JSON.stringify(created))
+    // 种下受管技能三件套
+    fs._files.set(SKILL_ROOT + '/rm-atomic/SKILL.md', '# managed\n')
+    fs._files.set(SKILL_ROOT + '/rm-atomic/script.mjs', '// managed\n')
+    fs._files.set(SKILL_ROOT + '/rm-atomic/meta.json', JSON.stringify({ managedBy: 'dsh-visual-workflow', templateId: 'rm-atomic', name: 'vwf-rm-atomic' }))
+    const tplBefore = fs._files.get(USER_DIR + '/rm-atomic.json')
+    const revBefore = await handlers.get('vwf.catalog.version')({})
+
+    // 2a) remove-user 失败 → 模板自动恢复，返回失败，修订号不变，且技能仍在
+    failRemoveUser = true
+    const rmFail1 = await invoke({ op: 'remove_workflow', id: 'rm-atomic' })
+    assert.equal(rmFail1.ok, false, '受管技能删除失败不得返回成功')
+    assert.match(rmFail1.errors[0].message, /受管技能删除失败（模板已恢复）.*EACCES/)
+    assert.equal(fs._files.get(USER_DIR + '/rm-atomic.json'), tplBefore, '受管技能删除失败时模板 JSON 必须完整恢复')
+    assert.equal(fs._files.has(SKILL_ROOT + '/rm-atomic/SKILL.md'), true)
+    assert.equal((await handlers.get('vwf.catalog.version')({})).workflows, revBefore.workflows, '删除失败不得推进修订号')
+
+    // 2b) remove-user 失败且模板恢复亦失败 → 如实报双失败，不得声称「模板已恢复」
+    failRestoreTpl = true
+    const rmFail2 = await invoke({ op: 'remove_workflow', id: 'rm-atomic' })
+    assert.equal(rmFail2.ok, false)
+    assert.doesNotMatch(rmFail2.errors[0].message, /模板已恢复/)
+    assert.match(rmFail2.errors[0].message, /受管技能删除失败，且模板恢复失败/)
+    assert.equal((await handlers.get('vwf.catalog.version')({})).workflows, revBefore.workflows)
   }
 })

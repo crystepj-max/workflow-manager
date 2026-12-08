@@ -23,19 +23,16 @@ SKILL_NAME="$(basename "$SKILL_DEST")"
 SKILL_STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 SKILL_BACKUP_ROOT="${WORKFLOW_AUTHORING_BACKUP_ROOT:-$HOME/.local/share/agent-skills/backups/workflow-authoring}"
 SKILL_BACKUP=""
-SKILL_OLD=""
 SKILL_STAGE=""
 
 cleanup_install() {
-  if [ -n "$SKILL_OLD" ] && [ -e "$SKILL_OLD" -o -L "$SKILL_OLD" ] && [ ! -e "$SKILL_DEST" ] && [ ! -L "$SKILL_DEST" ]; then
-    mv "$SKILL_OLD" "$SKILL_DEST" 2>/dev/null || true
-  fi
   if [ -n "$SKILL_STAGE" ] && [ -e "$SKILL_STAGE" -o -L "$SKILL_STAGE" ]; then
     rm -rf "$SKILL_STAGE" 2>/dev/null || true
   fi
 }
 
-atomic_swap_dirs() {
+# 原子交换两个已存在路径（支持目录/软链/文件互换，无空窗）；能力不可用或失败时返回非零且不改动目标。
+atomic_exchange_paths() {
   command -v python3 >/dev/null 2>&1 || return 1
   python3 - "$1" "$2" <<'PY'
 import ctypes, platform, sys
@@ -43,34 +40,96 @@ src, dst = sys.argv[1].encode(), sys.argv[2].encode()
 sysname = platform.system()
 libc = ctypes.CDLL(None, use_errno=True)
 if sysname == 'Darwin':
-    rc = libc.renameatx_np(-2, src, -2, dst, 2)  # AT_FDCWD=-2, RENAME_SWAP=2
+    fn = getattr(libc, 'renameatx_np', None)
+    if fn is None:
+        sys.exit(1)
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    rc = fn(-2, src, -2, dst, 2)  # AT_FDCWD=-2, RENAME_SWAP=2
 elif sysname == 'Linux':
     fn = getattr(libc, 'renameat2', None)
-    rc = fn(-100, src, -100, dst, 2) if fn else -1  # AT_FDCWD=-100, RENAME_EXCHANGE=2
+    if fn is None:
+        sys.exit(1)
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    rc = fn(-100, src, -100, dst, 2)  # AT_FDCWD=-100, RENAME_EXCHANGE=2
 else:
     rc = -1
 sys.exit(0 if rc == 0 else 1)
 PY
 }
 
+# 首次安装原子发布到尚不存在的目标路径（直接作用于目标路径本身，不进入并发出现的目录）。
+atomic_publish_new_dir() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$1" "$2" <<'PY'
+import ctypes, os, platform, sys
+src, dst = sys.argv[1], sys.argv[2]
+sysname = platform.system()
+libc = ctypes.CDLL(None, use_errno=True)
+if sysname == 'Darwin':
+    fn = getattr(libc, 'renameatx_np', None)
+    if fn is None:
+        sys.exit(1)
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    rc = fn(-2, src.encode(), -2, dst.encode(), 4)  # AT_FDCWD=-2, RENAME_EXCL=4
+    sys.exit(0 if rc == 0 else 1)
+elif sysname == 'Linux':
+    fn = getattr(libc, 'renameat2', None)
+    if fn is not None:
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        rc = fn(-100, src.encode(), -100, dst.encode(), 1)  # AT_FDCWD=-100, RENAME_NOREPLACE=1
+        sys.exit(0 if rc == 0 else 1)
+    if os.path.lexists(dst):
+        sys.exit(2)
+    try:
+        os.rename(src, dst)
+        sys.exit(0)
+    except OSError:
+        sys.exit(1)
+else:
+    if os.path.lexists(dst):
+        sys.exit(2)
+    try:
+        os.rename(src, dst)
+        sys.exit(0)
+    except OSError:
+        sys.exit(1)
+PY
+    return $?
+  fi
+  if command -v node >/dev/null 2>&1; then
+    node -e '
+const fs = require("fs");
+const [src, dst] = process.argv.slice(1);
+let exists = false;
+try { fs.lstatSync(dst); exists = true; } catch (e) { if (e.code !== "ENOENT") process.exit(1); }
+if (exists) process.exit(2);
+try { fs.renameSync(src, dst); } catch (e) { process.exit(1); }
+' "$1" "$2"
+    return $?
+  fi
+  return 1
+}
+
+# 用本次调用独占的暂存目录校验软链，再以针对目标路径本身的原子 rename 替换（不跟随旧软链、不落入并发实体目录）。
 atomic_replace_symlink() {
   local target="$1"
   local dest="$2"
-  local parent
+  local parent base tmp_dir tmp_link rc
   parent="$(dirname "$dest")"
-  local tmp_link
-  tmp_link="$(mktemp -u "$parent/.$(basename "$dest").link.XXXXXX")" || return 1
-  if ! ln -s "$target" "$tmp_link" 2>/dev/null; then
-    rm -f "$tmp_link"
-    return 1
-  fi
-  # 先验证临时软链可用，再单步发布到目标位置，失败仅清理临时路径
-  if [ ! -L "$tmp_link" ] || [ "$(readlink "$tmp_link")" != "$target" ] || [ ! -f "$tmp_link/SKILL.md" ]; then
-    rm -f "$tmp_link"
-    return 1
-  fi
-  if command -v python3 >/dev/null 2>&1; then
-    if python3 - "$tmp_link" "$dest" <<'PY'
+  base="$(basename "$dest")"
+  tmp_dir="$(mktemp -d "$parent/.${base}.link-stage.XXXXXX")" || return 1
+  tmp_link="$tmp_dir/$base"
+  rc=1
+  if ln -s "$target" "$tmp_link" 2>/dev/null \
+    && [ -L "$tmp_link" ] \
+    && [ "$(readlink "$tmp_link")" = "$target" ] \
+    && [ -f "$tmp_link/SKILL.md" ]; then
+    if command -v python3 >/dev/null 2>&1; then
+      if python3 - "$tmp_link" "$dest" <<'PY'
 import os, stat, sys
 src, dst = sys.argv[1], sys.argv[2]
 try:
@@ -79,23 +138,32 @@ try:
         sys.exit(2)
 except FileNotFoundError:
     pass
-os.replace(src, dst)
+try:
+    os.replace(src, dst)
+except OSError:
+    sys.exit(1)
 PY
-    then
-      return 0
+      then
+        rc=0
+      fi
+    elif command -v node >/dev/null 2>&1; then
+      if node -e '
+const fs = require("fs");
+const [src, dst] = process.argv.slice(1);
+try {
+  const st = fs.lstatSync(dst);
+  if (!st.isSymbolicLink()) process.exit(2);
+} catch (e) {
+  if (e.code !== "ENOENT") process.exit(1);
+}
+try { fs.renameSync(src, dst); } catch (e) { process.exit(1); }
+' "$tmp_link" "$dest" 2>/dev/null; then
+        rc=0
+      fi
     fi
-    rm -f "$tmp_link"
-    return 1
   fi
-  if [ -e "$dest" ] && [ ! -L "$dest" ]; then
-    rm -f "$tmp_link"
-    return 1
-  fi
-  if mv -f "$tmp_link" "$dest" 2>/dev/null; then
-    return 0
-  fi
-  rm -f "$tmp_link"
-  return 1
+  rm -rf "$tmp_dir" 2>/dev/null || true
+  return "$rc"
 }
 
 if [ ! -d "$SKILL_SOURCE" ] || [ ! -f "$SKILL_SOURCE/SKILL.md" ]; then
@@ -119,8 +187,7 @@ if [ ! -f "$SKILL_STAGE/SKILL.md" ]; then
   exit 1
 fi
 
-# 先把现有入口完整备份到技能发现目录之外，再原子切换安装目录。
-SWAPPED=0
+# 先把现有入口完整备份到技能发现目录之外，再以单步原子交换切换，绝不先移走正式路径。
 if [ -L "$SKILL_DEST" ] || [ -e "$SKILL_DEST" ]; then
   mkdir -p "$SKILL_BACKUP_ROOT"
   SKILL_BACKUP="$SKILL_BACKUP_ROOT/$SKILL_STAMP-$$"
@@ -144,31 +211,21 @@ if [ -L "$SKILL_DEST" ] || [ -e "$SKILL_DEST" ]; then
     fi
   fi
 
-  if [ -d "$SKILL_DEST" ] && [ ! -L "$SKILL_DEST" ] && atomic_swap_dirs "$SKILL_STAGE" "$SKILL_DEST"; then
-    # 无空窗原子交换：SKILL_DEST 已就地指向新版本，SKILL_STAGE 持有旧目录随后清理
-    SWAPPED=1
+  if atomic_exchange_paths "$SKILL_STAGE" "$SKILL_DEST"; then
+    # 无空窗原子交换：SKILL_DEST 已就地指向新版本，SKILL_STAGE 持有旧入口随后清理
     rm -rf "$SKILL_STAGE"
     SKILL_STAGE=""
   else
-    SKILL_OLD="$SKILL_PARENT/.${SKILL_NAME}.old.$SKILL_STAMP.$$"
-    mv "$SKILL_DEST" "$SKILL_OLD"
-  fi
-fi
-
-if [ "$SWAPPED" -eq 0 ]; then
-  if ! mv "$SKILL_STAGE" "$SKILL_DEST"; then
-    if [ -n "$SKILL_OLD" ] && [ -e "$SKILL_OLD" -o -L "$SKILL_OLD" ]; then
-      mv "$SKILL_OLD" "$SKILL_DEST"
-    fi
-    echo "安装失败；旧入口已恢复。" >&2
+    echo "原子切换不可用或失败，已保留原入口：$SKILL_DEST" >&2
     exit 1
   fi
-  SKILL_STAGE=""
-fi
-
-if [ -n "$SKILL_OLD" ]; then
-  rm -rf "$SKILL_OLD"
-  SKILL_OLD=""
+else
+  if atomic_publish_new_dir "$SKILL_STAGE" "$SKILL_DEST"; then
+    SKILL_STAGE=""
+  else
+    echo "原子发布不可用或目标路径已存在，安装已取消：$SKILL_DEST" >&2
+    exit 1
+  fi
 fi
 
 trap - EXIT

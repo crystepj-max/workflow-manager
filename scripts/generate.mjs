@@ -2026,9 +2026,25 @@ function collectUserSkillRoles(bp, builtinRolesDir, customRolesDirs, io) {
   return out;
 }
 
+function removeTreeSafe(dir, io = fs) {
+  const stFn = typeof io.lstatSync === 'function' ? io.lstatSync : io.statSync;
+  let entries = [];
+  try { entries = io.readdirSync(dir); } catch (e) { return; }
+  for (const f of entries) {
+    const p = path.join(dir, f);
+    let st = null;
+    try { st = stFn(p); } catch (e) { continue; }
+    if (st && !(typeof st.isSymbolicLink === 'function' && st.isSymbolicLink()) && st.isDirectory()) removeTreeSafe(p, io);
+    else { try { io.unlinkSync(p); } catch (e) {} }
+  }
+  try { io.rmdirSync(dir); } catch (e) {}
+}
+
 // ---------- 用户 skill 原子写盘（候选四 T-IMP-14） ----------
 // 失败零残留：先写暂存目录 → 原子换入（同父目录 rename）→ 任一步失败清理暂存并报错。
 // 更新场景（A1）：先将旧受管目录改名备份，再换入新目录；换入失败立刻恢复旧目录，绝不丢旧技能。
+// 当传入 opts.keepBackupPath 时保留旧技能原始备份，供调用方在最终模板落盘成功后再清理，
+// 或在落盘失败时经 restoreUserSkill 原样字节恢复。
 // 归属守卫（A2）：目标目录已存在且不是当前工作流生成的受管技能（如独立技能）时明确拒绝。
 // io 可注入（测试用）；删除用 unlink/rmdir（避免宿主 NODE_OPTIONS safe-delete 钩子）。
 // rolesDir 可注入（测试用）：默认 <repo>/dsh/roles/，save 闭环时捆绑蓝图引用的内置角色定义
@@ -2037,7 +2053,19 @@ function collectUserSkillRoles(bp, builtinRolesDir, customRolesDirs, io) {
 export function writeUserSkill(bp, skillDir, io = fs, rolesDir = DEFAULT_ROLES_DIR, opts = {}) {
   const finalDir = path.join(path.resolve(skillDir), bp.id);
   const stage = finalDir + '.tmp-' + process.pid + '-' + Date.now();
-  const backup = finalDir + '.bak-' + process.pid + '-' + Date.now();
+  const keepBackup = Boolean(opts && opts.keepBackupPath);
+  const backup = keepBackup
+    ? path.resolve(opts.keepBackupPath)
+    : (finalDir + '.bak-' + process.pid + '-' + Date.now());
+  if (keepBackup) {
+    if (path.dirname(backup) !== path.dirname(finalDir) || backup === finalDir) {
+      return { ok: false, error: '备份路径必须与目标技能同目录且不与目标路径相同：' + backup };
+    }
+    const stFn = typeof io.lstatSync === 'function' ? io.lstatSync : io.statSync;
+    let bakExists = false;
+    try { stFn(backup); bakExists = true; } catch (e) {}
+    if (bakExists) return { ok: false, error: '备份路径已存在，已拒绝覆盖：' + backup };
+  }
   const customRolesDirs = Array.isArray(opts && opts.customRolesDirs)
     ? opts.customRolesDirs.filter(Boolean)
     : (opts && opts.customRolesDir ? [opts.customRolesDir] : []);
@@ -2048,19 +2076,6 @@ export function writeUserSkill(bp, skillDir, io = fs, rolesDir = DEFAULT_ROLES_D
   if (opts && opts.isNew === true && ownership !== 'missing') {
     return { ok: false, code: 'SKILL_CONFLICT', error: '新建工作流与已有技能目录撞名，已拒绝覆盖：' + bp.id };
   }
-  const removeTree = (dir) => {
-    const stFn = typeof io.lstatSync === 'function' ? io.lstatSync : io.statSync;
-    let entries = [];
-    try { entries = io.readdirSync(dir); } catch (e) { return; }
-    for (const f of entries) {
-      const p = path.join(dir, f);
-      let st = null;
-      try { st = stFn(p); } catch (e) { continue; }
-      if (st && !(typeof st.isSymbolicLink === 'function' && st.isSymbolicLink()) && st.isDirectory()) removeTree(p);
-      else { try { io.unlinkSync(p); } catch (e) {} }
-    }
-    try { io.rmdirSync(dir); } catch (e) {}
-  };
   let movedOld = false;
   try {
     io.mkdirSync(stage, { recursive: true });
@@ -2079,14 +2094,56 @@ export function writeUserSkill(bp, skillDir, io = fs, rolesDir = DEFAULT_ROLES_D
     }
     io.renameSync(stage, finalDir);  // 同父目录 rename = 原子换入
     movedOld = false;
-    if (ownership === 'managed') removeTree(backup);
-    return { ok: true, dir: finalDir };
+    if (ownership === 'managed' && !keepBackup) removeTreeSafe(backup, io);
+    return { ok: true, dir: finalDir, backupDir: (ownership === 'managed' && keepBackup) ? backup : null };
   } catch (e) {
+    let restoreErr = '';
     if (movedOld) {
-      try { io.renameSync(backup, finalDir); } catch (e2) {}
+      try { io.renameSync(backup, finalDir); } catch (e2) {
+        restoreErr = '；且旧技能恢复失败（备份保留于 ' + backup + '）：' + String((e2 && e2.message) || e2);
+      }
     }
-    removeTree(stage);               // 失败零残留：清理暂存与已写文件
-    return { ok: false, error: String((e && e.message) || e) };
+    removeTreeSafe(stage, io);       // 失败零残留：清理暂存与已写文件
+    return { ok: false, error: String((e && e.message) || e) + restoreErr };
+  }
+}
+
+// ---------- A1：从原始受管技能备份原样恢复（避免重编译丢失旧字节/已删除自定义角色） ----------
+export function restoreUserSkill(targetDir, id, backupDir, io = fs) {
+  const dir = path.resolve(targetDir);
+  const bak = path.resolve(backupDir);
+  if (path.basename(dir) !== id) {
+    return { ok: false, error: '技能目录名与模板 id 不一致：' + dir + ' vs ' + id };
+  }
+  if (bak === dir) {
+    return { ok: false, error: '备份目录不能与目标技能目录相同：' + bak };
+  }
+  if (inspectSkillOwnership(bak, id, io) !== 'managed') {
+    return { ok: false, error: '原始备份目录缺失或不是当前工作流受管技能：' + bak };
+  }
+  const curOwn = inspectSkillOwnership(dir, id, io);
+  if (curOwn === 'foreign') {
+    return { ok: false, error: '目标目录不是当前工作流受管技能，已拒绝覆盖恢复：' + dir };
+  }
+  const trash = dir + '.rb-' + process.pid + '-' + Date.now();
+  let movedCur = false;
+  try {
+    if (curOwn === 'managed') {
+      io.renameSync(dir, trash);
+      movedCur = true;
+    }
+    io.renameSync(bak, dir);
+    movedCur = false;
+    if (curOwn === 'managed') removeTreeSafe(trash, io);
+    return { ok: true, restored: true, dir };
+  } catch (e) {
+    let revertErr = '';
+    if (movedCur) {
+      try { io.renameSync(trash, dir); } catch (e2) {
+        revertErr = '；回退暂存目录亦失败：' + String((e2 && e2.message) || e2);
+      }
+    }
+    return { ok: false, error: String((e && e.message) || e) + revertErr };
   }
 }
 
@@ -2145,21 +2202,23 @@ function writeAll(files, outDir) {
 }
 
 function main() {
-  // 子命令 user：node scripts/generate.mjs user <蓝图json路径> <skill输出目录> [--custom-roles-dir <dir>] [--new]
+  // 子命令 user：node scripts/generate.mjs user <蓝图json路径> <skill输出目录> [--custom-roles-dir <dir>] [--new] [--keep-backup <backupDir>]
   //   —— vwf.save 落盘后同步生成自包含 skill 三件套（T-03 save 即闭环）
   if (process.argv[2] === 'user') {
     const rest = process.argv.slice(3);
     const pos = [];
     const customRolesDirs = [];
     let isNew = false;
+    let keepBackupPath = null;
     for (let i = 0; i < rest.length; i++) {
       if (rest[i] === '--custom-roles-dir' && rest[i + 1]) { customRolesDirs.push(path.resolve(rest[++i])); continue; }
+      if (rest[i] === '--keep-backup' && rest[i + 1]) { keepBackupPath = path.resolve(rest[++i]); continue; }
       if (rest[i] === '--new') { isNew = true; continue; }
       pos.push(rest[i]);
     }
     const [bpPath, skillDir] = pos;
     if (!bpPath || !skillDir) {
-      console.error('用法：node scripts/generate.mjs user <蓝图json路径> <skill输出目录> [--custom-roles-dir <dir>] [--new]');
+      console.error('用法：node scripts/generate.mjs user <蓝图json路径> <skill输出目录> [--custom-roles-dir <dir>] [--new] [--keep-backup <backupDir>]');
       process.exit(1);
     }
     const bp = JSON.parse(fs.readFileSync(path.resolve(bpPath), 'utf8'));
@@ -2170,7 +2229,7 @@ function main() {
       process.exit(1);
     }
     // 原子写盘（候选四 T-IMP-14 + A1/A2/A5）：归属守卫 + 暂存 + 备份换入，失败保留旧技能
-    const r = writeUserSkill(bp, skillDir, fs, DEFAULT_ROLES_DIR, { customRolesDirs, isNew });
+    const r = writeUserSkill(bp, skillDir, fs, DEFAULT_ROLES_DIR, { customRolesDirs, isNew, keepBackupPath });
     if (!r.ok) {
       console.error('❌ 用户 skill 生成失败（已清理，无残留）：' + r.error);
       process.exit(1);
@@ -2180,8 +2239,26 @@ function main() {
     return;
   }
 
+  // 子命令 restore-user：node scripts/generate.mjs restore-user <skill目录路径> <模板id> <备份目录路径>
+  //   —— A1：最终模板写入失败时从原始受管技能备份原样字节恢复
+  if (process.argv[2] === 'restore-user') {
+    const [targetDir, id, backupDir] = process.argv.slice(3);
+    if (!targetDir || !id || !backupDir) {
+      console.error('用法：node scripts/generate.mjs restore-user <skill目录路径> <模板id> <备份目录路径>');
+      process.exit(1);
+    }
+    const r = restoreUserSkill(targetDir, id, backupDir, fs);
+    if (!r.ok) {
+      console.error('❌ 受管技能原样恢复失败：' + r.error);
+      process.exit(1);
+    }
+    console.log(JSON.stringify(r));
+    return;
+  }
+
   // 子命令 remove-user：node scripts/generate.mjs remove-user <skill目录路径> <模板id>
-  //   —— A2：仅删除确由该工作流模板生成的受管技能目录，绝不误删同名独立技能或符号链接
+  //   —— A2/A7：仅删除确由该工作流模板生成的受管技能目录，绝不误删同名独立技能或符号链接；
+  //      先同目录改名再移除，清理失败时尽量恢复原目录并明确返回非零退出码。
   if (process.argv[2] === 'remove-user') {
     const [targetDir, id] = process.argv.slice(3);
     if (!targetDir || !id) {
@@ -2195,7 +2272,20 @@ function main() {
     }
     const ownership = inspectSkillOwnership(dir, id, fs);
     if (ownership === 'managed') {
-      fs.rmSync(dir, { recursive: true, force: true });
+      const trash = dir + '.rm-' + process.pid + '-' + Date.now();
+      let moved = false;
+      try {
+        fs.renameSync(dir, trash);
+        moved = true;
+        removeTreeSafe(trash, fs);
+        if (fs.existsSync(trash)) throw new Error('受管技能暂存删除后仍存在：' + trash);
+      } catch (e) {
+        if (moved && !fs.existsSync(dir)) {
+          try { fs.renameSync(trash, dir); } catch (e2) {}
+        }
+        console.error('❌ 受管技能删除失败：' + String((e && e.message) || e));
+        process.exit(1);
+      }
       console.log(JSON.stringify({ ok: true, removed: true, dir }));
     } else if (ownership === 'missing') {
       console.log(JSON.stringify({ ok: true, removed: false, reason: 'missing', dir }));

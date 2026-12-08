@@ -203,4 +203,6 @@
 ### 实时模型连通性探针（`probe`）
 - 入参：`{ dsl, force?: boolean }`（`force: true` 跳过 5 秒短时缓存强刷）。
 - `stage: "static"`：蓝图静态校验失败，未发起任何外部 LLM 调用，优先修复 `errors`。
-- `stage: "probe"`：返回去重 `results[]`（每项含 `provider`、`model`、`nodes[]`、`status`、`code?`、`message?`）及 `cached` 标记；常见异常码包括 `LLM_SERVICE_UNAVAILABLE`、`probe_degraded`、`probe_internal_error`、`quota`、`rate_limit`、`timeout`、`model_unavailable`、`permission_denied`、`unreachable`。
+- `stage: "probe"`：返回去重 `results[]`（每项含 `provider`、`model`、`nodes[]`、`status`、`code?`、`message?`）及 `cached` 标记；常见状态与错误码对应如下：
+  - 宿主/桥接类：`status: "probe_degraded"` + `code: "LLM_SERVICE_UNAVAILABLE"`（或顶层 `code: "LLM_SERVICE_UNAVAILABLE"`，宿主 `llm` 不可用）、`status: "provider_error"` + `code: "MODEL_BRIDGE_FAILED"`（隔离模型桥调用失败）、`status: "isolation_unavailable"` + `code: "MODEL_BRIDGE_UNAVAILABLE"`（隔离模型桥不可用）、`status: "probe_internal_error"` + `code: "PROBE_INTERNAL_ERROR"`（探针/宿主内部契约异常，非 Provider 结论）。
+  - 配置与 Provider 类：`status: "provider_not_configured"`（`PROVIDER_NOT_CONFIGURED`）、`status: "model_not_configured"`（`MODEL_NOT_CONFIGURED`）、`status: "auth_failed"` / `"permission_denied"`、`status: "quota"`、`status: "rate_limit"`、`status: "timeout"`、`status: "model_unavailable"`、`status: "provider_unreachable"`、`status: "provider_error"`（如 `EMPTY_RESPONSE`）。
