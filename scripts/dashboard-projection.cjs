@@ -154,6 +154,59 @@ function runFromDisk(data, rec) {
   return rec
 }
 
+const LIFECYCLE_STATES = ['READY', 'RUNNING', 'WAITING_HUMAN', 'PAUSED', 'BLOCKED', 'COMPLETED', 'STOPPED', 'FAILED']
+const LIFECYCLE_TERMINAL = ['COMPLETED', 'STOPPED', 'FAILED']
+const asStr = (v, d) => (typeof v === 'string' ? v : d)
+const asNum = (v, d) => (typeof v === 'number' ? v : d)
+const asObj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : null)
+const asArr = (v, f) => (Array.isArray(v) ? v.filter(f || ((x) => x && typeof x === 'object')) : [])
+
+function logicalRunFromDisk(data) {
+  if (!data || typeof data !== 'object') return null
+  const id = typeof data.logical_run_id === 'string' && data.logical_run_id ? data.logical_run_id : null
+  if (!id) return null
+  const lc = data.lifecycle && LIFECYCLE_STATES.indexOf(data.lifecycle.state) >= 0
+    ? { state: data.lifecycle.state, reason: data.lifecycle.reason || null }
+    : { state: 'FAILED', reason: { code: 'RECORD_CORRUPTED', message: 'lifecycle 缺失或非法' } }
+  return {
+    logical_run_id: id,
+    isolation_guarantee: asStr(data.isolation_guarantee, 'unknown'),
+    isolation_probe: asObj(data.isolation_probe),
+    node_isolation: asObj(data.node_isolation) || {},
+    isolation_history: asArr(data.isolation_history),
+    schema: asNum(data.schema, 1),
+    task_id: asStr(data.task_id, ''),
+    template_id: asStr(data.template_id, ''),
+    title: asStr(data.title, ''),
+    derived_from: asStr(data.derived_from, null),
+    created_at: asNum(data.created_at, null),
+    updated_at: asNum(data.updated_at, null),
+    lifecycle: lc,
+    terminal: data.terminal === true || LIFECYCLE_TERMINAL.indexOf(lc.state) >= 0,
+    completion: asObj(data.completion),
+    segments: asArr(data.segments, (s) => s && typeof s === 'object' && typeof s.run_id === 'string' && s.run_id),
+    snapshots: asArr(data.snapshots),
+    node_attempts: asArr(data.node_attempts),
+    business_outcomes: asObj(data.business_outcomes) || {},
+    artifact_manifests: asObj(data.artifact_manifests) || {},
+    guidance: asArr(data.guidance),
+    control_events: asArr(data.control_events),
+    baseline_revisions: asArr(data.baseline_revisions),
+    baseline_applied_upto: Number(data.baseline_applied_upto) || 0,
+    last_engine_error: asStr(data.last_engine_error, null),
+    pause_state: asObj(data.pause_state),
+    pause_resume: asObj(data.pause_resume),
+    construction_preflight: asObj(data.construction_preflight),
+    evaluation_baseline: asObj(data.evaluation_baseline),
+    evaluation_baselines: asArr(data.evaluation_baselines),
+    formal_records: asObj(data.formal_records),
+    workspace: asObj(data.workspace),
+    human_decisions: asArr(data.human_decisions),
+    consumed_decisions: asObj(data.consumed_decisions) || {},
+    human_waits: asArr(data.human_waits),
+  }
+}
+
 function lastLifecycleFromEvents(events) {
   if (!Array.isArray(events)) return null
   for (let i = events.length - 1; i >= 0; i--) {
@@ -300,7 +353,7 @@ function resolveFinalWorkspaceLifecycle(rec, gateOutcome, evidenceFailed, canon,
 }
 
 module.exports = {
-  dashboardProjectionOf, logicalRunPayload, unstartedIsolationRuns, runFromDisk,
+  dashboardProjectionOf, logicalRunPayload, unstartedIsolationRuns, runFromDisk, logicalRunFromDisk,
   mergeWorkspaceSnapshot, refreshWorkspaceContext, markWorkspaceLifecycle, syncWorkspaceLifecycle,
   wsFailSuffix, resolveFinalWorkspaceLifecycle,
 }

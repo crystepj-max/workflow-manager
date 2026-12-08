@@ -3991,8 +3991,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const fetchLr = React.useCallback(() => {
         if (!lrId) return
         host.call('vwf.logicalRuns.get', { logical_run_id: lrId }).then((r) => {
-          if (r && r.found && r.record) { setLr(r.record); setLrError('') } else setLrError(t('rdWsNoRecord'))
-        }).catch((e) => setLrError(String((e && e.message) || e)))
+          if (r && r.found && r.record) { setLr(r.record); setLrError('') } else { setLr(null); setLrError(t('rdWsNoRecord')) }
+        }).catch((e) => { setLr(null); setLrError(String((e && e.message) || e)) })
       }, [lrId, wsTick])
       const fetchRecords = React.useCallback(() => {
         if (!lrId) return
@@ -4668,8 +4668,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         return h('div', { key: 'act', className: 'vwf-row', style: { marginTop: 6, gap: 8 } },
           h('button', { className: primaryBtnClass, disabled: !lrId || !!resumeState || disabled, onClick: () => resume(action, extra) }, t(label)), mutedSpan(resumeNote))
       }
-      // WAITING_HUMAN 结构化决策卡：选项 / 理由 / 影响说明 / 提交后锁定与续跑中；
-      // 仅宿主确认新段启动后显示续跑；失败保留选择与理由，允许重试。
+      function secBox(k, tt, b, m) { return h('div', { key: k, style: m === 0 ? undefined : { marginTop: 6 } }, secDiv(tt), b) }
+      function theadRow(ks) { return h('thead', null, h('tr', null, ks.map((k) => h('th', { key: k }, t(k))))) }
       function renderDecisionCard() {
         const status = lstate || String(head.status || '')
         if (status !== 'WAITING_HUMAN' && status.indexOf('AWAITING_HUMAN_') !== 0) return null
@@ -4677,53 +4677,29 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         if (!pkg) {
           rows.push(warnNote(t('rdDecisionNoPackage'), null, 'nopkg'))
         } else {
-          rows.push(h('div', { key: 'why' },
-            secDiv(t('rdDecisionWhy')),
-            mutedText(unknownText(pkg.why))
-          ))
-          rows.push(h('div', { key: 'cur', style: mt6 },
-            secDiv(t('rdDecisionCurrent')),
-            mutedText(unknownText(pkg.current_state))
-          ))
+          rows.push(secBox('why', t('rdDecisionWhy'), mutedText(unknownText(pkg.why)), 0))
+          rows.push(secBox('cur', t('rdDecisionCurrent'), mutedText(unknownText(pkg.current_state))))
           const opts = Array.isArray(pkg.options) ? pkg.options.map((o) => String((o && o.id) || '')).filter(Boolean) : []
           const effects = pkg.subsequent_effects && typeof pkg.subsequent_effects === 'object' ? pkg.subsequent_effects : {}
-          rows.push(h('div', { key: 'opt', style: mt6 },
-            secDiv(t('rdDecisionOptions')),
-            opts.length ? h('div', { className: rowClass, style: { gap: 8, flexWrap: 'wrap' } }, opts.map((id) => {
-              return h('button', {
-                key: id, className: smallButtonClass + (decisionChoice === id ? ' primary' : ''),
-                disabled: !!resumeState,
-                'aria-pressed': decisionChoice === id ? 'true' : 'false',
-                onClick: () => setDecisionChoice(id),
-                title: effects[id] || '',
-              }, id)
-            })) : mutedDiv(t('rdDecisionUnknown'))
-          ))
+          rows.push(secBox('opt', t('rdDecisionOptions'), opts.length ? h('div', { className: rowClass, style: { gap: 8, flexWrap: 'wrap' } }, opts.map((id) => h('button', {
+            key: id, className: smallButtonClass + (decisionChoice === id ? ' primary' : ''),
+            disabled: !!resumeState, 'aria-pressed': decisionChoice === id ? 'true' : 'false',
+            onClick: () => setDecisionChoice(id), title: effects[id] || '',
+          }, id))) : mutedDiv(t('rdDecisionUnknown'))))
           if (opts.length) {
-            rows.push(h('div', { key: 'eff', style: mt6 },
-              secDiv(t('rdDecisionEffects')),
-              h('table', { className: tableClass },
-                h('thead', null, h('tr', null, h('th', null, t('rdDecisionOptions')), h('th', null, t('rdDecisionEffects')))),
-                h('tbody', null, opts.map((id) => h('tr', { key: id }, h('td', null, id), h('td', null, effects[id] ? unknownText(effects[id]) : t('rdDecisionUnknown')))))
-              )
-            ))
+            rows.push(secBox('eff', t('rdDecisionEffects'), h('table', { className: tableClass },
+              theadRow(['rdDecisionOptions', 'rdDecisionEffects']),
+              h('tbody', null, opts.map((id) => h('tr', { key: id }, h('td', null, id), h('td', null, effects[id] ? unknownText(effects[id]) : t('rdDecisionUnknown')))))
+            )))
           }
           const extra = [['cost', t('rdDecisionCost')], ['benefit', t('rdDecisionBenefit')], ['risk', t('rdDecisionRisk')], ['recommendation', t('rdDecisionRecommendation')]]
             .filter(([k]) => pkg[k] !== undefined && pkg[k] !== null && String(pkg[k]).trim() !== '')
           if (extra.length) {
-            rows.push(h('div', { key: 'extra', style: mt6 },
-              secDiv(t('rdDecisionCost') + ' / ' + t('rdDecisionBenefit') + ' / ' + t('rdDecisionRisk')),
-              h('table', { className: tableClass },
-                h('tbody', null, extra.map(([k, l]) => h('tr', { key: k }, h('td', null, l), h('td', null, unknownText(pkg[k])))))
-              )
-            ))
+            rows.push(secBox('extra', t('rdDecisionCost') + ' / ' + t('rdDecisionBenefit') + ' / ' + t('rdDecisionRisk'), h('table', { className: tableClass },
+              h('tbody', null, extra.map(([k, l]) => h('tr', { key: k }, h('td', null, l), h('td', null, unknownText(pkg[k])))))
+            )))
           }
-          if (blockedEdge) {
-            rows.push(h('div', { key: 'be', style: mt6 },
-              secDiv(t('rdDecisionBlockedEdge')),
-              h('div', { className: codeClass }, safeJson(blockedEdge))
-            ))
-          }
+          if (blockedEdge) rows.push(secBox('be', t('rdDecisionBlockedEdge'), h('div', { className: codeClass }, safeJson(blockedEdge))))
         }
         rows.push(h('label', { key: 'reason', style: { display: 'block', marginTop: 6 } },
           h('span', { className: fieldLabelClass }, t('rdDecisionReason')),
@@ -4735,61 +4711,70 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         return runCard('rdDecisionTitle', rows)
       }
 
-      // BLOCKED 恢复卡：阻塞原因 / 当前 Provider·Model / 修改后值 / 新修订与旧修订保留说明
       function renderRecoveryCard() {
         if ((lstate || String(head.status)) !== 'BLOCKED') return null
-        const rows = []
         const reason = lr?.lifecycle?.reason
-        const code = reason?.code || head.reason || '—'
-        rows.push(warnNote(t('rdBlockedReason') + '：' + code + (reason?.message ? ' · ' + reason.message : ''), null, 'r'))
-        if (['PREFLIGHT_BLOCKED', 'PREFLIGHT_GATE_FAILED', 'LEGACY_MECHANICAL_SNAPSHOT'].includes(code)) {
-          rows.push(mutedDiv(t(code === 'LEGACY_MECHANICAL_SNAPSHOT' ? 'rdLegacyMechanicalStartNew' : 'rdQualificationFix'), null, 'next'))
+        const code = String(reason?.code || head.reason || '')
+        const rows = [warnNote(t('rdBlockedReason') + '：' + (code || '—') + (reason?.message ? ' · ' + reason.message : ''), null, 'r')]
+        if (code === 'LEGACY_MECHANICAL_SNAPSHOT') {
+          rows.push(mutedDiv(t('rdLegacyMechanicalStartNew'), null, 'next'))
           return runCard('rdQualificationBlocked', rows)
         }
-        rows.push(mutedDiv(t('rdBlockedResumeNode', { node: String(head.node || '—') }), null, 'n'))
+        const isPreflight = code === 'PREFLIGHT_BLOCKED' || code === 'PREFLIGHT_GATE_FAILED'
+        if (isPreflight) rows.push(mutedDiv(t('rdQualificationFix'), null, 'next'))
+        const plan = lr && lr.recovery && typeof lr.recovery === 'object' ? lr.recovery : null
+        if (!plan) {
+          rows.push(lrId && !lr && !lrError ? mutedDiv(t('rdBlockedPlanLoading'), { marginTop: 4 }, 'pl') : warnNote(!lr && lrError ? t('rdBlockedPlanFailed', { err: lrError }) : t('rdBlockedPlanMissing'), null, 'pm'))
+          return runCard('rdBlockedReadOnlyTitle', rows)
+        }
+        const entry = plan.entry_node || ''
+        if (plan.resumable || entry) rows.push(mutedDiv(t('rdBlockedResumeNode', { node: String(entry || '—') }), null, 'n'))
+        if (!plan.resumable) {
+          rows.push(warnNote(plan.blocked_reason || t('rdBlockedNotResumable'), null, 'nr'))
+          return runCard('rdBlockedUnresumableTitle', rows)
+        }
+        if (!plan.requires_model_override) rows.push(mutedDiv(t('rdBlockedDirectNote'), { marginTop: 4 }, 'dn'))
         const mechanicalIds = new Set((dsl?.nodes || []).filter(n => n && n.mechanical).map(n => n.id))
         const nodeIds = Object.keys(lrProviderModel).filter(id => !mechanicalIds.has(id))
-        const providers = modelCatalog?.providers || []
-        const provs = providers.map(p => p.id)
-        const modelsOf = (provider) => providers.find(p => p.id === provider)?.models || []
-        const updateModel = (nid, value) => setModelDraft({ ...modelDraft, [nid]: { ...modelDraft[nid], ...value } })
-        rows.push(h('div', { key: 'pm', style: mt6 },
-          secDiv(t('rdBlockedModel')),
-          nodeIds.length
+        const catalogProviders = modelCatalog?.providers || []
+        const provs = catalogProviders.map(p => p.id)
+        const modelsOf = (provider) => catalogProviders.find(p => p.id === provider)?.models || []
+        const upd = (nid, v) => setModelDraft({ ...modelDraft, [nid]: { ...modelDraft[nid], ...v } })
+        if (plan.allow_model_override !== false) {
+          const options = (ids, value) => [h('option', { key: '', value: '' }, t('rdBlockedKeepDefault'))].concat(
+            modelChoices(ids, value).map(o => h('option', { key: o.value, value: o.value, disabled: o.disabled }, o.label)))
+          rows.push(secBox('pm', t(plan.requires_model_override ? 'rdBlockedModel' : 'rdBlockedModelOptional'), nodeIds.length
             ? h('table', { className: tableClass },
-                h('thead', null, h('tr', null, h('th', null, t('dashColNode')), h('th', null, t('rdBlockedPrevValue')), h('th', null, t('rdBlockedNewValue')))),
+                theadRow(['dashColNode', 'rdBlockedPrevValue', 'rdBlockedNewValue']),
                 h('tbody', null, nodeIds.map((nid) => {
-                  const pm = lrProviderModel[nid] || {}
-                  const draft = modelDraft[nid] || {}
-                  const chosen = draft.provider || pm.provider || ''
-                  const model = draft.model !== undefined ? draft.model : pm.model || ''
+                  const pm = lrProviderModel[nid] || {}, dr = modelDraft[nid] || {}
+                  const chosen = dr.provider || pm.provider || ''
+                  const model = dr.model !== undefined ? dr.model : pm.model || ''
                   const models = modelsOf(chosen)
-                  const options = (ids, value) => [h('option', { key: '', value: '' }, t('rdBlockedKeepDefault'))].concat(
-                    modelChoices(ids, value).map(o => h('option', { key: o.value, value: o.value, disabled: o.disabled }, o.label)))
                   return h('tr', { key: nid },
                     h('td', null, nid),
-                    h('td', null, String(pm.provider || 'default') + ' / ' + String(pm.model || 'default'), modelNotice(modelCatalog, pm.provider, pm.model)),
+                    h('td', null, (pm.provider || 'default') + ' / ' + (pm.model || 'default'), modelNotice(modelCatalog, pm.provider, pm.model)),
                     h('td', null, h('div', { className: rowClass, style: { gap: 4 } },
-                      h('select', { className: inputClass, style: { width: 110 }, disabled: !!resumeState || !provs.length, value: draft.provider ?? pm.provider ?? '', onChange: (ev) => updateModel(nid, { provider: ev.target.value, model: '' }) }, options(provs, chosen)),
-                      h('select', { className: inputClass, style: { width: 130 }, disabled: !!resumeState || !models.length, value: model, onChange: (ev) => updateModel(nid, { model: ev.target.value }) }, options(models, model))
+                      h('select', { className: inputClass, style: { width: 110 }, disabled: !!resumeState || !provs.length, value: dr.provider ?? pm.provider ?? '', onChange: (ev) => upd(nid, { provider: ev.target.value, model: '' }) }, options(provs, chosen)),
+                      h('select', { className: inputClass, style: { width: 130 }, disabled: !!resumeState || !models.length, value: model, onChange: (ev) => upd(nid, { model: ev.target.value }) }, options(models, model))
                     ))
                   )
-                }))
-              )
-            : mutedDiv(t('rdBlockedNoProvider'))
-        ))
-        rows.push(h('div', { key: 'note', className: noteClass }, t('rdBlockedRestoreNote')))
-        const overrides = {}
+                })))
+            : mutedDiv(t('rdBlockedNoProvider'))))
+        }
+        const ov = {}
         let incomplete = false
         for (const nid of nodeIds) {
           const d = modelDraft[nid] || {}
           if (!d.provider && !d.model) continue
           const pm = lrProviderModel[nid] || {}
           if (!modelsOf(d.provider || pm.provider).includes(d.model || (d.provider === pm.provider ? pm.model : ''))) { incomplete = true; continue }
-          overrides[nid] = Object.fromEntries(Object.entries(d).filter(([, v]) => v))
+          ov[nid] = Object.fromEntries(Object.entries(d).filter(([, v]) => v))
         }
-        rows.push(resumeActions('rdBlockedSubmit', incomplete || !Object.keys(overrides).length, 'recover', { model_overrides: overrides }))
-        return runCard('rdBlockedTitle', rows)
+        const hasOv = Object.keys(ov).length > 0
+        if (hasOv) rows.push(h('div', { key: 'note', className: noteClass }, t('rdBlockedRestoreNote')))
+        rows.push(resumeActions('rdBlockedSubmit', incomplete || (plan.requires_model_override && !hasOv), 'recover', hasOv ? { model_overrides: ov } : {}))
+        return runCard(isPreflight ? 'rdQualificationBlocked' : 'rdBlockedTitle', rows)
       }
 
       // 执行分段：一个 Logical Run 的每一段（多段折叠为一条任务的连续分段）
@@ -4798,10 +4783,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         if (!segs.length) return null
         return runCard('rdSegments',
             h('table', { className: tableClass },
-              h('thead', null, h('tr', null,
-                h('th', null, t('rdColSegment')), h('th', null, t('rdColTrigger')), h('th', null, t('rdColState')),
-                h('th', null, t('rdColStarted')), h('th', null, t('rdColEnded')), h('th', null, t('rdColDecision'))
-              )),
+              theadRow(['rdColSegment', 'rdColTrigger', 'rdColState', 'rdColStarted', 'rdColEnded', 'rdColDecision']),
               h('tbody', null, segs.map((s) => h('tr', { key: 'seg' + (s.index || s.id) },
                 h('td', null, String(s.index !== undefined ? s.index : (s.segment || '—')) + (s.active ? ' · ' + t('rdSegmentActive') : '') + (scanSegments.has(s.index) ? ' · ' + t('rdSegmentScan') : '')),
                 h('td', null, String(s.trigger || '—')),
