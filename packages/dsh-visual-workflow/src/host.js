@@ -41,11 +41,7 @@ return {
       if (value === null || value === undefined) return value
       return typeof structuredClone === 'function' ? structuredClone(value) : JSON.parse(JSON.stringify(value))
     }
-    // 磁盘回载字段守卫（LOC-029 顺带收敛 hydrate 三元链）：类型不符取默认值
-    const asStr = (v, d) => (typeof v === 'string' ? v : d)
-    const asNum = (v, d) => (typeof v === 'number' ? v : d)
     const asObj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : null)
-    const asArr = (v, f) => (Array.isArray(v) ? v.filter(f || ((x) => x && typeof x === 'object')) : [])
     const NODE_ISOLATED_PROVIDER = 'vwf-node-isolated'
     const subagents = ctx.get('subagents')
     if (subagents && subagents.registerProvider) {
@@ -715,6 +711,11 @@ return {
       for (const k of HD_NUMBER_KEYS) if (typeof val[k] === 'number') rec[k] = val[k]
       for (const k of HD_OBJECT_KEYS) if (val[k] && typeof val[k] === 'object') rec[k] = val[k]
       if (Array.isArray(val.history)) rec.history = val.history
+      const tv = rec.status === 'BLOCKED' && val.termination
+      if (tv && typeof tv.reason_code === 'string' && tv.reason_code) {
+        rec.reason = tv.reason_code
+        if (typeof tv.resume_node === 'string' && tv.resume_node) rec.node = tv.resume_node
+      }
     }
     const summary = (rec) => ({ id: rec.id, name: rec.meta.name, status: rec.status, phase: rec.phase, taskId: rec.taskId, workflowId: rec.workflowId, startedAt: rec.startedAt, supersededBy: rec.supersededBy, decision_id: rec.decision_id, reason: rec.reason, node: rec.node || '' })
 
@@ -1045,52 +1046,24 @@ return {
     }
     // 队列实现收敛于 logicalStore（LOC-004）；保留原函数名作为薄委托，11 个调用点零改动
     function requestLogicalPersist(id) { logicalStore.persist(id) }
-    function hydrateLogicalRunFromDisk(data) {
-      if (!data || typeof data !== 'object') return false
-      const id = typeof data.logical_run_id === 'string' && data.logical_run_id ? data.logical_run_id : null
-      if (!id || logicalRuns.has(id)) return false
-      const lc = data.lifecycle && LIFECYCLE_STATES.indexOf(data.lifecycle.state) >= 0
-        ? { state: data.lifecycle.state, reason: data.lifecycle.reason || null }
-        : { state: 'FAILED', reason: logicalReason('RECORD_CORRUPTED', 'lifecycle 缺失或非法') }
-      const rec = {
-        logical_run_id: id,
-        isolation_guarantee: asStr(data.isolation_guarantee, 'unknown'),
-        isolation_probe: asObj(data.isolation_probe),
-        node_isolation: asObj(data.node_isolation) || {},
-        isolation_history: asArr(data.isolation_history),
-        schema: asNum(data.schema, LOGICAL_RUN_SCHEMA),
-        task_id: asStr(data.task_id, ''),
-        template_id: asStr(data.template_id, ''),
-        title: asStr(data.title, ''),
-        derived_from: asStr(data.derived_from, null),
-        created_at: asNum(data.created_at, null),
-        updated_at: asNum(data.updated_at, null),
-        lifecycle: lc,
-        terminal: data.terminal === true || LIFECYCLE_TERMINAL.indexOf(lc.state) >= 0,
-        completion: asObj(data.completion),
-        segments: asArr(data.segments, (s) => s && typeof s === 'object' && typeof s.run_id === 'string' && s.run_id),
-        snapshots: asArr(data.snapshots),
-        node_attempts: asArr(data.node_attempts),
-        business_outcomes: asObj(data.business_outcomes) || {},
-        artifact_manifests: asObj(data.artifact_manifests) || {},
-        guidance: asArr(data.guidance),
-        control_events: asArr(data.control_events),
-        baseline_revisions: asArr(data.baseline_revisions),
-        baseline_applied_upto: Number(data.baseline_applied_upto) || 0,
-        last_engine_error: asStr(data.last_engine_error, null),
-        pause_state: asObj(data.pause_state),
-        pause_resume: asObj(data.pause_resume),
-        evaluation_baseline: asObj(data.evaluation_baseline),
-        evaluation_baselines: Array.isArray(data.evaluation_baselines) ? data.evaluation_baselines.filter((r) => r && typeof r === 'object') : [],
-        formal_records: asObj(data.formal_records),
-        workspace: asObj(data.workspace),
-        human_decisions: Array.isArray(data.human_decisions) ? data.human_decisions.filter((d) => d && typeof d === 'object') : [],
-        consumed_decisions: asObj(data.consumed_decisions) || {},
-        human_waits: Array.isArray(data.human_waits) ? data.human_waits.filter((w) => w && typeof w === 'object') : [],
-      }
-      logicalRuns.set(id, rec)
-      for (const s of rec.segments) if (s.run_id) logicalRunByEngineRun.set(s.run_id, id)
+    async function hydrateLogicalRunFromDisk(data, proj) {
+      const rec = (proj || await loadDist('dashboard-projection.cjs')).logicalRunFromDisk(data)
+      if (!rec || logicalRuns.has(rec.logical_run_id)) return false
+      logicalRuns.set(rec.logical_run_id, rec)
+      for (const s of rec.segments) if (s.run_id) logicalRunByEngineRun.set(s.run_id, rec.logical_run_id)
       return true
+    }
+    async function loadLogicalRunById(id) {
+      let rec = logicalRuns.get(id)
+      if (rec) return rec
+      const d = fs === undefined ? null : await homeDirs()
+      if (d) {
+        try {
+          await hydrateLogicalRunFromDisk(JSON.parse(await fs.readText(await fs.resolve(d.logicalRunsDir + '/' + logicalStore.fileOf(id)))))
+        } catch (e) { /* 不存在或损坏：按缺失返回 */ }
+        rec = logicalRuns.get(id)
+      }
+      return rec || null
     }
     async function loadLogicalRuns() {
       const list = await logicalStore.loadEntries()
@@ -1104,7 +1077,8 @@ return {
         } catch (e) { log('跳过损坏的逻辑运行摘要：' + name + '（' + errMsg(e) + '）') }
       }
       loaded.sort((a, b) => ((a.created_at || 0) - (b.created_at || 0)))
-      for (const data of loaded) hydrateLogicalRunFromDisk(data)
+      const proj = loaded.length ? await loadDist('dashboard-projection.cjs') : null
+      for (const data of loaded) await hydrateLogicalRunFromDisk(data, proj)
     }
     const logicalRunsHydration = loadLogicalRuns().catch((e) => log('逻辑运行摘要回载失败：' + errMsg(e)))
 
@@ -1588,7 +1562,7 @@ return {
       if (block) {
         controlEvent(logicalRec, block.event, { version: version, code: String((frozen && frozen.code) || 'FREEZE_FAILED'), error: String((frozen && frozen.error) || ''), claimed: pending.req.claimed_digest, actual: frozen && frozen.digest !== undefined ? String(frozen.digest) : null })
         requestLogicalPersist(logicalRec.logical_run_id)
-        return { handled: true, blocked: true, version: version, code: block.code, message: block.message, recovery_hint: block.recovery_hint }
+        return { handled: true, blocked: true, version: version, code: block.code, message: block.message, recovery_hint: block.recovery_hint, resume_node: ebc.decl.producerNode }
       }
       const ref = ebc.kernel.baselineRefOf(frozen, pending.req, ebc.taskId)
       logicalRec.evaluation_baseline = ref
@@ -1616,7 +1590,7 @@ return {
           && logicalRec.snapshots[0].workflow && logicalRec.snapshots[0].workflow.dsl
         resumed = await startIsolatedSegment(gateEngine, resumeReq, wsIdentity, frozenDsl || dsl, scriptArgs.model_overrides, ws)
       } catch (e) {
-        return { handled: true, blocked: true, version: version, code: 'EVALUATION_BASELINE_RESUME_START_FAILED', message: '评价基线恢复段安全启动失败：' + errMsg(e) }
+        return { handled: true, blocked: true, version: version, code: 'EVALUATION_BASELINE_RESUME_START_FAILED', message: '评价基线恢复段安全启动失败：' + errMsg(e), resume_node: ck.entry }
       }
       const resumedId = String(resumed.id)
       const resumedRec = ensureRun(resumedId)
@@ -1636,7 +1610,7 @@ return {
         endLogicalSegment(logicalRec, resumedId, 'ENGINE_ERROR')
         logicalSetState(logicalRec, 'FAILED', logicalReason('ENGINE_ERROR', errMsg(e)))
         requestLogicalPersist(logicalRec.logical_run_id)
-        return { handled: true, blocked: true, version: version, code: 'EVALUATION_BASELINE_RESUME_FAILED', message: '评价基线恢复段引擎失败：' + errMsg(e) }
+        return { handled: true, blocked: true, version: version, code: 'EVALUATION_BASELINE_RESUME_FAILED', message: '评价基线恢复段引擎失败：' + errMsg(e), resume_node: ck.entry }
       }
       segmentCtrls.delete(resumedId)
       endLogicalSegment(logicalRec, String(engineRunId), 'CANCELLED_BASELINE_FREEZE')
@@ -2031,19 +2005,13 @@ return {
     registerRpc('vwf.logicalRuns.get', async (a) => {
       const id = String((a && a.logical_run_id) || '')
       if (!id) return { found: false, record: null }
-      let rec = logicalRuns.get(id)
-      if (!rec) {
-        // 内存 miss 回落磁盘（同 runs 记录口径）：重启后未回载进内存的摘要按 id 直查
-        const d = fs === undefined ? null : await homeDirs()
-        if (d) {
-          try {
-            hydrateLogicalRunFromDisk(JSON.parse(await fs.readText(await fs.resolve(d.logicalRunsDir + '/' + logicalStore.fileOf(id)))))
-          } catch (e) { /* 不存在或损坏：按缺失返回 */ }
-          rec = logicalRuns.get(id)
-        }
-      }
+      await runsHydration
+      const rec = await loadLogicalRunById(id)
       if (!rec) return { found: false, record: null }
-      return { found: true, record: await logicalRunPayload(rec) }
+      const record = await logicalRunPayload(rec)
+      const parked = runs.get((rec.segments[rec.segments.length - 1] || {}).run_id)
+      record.recovery = (await uiResume()).recoveryPlan(rec, parked)
+      return { found: true, record }
     })
     // LOC-008：Formal Records 单一提交/查询通道（commit 同时供 wf_run 收尾与
     // 显式调用；list/get 按 logical_run_id 查询，重启后直读磁盘 Store）。
@@ -2107,16 +2075,7 @@ return {
       graceMs: 30000, maxBytes: 1024 * 1024,
     })
     async function buildMetricsForRun(id, priceTable) {
-      let rec = logicalRuns.get(id)
-      if (!rec) {
-        const d = fs === undefined ? null : await homeDirs()
-        if (d) {
-          try {
-            hydrateLogicalRunFromDisk(JSON.parse(await fs.readText(await fs.resolve(d.logicalRunsDir + '/' + logicalStore.fileOf(id)))))
-          } catch (e) { /* miss */ }
-          rec = logicalRuns.get(id)
-        }
-      }
+      const rec = await loadLogicalRunById(id)
       const list = await recordsHostCall('list', { logical_run_id: id })
       if (!list.ok) return list
       return qualityCostCall('build', {
@@ -3020,6 +2979,10 @@ return {
             if (!attRerun) recordNodeAttempts(logicalRec, dsl, beforeKeys, rerunResults, rerunValue && rerunValue.control_event)
             const trans2 = logicalTransitionFor(rerunCanon, rerunResult && rerunResult.stopReason, rerunValue)
             if (trans2) logicalSetState(logicalRec, trans2.state, trans2.reason)
+            if (trans2 && trans2.state === 'BLOCKED' && trans2.reason && trans2.reason.code === 'COMPLETION_MISSING') {
+              const rn2 = rerunValue && rerunValue.termination && typeof rerunValue.termination.resume_node === 'string' ? rerunValue.termination.resume_node : ''
+              onRun(rerunRunId, (r) => { r.status = 'BLOCKED'; r.reason = 'COMPLETION_MISSING'; if (rn2) r.node = rn2 })
+            }
             if (rerunResults && !attRerun) {
               const newKeys = Object.keys(rerunResults).filter((k) => !beforeKeys.has(k))
               if (newKeys.length) {
@@ -3621,12 +3584,6 @@ return {
           onRun(runId, (r) => {
             r.status = canon
             applyHdValue(r, result.value)
-            // LOC-030：受阻回执统一解释——运行卡片带原因码与恢复入口（看板与 Skill 同口径）
-            const tv = canon === 'BLOCKED' && result.value && result.value.termination
-            if (tv && typeof tv.reason_code === 'string' && tv.reason_code) {
-              r.reason = tv.reason_code
-              if (typeof tv.resume_node === 'string' && tv.resume_node) r.node = tv.resume_node
-            }
           })
         }
         // 诊断可追溯：引擎 error/cancelled 的渲染错误写入运行记录（此前 result.error 被丢弃，
@@ -3715,7 +3672,7 @@ return {
           endLogicalSegment(logicalRec, currentRunId, result && result.stopReason === 'cancelled' ? 'CANCELLED_BASELINE_FREEZE' : (canon || String((result && result.stopReason) || '')))
           await refreshWorkspaceContext(logicalRec, wsIdentity)
           requestLogicalPersist(wsIdentity)
-          onRun(currentRunId, (r) => { r.status = 'BLOCKED'; r.reason = baselineGateBlocked.code })
+          onRun(currentRunId, (r) => { r.status = 'BLOCKED'; r.reason = baselineGateBlocked.code; r.node = baselineGateBlocked.resume_node || ''; r.decision_id = ''; r.decision_package = null })
           if (ws) await markWorkspaceLifecycle(wsIdentity, 'BLOCKED')
           return JSON.stringify({
             runId: currentRunId,
@@ -3778,6 +3735,10 @@ return {
           }
           const trans = evidenceFailed ? null : logicalTransitionFor(canon, result && result.stopReason, value)
           if (trans) logicalSetState(logicalRec, trans.state, trans.reason)
+          if (trans && trans.state === 'BLOCKED' && trans.reason && trans.reason.code === 'COMPLETION_MISSING') {
+            const rn = value && value.termination && typeof value.termination.resume_node === 'string' ? value.termination.resume_node : ''
+            onRun(currentRunId, (r) => { r.status = 'BLOCKED'; r.reason = 'COMPLETION_MISSING'; if (rn) r.node = rn })
+          }
           // #80：基线修订在恢复段正常收束（脚本权威终态，含 WAITING_HUMAN）时消费——
           // ENGINE_ERROR/取消不消费，回跳会在下次恢复时重新发生
           if (isPauseResume && canon) {
@@ -3804,7 +3765,8 @@ return {
           if (canon && logicalRec.evaluation_baseline && logicalRec.evaluation_baseline.status === 'verified') {
             const ebkV = await ebKernel()
             const vb = ebkV ? await verifyBaselineOriginal(ebkV, logicalRec) : null
-            const conflict = ebkV ? ebkV.conflictOf(vb, logicalRec.evaluation_baseline, ebDecl ? ebDecl.producerNode : 'confirm') : null
+            const ebProducer = (ebDecl && ebDecl.producerNode) || (v.sanitized.nodes.some((n) => n && n.id === 'confirm') ? 'confirm' : '')
+            const conflict = ebkV ? ebkV.conflictOf(vb, logicalRec.evaluation_baseline, ebProducer || 'confirm') : null
             if (conflict) {
               const conflictCode = conflict.detail_code
               const conflictVersion = logicalRec.evaluation_baseline.version
@@ -3816,7 +3778,7 @@ return {
               logicalSetState(logicalRec, 'BLOCKED', logicalReason('EVALUATION_BASELINE_CONFLICT', conflict.message))
               await refreshWorkspaceContext(logicalRec, wsIdentity)
               requestLogicalPersist(wsIdentity)
-              onRun(currentRunId, (r) => { r.status = 'BLOCKED'; r.reason = 'EVALUATION_BASELINE_CONFLICT'; r.decision_id = ''; r.decision_package = null })
+              onRun(currentRunId, (r) => { r.status = 'BLOCKED'; r.reason = 'EVALUATION_BASELINE_CONFLICT'; r.node = ebProducer; r.decision_id = ''; r.decision_package = null })
               if (ws) await markWorkspaceLifecycle(wsIdentity, 'BLOCKED')
               return JSON.stringify({
                 runId: currentRunId,
@@ -3842,7 +3804,7 @@ return {
               controlEvent(logicalRec, ag.event, { node: value.node, code: ag.code, manifest_revision: ag.manifest_revision })
               await refreshWorkspaceContext(logicalRec, wsIdentity)
               requestLogicalPersist(wsIdentity)
-              onRun(currentRunId, (r) => { r.status = 'BLOCKED'; r.reason = ag.code })
+              onRun(currentRunId, (r) => { r.status = 'BLOCKED'; r.reason = ag.code; r.node = String(value.node); r.decision_id = ''; r.decision_package = null })
               if (ws) await markWorkspaceLifecycle(wsIdentity, 'BLOCKED')
               return JSON.stringify({
                 runId: currentRunId,
@@ -3869,7 +3831,8 @@ return {
             if (gateOutcome && gateOutcome.blocked) {
               logicalSetState(logicalRec, 'BLOCKED', logicalReason(gateOutcome.code, gateOutcome.message))
               controlEvent(logicalRec, 'integration_gate', { decision: 'blocked', code: gateOutcome.code, message: gateOutcome.message, iterations: gateOutcome.trace ? gateOutcome.trace.iterations : 0, observed_head: gateOutcome.trace ? gateOutcome.trace.observed_head : null })
-              onRun(currentRunId, (r) => { r.status = 'BLOCKED'; r.reason = gateOutcome.code; r.decision_id = ''; r.decision_package = null; r.results = null })
+              const gateNode = (value && typeof value.node === 'string' && value.node) || (v.sanitized.nodes.some((n) => n && n.id === 'uat') ? 'uat' : '')
+              onRun(currentRunId, (r) => { r.status = 'BLOCKED'; r.reason = gateOutcome.code; r.node = gateNode; r.decision_id = ''; r.decision_package = null; r.results = null })
             } else if (gateOutcome && gateOutcome.trace) {
               controlEvent(logicalRec, 'integration_gate', {
                 decision: gateOutcome.trace.decision,
@@ -3890,7 +3853,7 @@ return {
           const blockedGate = !!(gateOutcome && gateOutcome.blocked)
           const finalCanon = gateOutcome && gateOutcome.finalCanon !== undefined ? gateOutcome.finalCanon : canon
           // LOC-029：证据提交失败的段不以完成态放行 workspace
-          const lc = blockedGate ? 'BLOCKED' : (evidenceFailed ? 'FAILED' : lifecycleFor(finalCanon, (gateOutcome && gateOutcome.finalStopReason) || (result && result.stopReason)))
+          const lc = evidenceFailed ? 'FAILED' : (blockedGate || (logicalRec && logicalRec.lifecycle.state === 'BLOCKED') ? 'BLOCKED' : lifecycleFor(finalCanon, (gateOutcome && gateOutcome.finalStopReason) || (result && result.stopReason)))
           if (lc) await markWorkspaceLifecycle(wsIdentity, lc)
         }
         const outRunId = gateOutcome && gateOutcome.finalRunId ? gateOutcome.finalRunId : currentRunId

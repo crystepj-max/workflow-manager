@@ -408,3 +408,102 @@ test('WFM-67 real generated legacy halt carries final budget', async t => {
   assert.equal(out.ok, false, 'legacy 人工等待保持原 UI 状态契约')
   assert.deepEqual(h.read(), before); assert.equal(h.engine.starts.length, 1)
 })
+
+test('非模型 BLOCKED（BUSINESS_BLOCKED / AUTO_REWORK_EXHAUSTED）可直接无 model_overrides 恢复并继承上游 results', async t => {
+  const h = await env(t)
+  await h.start({
+    status: 'BLOCKED', node: 'closeout', round: 2, budgetUsed: 1, maxRounds: 2, decisionSeq: 3,
+    results: { review: { verdict: 'CONFIRM' }, closeout: { completion_type: 'PARTIAL' } },
+    history: [{ round: 1, node: 'review' }],
+    termination: { business_outcome: 'BLOCKED', lifecycle: 'BLOCKED', reason_code: 'BUSINESS_BLOCKED', resume_node: 'closeout', resumable: true },
+  })
+  h.restart(); await drain()
+  const snap = await h.snapshot()
+  assert.deepEqual(snap.recovery, {
+    resumable: true, requires_model_override: false, allow_model_override: true,
+    entry_node: 'closeout', reason_code: 'BUSINESS_BLOCKED', blocked_reason: null,
+  })
+  const out = await h.call({ action: 'recover' })
+  assert.equal(out.ok, true, JSON.stringify(out))
+  const req = h.engine.starts[1]
+  assert.equal(req.args.entry, 'closeout')
+  assert.deepEqual(req.args.results, { review: { verdict: 'CONFIRM' } }, '保留上游结果并排除重跑入口自身')
+  assert.deepEqual(req.args.history, [{ round: 1, node: 'review' }])
+  assert.equal(req.args.startRound, 2)
+  assert.equal(req.args.budgetUsed, 1)
+  assert.equal(req.args.decisionSeq, 3)
+  await drain()
+  assert.equal(h.read().snapshots.length, 1, '未改模型不新增快照修订')
+  h.settle('ui-run-2', doneValue); await drain()
+  assert.equal(h.read().lifecycle.state, 'COMPLETED')
+})
+
+test('非模型 BLOCKED 可选附带 model_overrides：生成新版本存档并从权威入口恢复', async t => {
+  const h = await env(t)
+  await h.start({
+    status: 'BLOCKED', node: 'closeout',
+    results: { review: { verdict: 'CONFIRM' } },
+    termination: { business_outcome: 'EXHAUSTED', lifecycle: 'BLOCKED', reason_code: 'AUTO_REWORK_EXHAUSTED', resume_node: 'closeout', resumable: true },
+  })
+  const out = await h.call({ action: 'recover', model_overrides: { closeout: { model: 'm2' } } })
+  assert.equal(out.ok, true, JSON.stringify(out))
+  assert.equal(h.engine.starts[1].args.entry, 'closeout')
+  assert.equal(h.engine.starts[1].args.model_overrides.closeout.model, 'm2')
+  await drain()
+  assert.equal(h.read().snapshots.length, 2, '可选变更模型时生成 Rev 2')
+})
+
+test('模型类 BLOCKED（MODEL_UNAVAILABLE / PROBE_FAILED）仍强约束必须变更模型', async t => {
+  const h = await env(t)
+  await h.start({
+    status: 'BLOCKED', node: 'review',
+    termination: { business_outcome: 'ERR', lifecycle: 'BLOCKED', reason_code: 'MODEL_UNAVAILABLE', resume_node: 'review', resumable: true },
+  })
+  const snap = await h.snapshot()
+  assert.equal(snap.recovery.resumable, true)
+  assert.equal(snap.recovery.requires_model_override, true)
+  assert.equal(snap.recovery.entry_node, 'review')
+  const rejected = await h.call({ action: 'recover' })
+  assert.equal(rejected.ok, false)
+  assert.match(rejected.errors[0].message, /服务商 \/ 模型/)
+  assert.equal(h.engine.starts.length, 1)
+  const ok = await h.call({ action: 'recover', model_overrides: { review: { model: 'm2' } } })
+  assert.equal(ok.ok, true, JSON.stringify(ok))
+  assert.equal(h.engine.starts[1].args.entry, 'review')
+})
+
+test('不可恢复与缺入口 BLOCKED（NEEDS_REDEFINE / EVALUATION_BASELINE_RESUME_LOST / COMPLETION_MISSING 无入口）fail-closed 投影并拒绝', async t => {
+  const { recoveryPlan, unstartedRuns } = require('../../scripts/ui-resume.cjs')
+  const mkRec = (code, extraDsl = {}) => ({
+    logical_run_id: 'lr-x', task_id: 't-x', template_id: 'spec', title: 'x', created_at: 1,
+    lifecycle: { state: 'BLOCKED', reason: { code } }, terminal: false, segments: [],
+    snapshots: [{ revision: 1, active: true, workflow: { dsl: { nodes: [{ id: 'preflight' }, { id: 'confirm' }, { id: 'uat' }], ...extraDsl } } }],
+    control_events: [],
+  })
+  assert.equal(recoveryPlan(mkRec('NEEDS_REDEFINE'), { node: 'confirm' }).resumable, false)
+  assert.equal(recoveryPlan(mkRec('EVALUATION_BASELINE_RESUME_LOST'), { node: 'confirm' }).resumable, false)
+  assert.equal(recoveryPlan(mkRec('COMPLETION_MISSING'), { node: '' }).resumable, false)
+  assert.deepEqual(recoveryPlan(mkRec('EVALUATION_BASELINE_CONFLICT', { evaluationBaseline: { producerNode: 'confirm' } }), { node: '' }), {
+    resumable: true, requires_model_override: false, allow_model_override: true,
+    entry_node: 'confirm', reason_code: 'EVALUATION_BASELINE_CONFLICT', blocked_reason: null,
+  })
+  assert.deepEqual(recoveryPlan(mkRec('GATE_LOCK_BUSY'), { node: '' }), {
+    resumable: true, requires_model_override: false, allow_model_override: true,
+    entry_node: 'uat', reason_code: 'GATE_LOCK_BUSY', blocked_reason: null,
+  })
+  assert.deepEqual(recoveryPlan(mkRec('PREFLIGHT_BLOCKED'), null), {
+    resumable: true, requires_model_override: false, allow_model_override: true,
+    entry_node: 'preflight', reason_code: 'PREFLIGHT_BLOCKED', blocked_reason: null,
+  })
+  const unstarted = unstartedRuns([mkRec('PREFLIGHT_BLOCKED'), mkRec('PREFLIGHT_GATE_FAILED'), mkRec('NEEDS_REDEFINE')])
+  assert.equal(unstarted.length, 2, '仅启动前可查受阻（含 PREFLIGHT_*）进入 unstartedRuns')
+  // 宿主端对 NEEDS_REDEFINE 的 recovery 投影与拒绝
+  const h = await env(t)
+  await h.start({ status: 'BLOCKED', node: 'review', termination: { business_outcome: 'REDEF', lifecycle: 'BLOCKED', reason_code: 'NEEDS_REDEFINE', resume_node: 'review', resumable: false } })
+  const snap = await h.snapshot()
+  assert.equal(snap.recovery.resumable, false)
+  assert.match(snap.recovery.blocked_reason, /NEEDS_REDEFINE/)
+  const rej = await h.call({ action: 'recover' })
+  assert.equal(rej.ok, false)
+  assert.equal(h.engine.starts.length, 1)
+})

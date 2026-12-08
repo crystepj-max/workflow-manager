@@ -2638,7 +2638,7 @@ test('WFM-67 界面决策提交：选择后可用，真实错误可见且可重�
   runState.controlCalls.length = 0
 })
 
-test('FEAT-85 详情：BLOCKED 恢复卡（原因 / 服务商·模型前后值 / 新版本与旧版本保留）', async () => {
+test('FEAT-85 详情：BLOCKED 恢复卡（非模型受阻可直接恢复 + 可选改模型 + 新旧版本说明）', async () => {
   await openRunsTab()
   await openTask('T-C2')
   const card = Array.from(container.querySelectorAll('.vwf-card')).find((c) => (c.textContent || '').includes('阻塞原因'))
@@ -2648,9 +2648,10 @@ test('FEAT-85 详情：BLOCKED 恢复卡（原因 / 服务商·模型前后值 /
   assert.ok(text.includes('恢复入口：dev'), '恢复卡显示恢复入口节点')
   assert.ok(text.includes('deepseek-official / deepseek-v4-pro'), '恢复卡显示当前服务商 / 模型')
   assert.ok(card.querySelectorAll('select').length >= 2, '恢复卡提供服务商 / 模型修改入口')
+  assert.ok(text.includes('可直接恢复并继续'), '非模型受阻提示可直接恢复')
   assert.ok(text.includes('恢复后会生成新的版本存档，历史版本仍可查'), '恢复卡说明新版本与旧版本保留')
   const submit = Array.from(card.querySelectorAll('button')).find((b) => (b.textContent || '').includes('恢复并继续'))
-  assert.ok(submit && submit.disabled, '未变更模型前保持不可提交')
+  assert.ok(submit && !submit.disabled, '非模型受阻未变更模型即可直接提交恢复')
   assert.ok(!text.includes('DT-01-ui-resume-attribution'), '恢复卡不显示旧归属阻塞')
   // 版本表同时保留旧版本（按卡片标题定位，避免与恢复卡里的同词说明混淆）
   const snaps = Array.from(container.querySelectorAll('.vwf-card')).find((c) => {
@@ -2658,6 +2659,46 @@ test('FEAT-85 详情：BLOCKED 恢复卡（原因 / 服务商·模型前后值 /
     return title && (title.textContent || '').trim() === '历史版本'
   })
   assert.ok(snaps && snaps.textContent.includes('第 1 版'), '历史版本表可查')
+  runState.controlHandler = () => ({ ok: true, state: 'RUNNING', run_id: 'run-c3' })
+  try {
+    await clickEl(submit)
+    const request = runState.controlCalls.at(-1)
+    assert.equal(request.action, 'recover')
+    assert.equal(request.logical_run_id, 'lr-c')
+    assert.equal(request.run_id, 'run-c2')
+    assert.equal(request.model_overrides, undefined, '直接恢复不强塞空 model_overrides')
+  } finally { runState.controlHandler = null; runState.controlCalls.length = 0 }
+})
+
+test('BLOCKED 恢复卡：模型受阻必选模型；不可恢复态不渲染提交与模型表', async () => {
+  const prev = runState.logical['lr-c']
+  try {
+    runState.logical['lr-c'] = {
+      ...prev,
+      lifecycle: { state: 'BLOCKED', reason: { code: 'PROBE_FAILED' } },
+      recovery: { resumable: true, requires_model_override: true, allow_model_override: true, entry_node: 'dev', reason_code: 'PROBE_FAILED', blocked_reason: null },
+    }
+    await openRunsTab(); await openTask('T-C2')
+    let card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
+    let submit = Array.from(card.querySelectorAll('button')).find(b => b.textContent.includes('恢复并继续'))
+    assert.ok(submit && submit.disabled, 'PROBE_FAILED 未变更模型前禁用提交')
+    await selectValue(card.querySelectorAll('select')[1], 'deepseek-v4-flash')
+    assert.equal(submit.disabled, false, '变更模型后允许提交')
+
+    runState.logical['lr-c'] = {
+      ...prev,
+      lifecycle: { state: 'BLOCKED', reason: { code: 'NEEDS_REDEFINE' } },
+      recovery: { resumable: false, requires_model_override: false, allow_model_override: false, entry_node: null, reason_code: 'NEEDS_REDEFINE', blocked_reason: 'NEEDS_REDEFINE：须重定义基线，不能从原运行恢复。' },
+    }
+    await openRunsTab(); await openTask('T-C2')
+    card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
+    assert.ok(card.textContent.includes('受阻（不可直接恢复）'), '标题标明不可直接恢复')
+    assert.ok(card.textContent.includes('须重定义基线'), '展示宿主 blocked_reason')
+    assert.equal(card.querySelectorAll('select').length, 0, '不可恢复态不展示模型选择器')
+    assert.equal(Array.from(card.querySelectorAll('button')).some(b => b.textContent.includes('恢复并继续')), false, '不可恢复态不展示恢复按钮')
+  } finally {
+    runState.logical['lr-c'] = prev
+  }
 })
 
 test('WFM-67 恢复卡：模型草稿随请求提交，宿主 errors 信封如实显示且可重试', async () => {

@@ -6,9 +6,103 @@ const pending = new Map()
 const foreground = new Map()
 const fail = message => ({ ok: false, errors: [{ at: '$', message }] })
 const object = value => value && typeof value === 'object' && !Array.isArray(value)
+const MODEL_REQUIRED_CODES = new Set(['PROBE_FAILED', 'MODEL_UNAVAILABLE'])
+const UNSTARTED_BLOCKED_CODES = new Set(['PROBE_FAILED', 'PREFLIGHT_BLOCKED', 'PREFLIGHT_GATE_FAILED'])
+const UNRESUMABLE_CODES = {
+  NEEDS_REDEFINE: 'NEEDS_REDEFINE：须重定义基线，不能从原运行恢复。',
+  EVALUATION_BASELINE_RESUME_LOST: '评价基线已冻结，但缺少可核验的恢复入口，请在原会话确认后恢复。',
+}
 const messageOf = value => {
   if (typeof value === 'string') return value
   return value && (value.error || (value.errors || []).map(e => e.message).join(';')) || '续跑未启动，请刷新后重试。'
+}
+
+// 唯一事实源：判定 BLOCKED 运行的可恢复性、是否必改模型与权威入口节点（零猜测、fail-closed）。
+function resolveRecovery(rec, parked) {
+  if (!rec || !rec.lifecycle || rec.lifecycle.state !== 'BLOCKED' || rec.terminal) return null
+  const code = String(rec.lifecycle.reason && rec.lifecycle.reason.code || '')
+  const first = (rec.snapshots || []).find(s => s && s.revision === 1)
+  const dsl = first && first.workflow && object(first.workflow.dsl) ? first.workflow.dsl : null
+  const nodeIds = new Set(((dsl && dsl.nodes) || []).map(n => n && n.id).filter(Boolean))
+  const hasNode = id => typeof id === 'string' && id.length > 0 && nodeIds.has(id)
+  const parkedNode = hasNode(parked && parked.node) ? parked.node : null
+  const requiresModel = MODEL_REQUIRED_CODES.has(code)
+  const blocked = (reason, entry = null) => ({
+    plan: {
+      resumable: false,
+      requires_model_override: false,
+      allow_model_override: false,
+      entry_node: entry,
+      reason_code: code,
+      blocked_reason: reason,
+    },
+    pendingDecision: null,
+    needEntry: false,
+  })
+  if (!dsl) return blocked('原运行缺少冻结工作流，无法续跑。')
+  if (Object.hasOwn(UNRESUMABLE_CODES, code)) return blocked(UNRESUMABLE_CODES[code])
+  // 探针失败可能出现在人工决定续跑前；沿用已核验的 UI 选择，不补造选择。
+  if (parked && parked.decision_id) {
+    const previous = [...(rec.control_events || [])].reverse().find(e => e.type === 'ui_resume_requested' && e.action === 'decision' && e.decision_id === parked.decision_id)
+    if (!previous) return blocked('该运行仍有未完成的人工决定，请在原会话携原 decision_id 与选择恢复。', parkedNode)
+    return {
+      plan: {
+        resumable: true,
+        requires_model_override: requiresModel,
+        allow_model_override: true,
+        entry_node: parkedNode,
+        reason_code: code,
+        blocked_reason: null,
+      },
+      pendingDecision: previous,
+      needEntry: false,
+    }
+  }
+  if (code === 'PROBE_FAILED') {
+    return {
+      plan: {
+        resumable: true,
+        requires_model_override: true,
+        allow_model_override: true,
+        entry_node: parkedNode,
+        reason_code: code,
+        blocked_reason: null,
+      },
+      pendingDecision: null,
+      needEntry: Boolean(parkedNode),
+    }
+  }
+  let entry = null
+  if (code === 'EVALUATION_BASELINE_RESUME_START_FAILED' || code === 'EVALUATION_BASELINE_RESUME_FAILED') {
+    entry = parkedNode
+  } else if (/^EVALUATION_BASELINE_/.test(code)) {
+    const producer = dsl.evaluationBaseline && dsl.evaluationBaseline.producerNode
+    entry = hasNode(producer) ? producer : parkedNode
+  } else if (/^GATE_/.test(code)) {
+    entry = parkedNode || (hasNode('uat') ? 'uat' : null)
+  } else if (code === 'PREFLIGHT_BLOCKED' || code === 'PREFLIGHT_GATE_FAILED') {
+    entry = parkedNode || (hasNode('preflight') ? 'preflight' : null)
+  } else {
+    entry = parkedNode
+  }
+  if (!entry) return blocked('缺少可核验的恢复入口，请在原会话确认后恢复。')
+  return {
+    plan: {
+      resumable: true,
+      requires_model_override: requiresModel,
+      allow_model_override: true,
+      entry_node: entry,
+      reason_code: code,
+      blocked_reason: null,
+    },
+    pendingDecision: null,
+    needEntry: true,
+  }
+}
+
+function recoveryPlan(rec, parked) {
+  const resolved = resolveRecovery(rec, parked)
+  return resolved ? resolved.plan : null
 }
 
 function submit(a, h) {
@@ -36,27 +130,37 @@ function submit(a, h) {
   delete args.execution_session_id
   let decision = a
   if (a.action === 'recover') {
-    if (!object(a.model_overrides) || !Object.keys(a.model_overrides).length) return fail('请先选择要更换的服务商 / 模型。')
-    // 不从浏览器透传额外参数；仅允许非空的模型绑定变更。
-    const overrides = {}
-    const nodeIds = new Set((first.workflow.dsl.nodes || []).map(n => n.id))
-    for (const [node, binding] of Object.entries(a.model_overrides)) {
-      if (node !== '$default' && !nodeIds.has(node)) return fail('未知模型覆盖节点：' + node)
-      if (!object(binding) || (!binding.provider && !binding.model) || Object.keys(binding).some(k => !['provider', 'model'].includes(k) || typeof binding[k] !== 'string')) return fail('模型覆盖参数不完整：' + node)
-      overrides[node] = { ...binding }
+    const resolved = resolveRecovery(rec, h.parked)
+    if (!resolved || !resolved.plan.resumable) return fail((resolved && resolved.plan.blocked_reason) || '该受阻状态不可直接恢复。')
+    const hasRawOverrides = a.model_overrides !== undefined && a.model_overrides !== null
+    if (hasRawOverrides && !object(a.model_overrides)) return fail('模型覆盖参数格式无效。')
+    const rawEntries = hasRawOverrides ? Object.entries(a.model_overrides) : []
+    if (resolved.plan.requires_model_override && !rawEntries.length) return fail('请先选择要更换的服务商 / 模型。')
+    if (rawEntries.length) {
+      // 不从浏览器透传额外参数；仅允许非空的模型绑定变更。
+      const overrides = {}
+      const nodeIds = new Set((first.workflow.dsl.nodes || []).map(n => n.id))
+      for (const [node, binding] of rawEntries) {
+        if (node !== '$default' && !nodeIds.has(node)) return fail('未知模型覆盖节点：' + node)
+        if (!object(binding) || (!binding.provider && !binding.model) || Object.keys(binding).some(k => !['provider', 'model'].includes(k) || typeof binding[k] !== 'string')) return fail('模型覆盖参数不完整：' + node)
+        overrides[node] = { ...binding }
+      }
+      args.model_overrides = overrides
     }
-    args.model_overrides = overrides
-    const code = rec.lifecycle.reason && rec.lifecycle.reason.code || ''
-    if (code === 'NEEDS_REDEFINE') return fail('NEEDS_REDEFINE：须重定义基线，不能从原运行恢复。')
-    // 探针失败可能出现在人工决定续跑前；沿用已核验的 UI 选择，不补造选择。
-    if (h.parked && h.parked.decision_id) {
-      const previous = [...(rec.control_events || [])].reverse().find(e => e.type === 'ui_resume_requested' && e.action === 'decision' && e.decision_id === h.parked.decision_id)
-      if (!previous) return fail('该运行仍有未完成的人工决定，请在原会话携原 decision_id 与选择恢复。')
-      decision = previous
-    } else if (code !== 'PROBE_FAILED') {
-      const node = /^GATE_/.test(code) ? 'uat' : h.parked && h.parked.node
-      if (!node || !(first.workflow.dsl.nodes || []).some(n => n.id === node)) return fail('缺少可核验的恢复入口，请在原会话确认后恢复。')
-      args.entry = node
+    if (resolved.pendingDecision) {
+      decision = resolved.pendingDecision
+    } else if (resolved.needEntry) {
+      args.entry = resolved.plan.entry_node
+      if (object(h.parked && h.parked.results)) {
+        const seeded = JSON.parse(JSON.stringify(h.parked.results))
+        delete seeded[args.entry]
+        if (Object.keys(seeded).length) args.results = seeded
+      }
+      if (Array.isArray(h.parked && h.parked.history)) args.history = JSON.parse(JSON.stringify(h.parked.history))
+      for (const k of ['round', 'budgetUsed', 'maxRounds', 'decisionSeq']) {
+        const argKey = k === 'round' ? 'startRound' : k
+        if (typeof (h.parked && h.parked[k]) === 'number') args[argKey] = h.parked[k]
+      }
     }
   }
   if (a.action === 'decision' || decision !== a) {
@@ -91,7 +195,8 @@ function submit(a, h) {
         try { if (typeof value === 'string') result = JSON.parse(value) } catch (_) { /* 保留原错误 */ }
         restoreUnstarted()
         const details = result && result.failures && result.failures.map(f => f.provider + '/' + f.model + ': ' + (f.message || f.code)).join('; ')
-        const message = result && result.blocked ? details || result.detail || '模型探针或恢复条件未通过，请修改后重试。' : messageOf(result)
+        const blockerText = result && (result.detail || (Array.isArray(result.blockers) ? result.blockers.join('; ') : result.blockers) || (Array.isArray(result.reasons) ? result.reasons.join('; ') : result.reasons))
+        const message = result && result.blocked ? details || (blockerText ? String(blockerText) : '') || '模型探针或恢复条件未通过，请修改后重试。' : messageOf(result)
         h.event('ui_resume_failed', { ...event, message })
         resolve(fail(message))
       }
@@ -124,13 +229,13 @@ function config(args, parent, roleDir) {
   return JSON.parse(JSON.stringify(value))
 }
 
-// 与 WFM-81 的 isolation=unavailable 行互斥；这里只展示真正的“未开段、模型探针受阻”。
+// 与 WFM-81 的 isolation=unavailable 行互斥；展示未开段但可查/可恢复的启动前受阻运行（模型探针 / 机械资格门禁）。
 function unstartedRuns(records) {
-  return Array.from(records).filter(r => !r.segments.length && r.lifecycle.state === 'BLOCKED' && r.lifecycle.reason && r.lifecycle.reason.code === 'PROBE_FAILED' && r.isolation_guarantee !== 'unavailable').map(r => ({
+  return Array.from(records).filter(r => !r.segments.length && r.lifecycle.state === 'BLOCKED' && r.lifecycle.reason && UNSTARTED_BLOCKED_CODES.has(r.lifecycle.reason.code) && r.isolation_guarantee !== 'unavailable').map(r => ({
     id: 'logical:' + r.logical_run_id, logical_run_id: r.logical_run_id, taskId: r.task_id,
     workflowId: r.template_id, name: r.title, status: 'BLOCKED', logical_state: 'BLOCKED',
     reason: r.lifecycle.reason.code, startedAt: r.created_at, segment: null, segment_count: 0, execution_not_started: true,
   }))
 }
 
-module.exports = { submit, execute, config, unstartedRuns }
+module.exports = { submit, execute, config, unstartedRuns, recoveryPlan }

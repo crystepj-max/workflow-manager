@@ -362,6 +362,7 @@ test('W2 锁被占用（B10/UAT-03）：BLOCKED 提示占用方、不重跑、�
   assert.equal(logical.lifecycle.reason.code, 'GATE_LOCK_BUSY')
   const outer = readRun(fs, 'run-1')
   assert.equal(outer.status, 'BLOCKED')
+  assert.equal(outer.node, 'uat', 'GATE 拦截落盘真实恢复入口节点')
   assert.equal(gate.decision, 'blocked')
   assert.equal(activeLockFor(realWs.registry, key).logical_run_id, 'run-other', '他人锁不受影响')
   // 释放后可恢复：不再 BLOCKED 于锁（恢复语义由 wf_run entry=uat 承接，本测只验证锁事实）

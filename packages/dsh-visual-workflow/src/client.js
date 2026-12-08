@@ -4687,38 +4687,55 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         return runCard('rdDecisionTitle', rows)
       }
 
-      // BLOCKED 恢复卡：阻塞原因 / 当前 Provider·Model / 修改后值 / 新修订与旧修订保留说明
+      // BLOCKED 恢复卡：按宿主 recovery 计划区分不可直接恢复 / 必改模型 / 可直接恢复（改模型可选）
       function renderRecoveryCard() {
         if ((lstate || String(head.status)) !== 'BLOCKED') return null
+        const code = String((lr && lr.lifecycle.reason && lr.lifecycle.reason.code) || head.reason || '')
+        const unresumable = code === 'NEEDS_REDEFINE' || code === 'EVALUATION_BASELINE_RESUME_LOST'
+        const plan = (lr && lr.recovery) || {
+          resumable: !unresumable,
+          requires_model_override: code === 'PROBE_FAILED' || code === 'MODEL_UNAVAILABLE',
+          allow_model_override: !unresumable,
+          entry_node: head.node || null,
+          blocked_reason: null,
+        }
+        const entry = plan.entry_node || head.node || ''
         const rows = []
-        rows.push(warnNote(t('rdBlockedReason') + '：' + String((lr && lr.lifecycle.reason && lr.lifecycle.reason.code) || head.reason || '—'), null, 'r'))
-        rows.push(mutedDiv(t('rdBlockedResumeNode', { node: String(head.node || '—') }), null, 'n'))
+        rows.push(warnNote(t('rdBlockedReason') + '：' + (code || '—'), null, 'r'))
+        if (plan.resumable || entry) rows.push(mutedDiv(t('rdBlockedResumeNode', { node: String(entry || '—') }), null, 'n'))
+        if (!plan.resumable) {
+          rows.push(warnNote(plan.blocked_reason || t('rdBlockedNotResumable'), null, 'nr'))
+          return runCard('rdBlockedUnresumableTitle', rows)
+        }
+        if (!plan.requires_model_override) rows.push(mutedDiv(t('rdBlockedDirectNote'), { marginTop: 4 }, 'dn'))
         const nodeIds = Object.keys(lrProviderModel)
         const updateModel = (nid, value) => setModelDraft({ ...modelDraft, [nid]: { ...modelDraft[nid], ...value } })
-        rows.push(h('div', { key: 'pm', style: { marginTop: 6 } },
-          secDiv(t('rdBlockedModel')),
-          nodeIds.length
-            ? h('table', { className: 'vwf-table' },
-                h('thead', null, h('tr', null, h('th', null, t('dashColNode')), h('th', null, t('rdBlockedPrevValue')), h('th', null, t('rdBlockedNewValue')))),
-                h('tbody', null, nodeIds.map((nid) => {
-                  const pm = lrProviderModel[nid] || {}
-                  const draft = modelDraft[nid] || {}
-                  const provs = (providers || []).map((p) => String((p && (p.id || p.name)) || '')).filter(Boolean)
-                  const models = (providers || []).filter((p) => String((p && (p.id || p.name)) || '') === String(draft.provider !== undefined ? draft.provider : pm.provider)).flatMap((p) => (p.models || []).map((m) => String(m)))
-                  return h('tr', { key: nid },
-                    h('td', null, nid),
-                    h('td', null, String(pm.provider || 'default') + ' / ' + String(pm.model || 'default')),
-                    h('td', null, h('div', { className: rowClass, style: { gap: 4 } },
-                      h('select', { className: 'vwf-input', style: { width: 110 }, disabled: !!resumeState, value: String(draft.provider !== undefined ? draft.provider : pm.provider || ''), onChange: (ev) => updateModel(nid, { provider: ev.target.value, model: '' }) },
-                        [h('option', { key: '', value: '' }, t('rdBlockedKeepDefault'))].concat(provs.map((p) => h('option', { key: p, value: p }, p)))),
-                      h('select', { className: 'vwf-input', style: { width: 130 }, disabled: !!resumeState, value: String(draft.model !== undefined ? draft.model : pm.model || ''), onChange: (ev) => updateModel(nid, { model: ev.target.value }) },
-                        [h('option', { key: '', value: '' }, t('rdBlockedKeepDefault'))].concat(models.map((m) => h('option', { key: m, value: m }, m))))
-                    ))
-                  )
-                }))
-              )
-            : mutedDiv(t('rdBlockedNoProvider'))
-        ))
+        if (plan.allow_model_override !== false) {
+          rows.push(h('div', { key: 'pm', style: { marginTop: 6 } },
+            secDiv(t(plan.requires_model_override ? 'rdBlockedModel' : 'rdBlockedModelOptional')),
+            nodeIds.length
+              ? h('table', { className: 'vwf-table' },
+                  h('thead', null, h('tr', null, h('th', null, t('dashColNode')), h('th', null, t('rdBlockedPrevValue')), h('th', null, t('rdBlockedNewValue')))),
+                  h('tbody', null, nodeIds.map((nid) => {
+                    const pm = lrProviderModel[nid] || {}
+                    const draft = modelDraft[nid] || {}
+                    const provs = (providers || []).map((p) => String((p && (p.id || p.name)) || '')).filter(Boolean)
+                    const models = (providers || []).filter((p) => String((p && (p.id || p.name)) || '') === String(draft.provider !== undefined ? draft.provider : pm.provider)).flatMap((p) => (p.models || []).map((m) => String(m)))
+                    return h('tr', { key: nid },
+                      h('td', null, nid),
+                      h('td', null, String(pm.provider || 'default') + ' / ' + String(pm.model || 'default')),
+                      h('td', null, h('div', { className: rowClass, style: { gap: 4 } },
+                        h('select', { className: 'vwf-input', style: { width: 110 }, disabled: !!resumeState, value: String(draft.provider !== undefined ? draft.provider : pm.provider || ''), onChange: (ev) => updateModel(nid, { provider: ev.target.value, model: '' }) },
+                          [h('option', { key: '', value: '' }, t('rdBlockedKeepDefault'))].concat(provs.map((p) => h('option', { key: p, value: p }, p)))),
+                        h('select', { className: 'vwf-input', style: { width: 130 }, disabled: !!resumeState, value: String(draft.model !== undefined ? draft.model : pm.model || ''), onChange: (ev) => updateModel(nid, { model: ev.target.value }) },
+                          [h('option', { key: '', value: '' }, t('rdBlockedKeepDefault'))].concat(models.map((m) => h('option', { key: m, value: m }, m))))
+                      ))
+                    )
+                  }))
+                )
+              : mutedDiv(t('rdBlockedNoProvider'))
+          ))
+        }
         rows.push(h('div', { key: 'note', className: 'vwf-note' }, t('rdBlockedRestoreNote')))
         const overrides = {}
         for (const nid of Object.keys(modelDraft)) {
@@ -4726,7 +4743,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           if (!d.provider && !d.model) continue
           overrides[nid] = Object.fromEntries(Object.entries(d).filter(([, v]) => v))
         }
-        rows.push(resumeActions('rdBlockedSubmit', !Object.keys(overrides).length, 'recover', { model_overrides: overrides }))
+        const hasOverrides = Object.keys(overrides).length > 0
+        rows.push(resumeActions('rdBlockedSubmit', plan.requires_model_override && !hasOverrides, 'recover', hasOverrides ? { model_overrides: overrides } : {}))
         return runCard('rdBlockedTitle', rows)
       }
 

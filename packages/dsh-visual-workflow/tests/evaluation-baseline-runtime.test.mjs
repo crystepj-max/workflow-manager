@@ -224,7 +224,7 @@ test('EB9 基线恢复段仍核验产物清单，workflow/end 不得抹掉材料
   try {
     const real = createHash('sha256').update(readFileSync(wsx.contractPath)).digest('hex')
     const eng = makeEngine()
-    const { events, definedTools, fs } = env({ workspaceSource: wsx.wsSource, execCwd: wsx.execDir, engine: eng })
+    const { events, definedTools, fs, handlers } = env({ workspaceSource: wsx.wsSource, execCwd: wsx.execDir, engine: eng })
     const wfRun = definedTools.find(t => t.name === 'wf_run')
     const pending = wfRun.execute({ templateId: 'eb-spec', taskId: 't-eb', runDir: '.agent-runs/t-eb' })
     await until(() => eng.starts.length >= 1, '首段启动')
@@ -242,6 +242,10 @@ test('EB9 基线恢复段仍核验产物清单，workflow/end 不得抹掉材料
     const logical = readLogical(fs, 't-eb')
     assert.equal(logical.artifact_manifests.evaluate.required_complete, false)
     assert.equal(logical.lifecycle.state, 'BLOCKED')
+    const got = await handlers.get('vwf.logicalRuns.get')({ logical_run_id: 't-eb' })
+    assert.equal(got.record.recovery.resumable, true)
+    assert.equal(got.record.recovery.requires_model_override, false)
+    assert.equal(got.record.recovery.entry_node, 'evaluate')
   } finally { rmSync(wsx.tmp, { recursive: true, force: true }) }
 })
 
@@ -268,7 +272,7 @@ test('EB4 冻结后原路径被改写：段收尾核验出基线冲突 BLOCKED�
   const wsx = workspaceFixture('# 契约\n判据：A\n')
   const real = createHash('sha256').update(readFileSync(wsx.contractPath)).digest('hex')
   const eng = makeEngine()
-  const { events, definedTools, fs } = env({ workspaceSource: wsx.wsSource, execCwd: wsx.execDir, engine: eng })
+  const { events, definedTools, fs, handlers } = env({ workspaceSource: wsx.wsSource, execCwd: wsx.execDir, engine: eng })
   const wfRun = definedTools.find((t) => t.name === 'wf_run')
   const p = wfRun.execute({ templateId: 'eb-spec', taskId: 't-eb', runDir: '.agent-runs/t-eb' })
   await until(() => eng.starts.length >= 1, '首段启动')
@@ -291,6 +295,10 @@ test('EB4 冻结后原路径被改写：段收尾核验出基线冲突 BLOCKED�
   assert.equal(logical.evaluation_baseline.status, 'conflict')
   assert.equal(logical.lifecycle.state, 'BLOCKED')
   assert.ok(logical.control_events.map((e) => e.type).includes('evaluation_baseline_conflict'))
+  const got = await handlers.get('vwf.logicalRuns.get')({ logical_run_id: 't-eb' })
+  assert.equal(got.record.recovery.resumable, true)
+  assert.equal(got.record.recovery.requires_model_override, false)
+  assert.equal(got.record.recovery.entry_node, 'confirm')
   rmSync(wsx.tmp, { recursive: true, force: true })
 })
 
