@@ -3393,6 +3393,11 @@ return {
         // $default 兜底未显式覆盖节点）。
         const activeSnap = activeSnapshot(logicalRec)
         const modelOverridesForExec = (isResumeLike || probeResume) ? deepCloneData(activeSnap ? activeSnap.provider_model : null) : undefined
+        // 续跑路由签发的绑定基准 = Rev1 冻结 DSL（工作流定义冻结，R3）：等待期间
+        // 模板被改时，当前模板的等级/绑定不得泄漏进续跑路由。等级由活动快照的
+        // provider_model 承载（绑定不变 → 保留冻结值，换模型 → 省略），见 route 内核。
+        const frozenDsl = snap1 && snap1.workflow && snap1.workflow.dsl ? snap1.workflow.dsl : null
+        const routeDsl = (isResumeLike || probeResume) && frozenDsl ? frozenDsl : v.sanitized
 
         // #74 Preflight Probe：业务节点执行前对本次将使用的 active 快照去重探测。
         // 探针明确失败 → BLOCKED（可恢复，不改写 Workflow Outcome）；探针降级
@@ -3478,7 +3483,7 @@ return {
         let nodeRouteTokens
         try {
           nodeRouteTokens = await nodeProviderCore.issueRun(
-            wsIdentity, v.sanitized, modelOverridesForExec, ws, isolationProbe, homeDirs, niHostCall,
+            wsIdentity, routeDsl, modelOverridesForExec, ws, isolationProbe, homeDirs, niHostCall,
             nodeProviderCore.runArtifactBinding(runArtifactCwd(ws), logicalTaskId, args, logicalRec.evaluation_baseline),
           )
         } catch (e) {

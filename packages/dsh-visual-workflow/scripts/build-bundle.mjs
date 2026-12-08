@@ -219,18 +219,19 @@ function prepareClientDynamicSource(src) {
   return mapClientStylesInsert(minifyCssInStylesInsert(src), shrinkClientCssLiterals)
 }
 
-// dist 侧类名缩短：仅对压缩后 client 的 vwf-* 类名生效，源码与测试引用不受影响。
-// 模式与 assignClientVwfShortNames 相同：先长后短、跳过已存在短名，避免碰撞。
-function collectClientVwfClasses(css) {
+// dist 侧类名同步缩短：样式选择器与 DOM/查询字符串一起改名（同一映射），保证
+// 规则仍能匹配实际节点。仅作用于压缩后的 client 产物，源码与测试引用不受影响。
+function collectClientVwfClasses(minified) {
   const found = new Set()
-  const re = /\.vwf-[a-z0-9-]+/g
+  const re = /vwf-[a-z0-9-]+/g
   let m
-  while ((m = re.exec(css))) found.add(m[0].slice(1))
-  return [...found].sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0))
+  while ((m = re.exec(minified))) found.add(m[0])
+  // CSS 变量 --vwf-* 不是类名，必须排除（其缩短走 shortenClientVwfTokens 域）
+  return [...found].filter((t) => !minified.includes('--' + t)).sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0))
 }
 
-function shortenClientVwfClasses(css) {
-  const tokens = collectClientVwfClasses(css)
+function shortenClientVwfClasses(minified) {
+  const tokens = collectClientVwfClasses(minified)
   const alphabet = 'abcdefghijklmnopqrstuvwxyz'
   const pairs = []
   let n = 0
@@ -238,17 +239,23 @@ function shortenClientVwfClasses(css) {
     while (n < alphabet.length * alphabet.length) {
       const short = 'w' + alphabet[Math.floor(n / 26)] + alphabet[n % 26]
       n += 1
-      if (css.includes('.' + short) || new RegExp('\\b' + short + '\\b').test(css)) continue
+      // 短名不得作为独立标识符出现在产物中（防误伤其余文本）
+      if (new RegExp('\\b' + short + '\\b').test(minified)) continue
       pairs.push([token, short])
       break
     }
-    if (pairs.length < tokens.length && pairs[pairs.length - 1][0] !== token) { /* exhausted: keep remaining names */ }
   }
-  let out = css
+  let out = minified
   for (const [token, short] of pairs) {
-    out = out.split('.' + token).join('.' + short)
+    // 整词替换：vwf-xxx 后不接标识符字符时才算类名（不吃 vwf-xxx-y 的前缀）
+    out = out.replace(new RegExp(token + '(?![a-zA-Z0-9-])', 'g'), short)
   }
   if (pairs.length) console.log('client vwf classes shortened:', pairs.length, 'of', tokens.length)
+  // 断言：每个被缩短的类名在产物中不再出现，且对应短名存在
+  for (const [token, short] of pairs) {
+    if (new RegExp('\\b' + token + '(?![a-zA-Z0-9-])').test(out)) throw new Error('类名未同步：' + token)
+    if (!out.includes(short)) throw new Error('短名缺失：' + short)
+  }
   return out
 }
 
