@@ -3604,6 +3604,33 @@ test('FIX-224 扫描摘要以段末扫描记录呈现，序号与逐次记录可
   }
 })
 
+test('WFM-654 运行定位展开：如实展示同步异常标记与权威工作区生命周期', async () => {
+  const original = runState.logical['lr-a']
+  try {
+    runState.logical['lr-a'] = {
+      ...original,
+      workspace: {
+        ...original.workspace,
+        lifecycle: 'RUNNING',
+        sync_error: { code: 'WORKSPACE_LIFECYCLE_SYNC_FAILED', target: 'COMPLETED', error: 'registry write locked', at: 9900 },
+      },
+    }
+    await openRunsTab()
+    await openTask('T-A1')
+    const locator = Array.from(container.querySelectorAll('.vwf-card')).find((c) => (c.textContent || '').includes('运行定位'))
+    const expandBtn = Array.from(locator.querySelectorAll('button')).find((b) => b.textContent === '详细')
+    await clickEl(expandBtn)
+    const detail = locator.querySelector('[data-vwf-locator-detail]')
+    assert.ok(detail, '展开详细区域存在')
+    assert.match(detail.textContent, /工作区状态同步异常/, '工作区同步异常提示醒目可见')
+    assert.match(detail.textContent, /registry write locked/, '保留真实异常详情')
+    assert.match(detail.textContent, /RUNNING/, '保留真实权威/既有工作区生命周期而不伪造终态')
+    await backToList()
+  } finally {
+    runState.logical['lr-a'] = original
+  }
+})
+
 test('WFM-616 排序与归属：本实例53ms晚补关、多位数序号2/10、跨段顺序、隔离事实随所选尝试切换且缺result绝不借用node_result', async () => {
   const original = runState.logical['lr-a']
   const records = runState.records['lr-a']
