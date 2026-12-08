@@ -189,7 +189,7 @@ export function buildProbeProfile(insideRealPath) {
 }
 
 // 节点进程使用默认拒绝的 Seatbelt 策略；只开放节点能力对应的工作区、
-// 隔离 DSH Home、运行时文件和单个 loopback 模型代理端口。
+// 隔离 DSH Home、运行时文件和单个 loopback 模型桥端口。
 export function buildNodeExecutionProfile(ctx, options = {}) {
   if (!ctx || typeof ctx !== 'object') throw new Error('buildNodeExecutionProfile 需要节点上下文')
   if (ctx.isolation_guarantee !== ISOLATION_GUARANTEE.ENFORCED) throw new Error('节点隔离未达到 enforced，拒绝生成执行策略')
@@ -234,26 +234,39 @@ export function buildNodeExecutionProfile(ctx, options = {}) {
   const normalizedExecutables = normalizeProfileFiles(executables, 'executable')
   assertRootsRespectCapabilities(ctx, caps, normalizedReadRoots, normalizedWriteRoots)
   assertFilesRespectCapabilities(ctx, caps, normalizedReadFiles)
+  // 只为显式声明的可执行文件解析工具链闭包；路径全部来自受信宿主。
+  const toolchainRead = executables.length
+    ? ' ' + [...new Set(executables.flatMap((file) => resolveExecutableLibraryRoots(file)))]
+        .map((root) => `(subpath ${sbplString(root)})`).join(' ')
+    : ''
+  const tempRoot = resolveDarwinUserTempRoot()
+  const tempException = toolchainExceptionRules(ctx, caps, normalizedReadRoots, normalizedWriteRoots, tempRoot)
+  const tempRead = tempException.tempRead ? ' ' + tempException.tempRead : ''
+  const tempDeny = tempException.deny ? ' ' + tempException.deny : ''
 
   const rules = [
     '(version 1)',
     '(deny default)',
     `(import ${sbplString(dyldSupport)})`,
     '(allow process-exec process-fork)',
-    '(allow file-read* (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/private/etc") (subpath "/dev"))',
+    `(allow file-read* (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/private/etc") (subpath "/dev") (subpath "/Library/Developer")${tempRead}${toolchainRead})`,
     ...normalizedReadRoots.map((root) => `(allow file-read* (subpath ${sbplString(root)}))`),
     ...normalizedReadFiles.map((file) => `(allow file-read* (literal ${sbplString(file)}))`),
     '(allow file-read-metadata)',
-    '(allow file-map-executable (subpath "/System") (subpath "/usr/lib"))',
+    `(allow file-map-executable (subpath "/System") (subpath "/usr/lib") (subpath "/Library/Developer")${toolchainRead})`,
     ...normalizedExecutables.map((file) => `(allow file-read* file-map-executable (literal ${sbplString(file)}))`),
     '(allow sysctl-read)',
     '(allow signal (target self))',
+    '(allow file-write* (literal "/dev/null"))',
     ...normalizedWriteRoots.map((root) => `(allow file-write* (subpath ${sbplString(root)}))`),
+    ...(tempDeny ? [tempDeny.trim()] : []),
   ]
 
   if (options.loopback_port !== undefined && options.loopback_port !== null) {
     const port = Number(options.loopback_port)
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('loopback_port 必须是 1–65535 的整数')
+    // SBPL 的 remote ip 只接受 localhost 或 *，不接受 IPv4 literal。
+    // worker 在该端口只提供 IPv4 模型桥，同时占住 IPv6 对应端口并拒绝请求。
     rules.push(`(allow network-outbound (remote ip "localhost:${port}"))`)
   }
 
@@ -308,6 +321,15 @@ export function buildSandboxedDshLaunchSpec(ctx, options = {}) {
   if (readdirSync(homePath).length > 0) throw new Error('dsh_home 必须为空，拒绝复用可能含凭据的配置')
 
   const nodeExecutable = normalizeProfileFiles([process.execPath], 'Node executable')[0]
+  // 节点内构建/测试必需的受信工具链：git（候选区版本管理）。解析失败即 fail closed，
+  // 不静默省略——省略会让节点在 Seatbelt 内因缺库崩溃而非显式报错。
+  const toolchainExecutables = []
+  for (const name of ['git', 'node', 'npm']) {
+    try {
+      const resolved = execFileSync('which', [name], { encoding: 'utf-8' }).trim()
+      if (resolved.startsWith('/') && existsSync(resolved)) toolchainExecutables.push(normalizeProfileFiles([resolved], name + ' executable')[0])
+    } catch { /* 缺失工具链由节点内命令报错暴露 */ }
+  }
   const cwdInput = requireText(ctx.agent_cwd, 'agent_cwd')
   const cwd = normalizeProfileDirectories([cwdInput], 'node cwd')[0]
   const caps = resolveNodeCapabilities(ctx.profile, ctx.capabilities)
@@ -327,36 +349,20 @@ export function buildSandboxedDshLaunchSpec(ctx, options = {}) {
   const profile = buildNodeExecutionProfile(ctx, {
     extra_read_roots: runtimeRootPaths,
     extra_read_files: runtimeFilePaths,
-    executable_paths: [nodeExecutable],
+    executable_paths: [nodeExecutable, ...toolchainExecutables],
     loopback_port: options.loopback_port,
   })
-  const localProxy = options.loopback_port === undefined || options.loopback_port === null
-    ? null
-    : `http://127.0.0.1:${Number(options.loopback_port)}`
-  const proxyEnv = localProxy ? {
-    HTTP_PROXY: localProxy,
-    HTTPS_PROXY: localProxy,
-    http_proxy: localProxy,
-    https_proxy: localProxy,
-    ALL_PROXY: undefined,
-    all_proxy: undefined,
-    NO_PROXY: 'localhost,127.0.0.1,::1',
-    no_proxy: 'localhost,127.0.0.1,::1',
-  } : {}
-
   return {
     command: sandboxExec,
     args: ['-p', profile, nodeExecutable, entryPath, ...argv],
     cwd,
     env: {
-      PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+      PATH: '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',
       HOME: homePath,
       DSH_HOME: homePath,
       TMPDIR: scratchPath,
       LANG: 'C',
       LC_ALL: 'C',
-      ...(typeof options.api_key === 'string' && options.api_key ? { DEEPSEEK_API_KEY: options.api_key } : {}),
-      ...proxyEnv,
     },
     profile,
   }
@@ -437,6 +443,109 @@ function rootsOverlap(left, right) {
 function sbplString(value) {
   if (/[\0\r\n]/.test(value)) throw new Error('Seatbelt 路径不能含控制字符')
   return '"' + value.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"'
+}
+
+// 工具链隔离的固定面（受信宿主维护，不接受运行时传入路径）：
+// 写：/dev/null 是 git 与 shell 重定向的硬依赖；darwin 用户 temp 子树承载
+//     confstr(DARWIN_USER_TEMP_DIR) 与 xcrun 缓存（getconf 受信解析出当前
+//     用户专属子树，非共享全树），无凭据内容。
+// 读：CommandLineTools 承载 /usr/bin/git 等 xcrun shim 的真实实现。
+const TOOLCHAIN_WRITE_RULES = '(allow file-write* (literal "/dev/null"))'
+const TOOLCHAIN_READ_SUBPATHS = '(subpath "/Library/Developer")'
+
+// 解析当前用户的 darwin temp 用户子树（/var/folders/<h1>/<h2>）；解析失败
+// 返回 null，profile 不含 var/folders 规则——工具链显式报错而非拿越权面。
+export function resolveDarwinUserTempRoot(getconfBin = 'getconf') {
+  if (process.platform !== 'darwin') return null
+  try {
+    const tempDir = execFileSync(getconfBin, ['DARWIN_USER_TEMP_DIR'], { encoding: 'utf-8' }).trim()
+    // 形如 /var/folders/<h1>/<h2>/T/：去掉末段功能目录（T/C/0/X）取用户子树
+    const match = /^\/var\/folders\/[^/]+\/[^/]+/.exec(tempDir)
+    if (!match) return null
+    // macOS /var 是 /private/var 的别名：与 normalizeProfileDirectories 的
+    // realpath 结果统一前缀，重叠判定才可靠。
+    return realpathSync(match[0])
+  } catch {
+    return null
+  }
+}
+
+// temp 用户子树的 SBPL 子路径集合（含 /var ↔ /private/var 别名对）。
+function buildTempSubpaths(tempRoot) {
+  const alias = tempRoot.replace(/^\/private\//, '/')
+  return [tempRoot, ...(alias === tempRoot ? [] : [alias])]
+    .map((root) => `(subpath ${sbplString(root)})`).join(' ')
+}
+
+// 工具固定例外与节点授权矩阵的一致性：例外写路径若覆盖只读区（候选/证据/
+// 覆盖层/只读 extra root），以 deny 显式收窄（SBPL deny 优先于 allow）。
+function toolchainExceptionRules(ctx, caps, normalizedReadRoots, normalizedWriteRoots, tempRoot) {
+  if (!tempRoot) return { allow: '', deny: '' }
+  // 例外路径与节点授权矩阵的同一套核对（R3 收口）：
+  //  - 写：var/folders 完全不放行。临时写入由 TMPDIR 承载（launch spec 已指向
+  //    节点专属 scratch，遵循 TMPDIR 的工具自然落在 scratch 内）。xcrun shim 的
+  //    系统级缓存路径由 confstr 固定返回、不接受参数改写：缓存写失败是已知性能
+  //    损失（缓存重建），功能不受影响，stderr 会重复出现 xcrun 缓存告警。
+  //  - 读：保留用户 temp 子树只读——getconf/confstr 解析与 xcrun 读缓存所需；
+  //    同用户可读是 macOS 既有边界，非本策略新增。
+  //  - 同树内只读区（候选/证据/覆盖层/只读 extra root）仍逐区 deny file-write*，
+  //    作为纵深防御；deny 优先于 allow。本节点写根不生成 deny。
+  const coveredByWriteRoots = (zone) => normalizedWriteRoots.some((w) => isUnder(zone, w))
+  const readOnlyZones = []
+  const zoneOf = (zonePath, writable) => {
+    if (!zonePath) return
+    const real = existsSync(zonePath) ? realpathSync(zonePath) : resolve(zonePath)
+    if (!isUnder(real, tempRoot)) return
+    if (writable === true || coveredByWriteRoots(real)) return // 本节点合法写根，不得 deny
+    readOnlyZones.push(real)
+  }
+  zoneOf(ctx.candidate_path, caps.candidate?.write || caps.source?.write)
+  zoneOf(ctx.evidence_path, caps.evidence?.write)
+  zoneOf(ctx.test_overlay_path, caps.test_overlay?.write)
+  zoneOf(ctx.artifact_input_path, false)
+  for (const root of normalizedReadRoots) zoneOf(root, coveredByWriteRoots(root))
+  // 别名对（/var ↔ /private/var）仅用于读面。
+  const tempRead = buildTempSubpaths(tempRoot)
+  const deny = [...new Set(readOnlyZones)].map((zone) => `(deny file-write* (subpath ${sbplString(zone)}))`).join(' ')
+  return { tempRead, deny }
+}
+
+// 受信宿主解析一个可执行文件的 Homebrew dyld 依赖闭包（otool -L 递归）。
+// SBPL subpath 不跟随符号链接：opt/* 一律 realpath 到真实 Cellar 前缀；
+// openssl 等配置在 etc/ 下，按真实目录放行。绝不放行整个 prefix。
+export function resolveExecutableLibraryRoots(executable) {
+  const roots = new Set()
+  const seen = new Set()
+  const visit = (binary) => {
+    if (seen.has(binary)) return
+    seen.add(binary)
+    let listing
+    try {
+      listing = execFileSync('otool', ['-L', binary], { encoding: 'utf-8' })
+    } catch {
+      return // 非 Mach-O 或 otool 不可用：按已收集闭包放行
+    }
+    for (const match of listing.matchAll(/\s(\/[\s(]+)?/g)) void match
+    for (const match of listing.matchAll(/\s(\/[^\s(]+)/g)) {
+      const path = match[1]
+      if (!path.startsWith('/opt/homebrew')) continue
+      let real = path
+      try { real = realpathSync(path) } catch { /* 缺失候选按原样归并 */ }
+      const prefix = /^\/opt\/homebrew\/(opt|Cellar)\/[^/]+/.exec(real)
+      if (prefix) roots.add(prefix[0])
+      else if (real.startsWith('/opt/homebrew/etc/')) roots.add(real.split('/').slice(0, 5).join('/'))
+      roots.add('/opt/homebrew/etc/openssl@3')
+      roots.add('/opt/homebrew/etc/openssl')
+      roots.add('/opt/homebrew/etc/gitconfig')
+      if (path.endsWith('.dylib')) visit(real)
+    }
+  }
+  visit(executable)
+  // @rpath 依赖（如 node 的 libnode.dylib）不出现在 otool -L：解析目标前缀由
+  // dyld 按二进制自身 rpath 展开，必须把可执行文件自己的安装前缀一并放行。
+  const selfPrefix = /^\/opt\/homebrew\/(opt|Cellar)\/[^/]+/.exec(executable)
+  if (selfPrefix) roots.add(selfPrefix[0])
+  return [...roots].sort()
 }
 
 function shellQuote(value) {

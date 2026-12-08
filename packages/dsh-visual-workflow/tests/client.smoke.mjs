@@ -455,7 +455,7 @@ function makeRuntime() {
       case 'vwf.workflows.list':
         return state.wfList || [{ id: 'wf1', name: '测试流', description: 'seed', builtin: false, dsl: JSON.parse(JSON.stringify(SEED_DSL)) }]
       case 'vwf.models':
-        return { providers: [{ id: 'deepseek-official', models: ['deepseek-v4-pro', 'deepseek-v4-flash'] }] }
+        return state.modelCatalog || { providers: [{ id: 'deepseek-official', models: ['deepseek-v4-pro', 'deepseek-v4-flash'] }] }
       case 'vwf.roles':
         // FEAT-86：读取失败必须与「没有角色」区分（规格 §11 边界）
         if (state.failRoles) return { ok: false, errors: [{ at: '$', message: '角色服务不可用' }] }
@@ -1946,6 +1946,21 @@ test('粘贴蓝图 JSON：模型投影、唯一入口徽标、主链自上而下
   assert.ok(values.includes('k3'), '节点 model 从 bindings.models 投影：' + JSON.stringify(values))
 })
 
+test('机械节点的 JSON 导入保留标记，不从旧绑定投影模型', () => {
+  for (const name of [{ displayName: '蓝图' }, { name: 'VWF DSL' }]) {
+    const blueprint = {
+      ...name, id: 'qualification', entry: 'preflight',
+      nodes: [{ id: 'preflight', mechanical: 'construction-preflight' }, { id: 'dev' }],
+      edges: [{ from: 'preflight', to: 'dev', on: 'success' }],
+      bindings: { models: { preflight: { provider: 'legacy', model: 'old' }, dev: { provider: 'p', model: 'm' } } },
+    }
+    const dsl = plugin.ingestEditorJson(blueprint)
+    assert.equal(dsl.nodes[0].mechanical, 'construction-preflight')
+    assert.equal(dsl.nodes[0].model, undefined)
+    assert.deepEqual(dsl.nodes[1].model, { provider: 'p', model: 'm' })
+  }
+})
+
 test('一键检测结果条：整体结论 + 一级节点 + 同列二级节点三级呈现（无 ## / ### 标记）', async () => {
   const blueprint = {
     id: 'probe-report',
@@ -2658,6 +2673,69 @@ test('FEAT-85 详情：BLOCKED 恢复卡（原因 / 服务商·模型前后值 /
     return title && (title.textContent || '').trim() === '历史版本'
   })
   assert.ok(snaps && snaps.textContent.includes('第 1 版'), '历史版本表可查')
+})
+
+test('建设资格受阻仅引导修资格或新建，不展示模型恢复控件', async () => {
+  const run = runState.logical['lr-c']
+  const saved = { lifecycle: run.lifecycle, segments: run.segments }
+  try {
+    await mountPage(root, container)
+    run.segments = []
+    for (const code of ['PREFLIGHT_BLOCKED', 'PREFLIGHT_GATE_FAILED', 'LEGACY_MECHANICAL_SNAPSHOT']) {
+      run.lifecycle = { state: 'BLOCKED', reason: { code, message: '宿主资格原因' } }
+      await openRunsTab()
+      await openTask('T-C2')
+      const card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
+      assert.ok(card)
+      assert.ok(card.textContent.includes(code))
+      assert.ok(card.textContent.includes('宿主资格原因'))
+      assert.match(card.textContent, code === 'LEGACY_MECHANICAL_SNAPSHOT' ? /当前模板新建/ : /修正 Multica 任务、依赖或权限/)
+      assert.equal(card.querySelector('select'), null)
+      assert.ok(!card.textContent.includes('恢复并继续'))
+    }
+  } finally {
+    Object.assign(run, saved)
+    await closeWorkspace()
+  }
+})
+
+test('模型探针受阻时保留 ACP 的历史绑定，只提交隔离模型且过滤机械节点', async () => {
+  const run = runState.logical['lr-c']
+  const before = { lifecycle: run.lifecycle, snapshots: run.snapshots }
+  const legacy = { provider: 'antigravity-acp', model: 'old-model' }
+  state.modelCatalog = {
+    providers: [{ id: 'workbuddy', models: ['eligible-model'] }],
+    unavailable: [{ id: legacy.provider, status: 'isolation_unsupported', code: 'EXTERNAL_AGENT_ISOLATION_REQUIRED', message: '当前 ACP 不支持隔离节点' }],
+  }
+  run.lifecycle = { state: 'BLOCKED', reason: { code: 'PROBE_FAILED' } }
+  const snapshot = structuredClone(run.snapshots[0])
+  snapshot.workflow.dsl.nodes.push({ id: 'preflight', mechanical: 'construction-preflight' })
+  snapshot.provider_model = { dev: legacy, preflight: legacy }
+  run.snapshots = [snapshot]
+  try {
+    await mountPage(root, container)
+    await openRunsTab()
+    await openTask('T-C2')
+    const card = Array.from(container.querySelectorAll('.vwf-card')).find(c => c.textContent.includes('阻塞原因'))
+    assert.ok(card.textContent.includes('当前 ACP 不支持隔离节点'))
+    assert.equal(card.querySelectorAll('tbody tr').length, 1)
+    const [provider, model] = card.querySelectorAll('select')
+    assert.equal(provider.value, legacy.provider)
+    assert.ok(provider.selectedOptions[0].disabled)
+    assert.equal(model.value, legacy.model)
+    const submit = Array.from(card.querySelectorAll('button')).find(b => b.textContent.includes('恢复并继续'))
+    await selectValue(provider, 'workbuddy')
+    assert.ok(submit.disabled, '换供应商后需要显式换选模型')
+    await selectValue(model, 'eligible-model')
+    assert.ok(!submit.disabled)
+    await clickEl(submit)
+    assert.deepEqual(runState.controlCalls.at(-1).model_overrides, { dev: { provider: 'workbuddy', model: 'eligible-model' } })
+  } finally {
+    await closeWorkspace()
+    Object.assign(run, before)
+    delete state.modelCatalog
+    runState.controlCalls.length = 0
+  }
 })
 
 test('WFM-67 恢复卡：模型草稿随请求提交，宿主 errors 信封如实显示且可重试', async () => {
