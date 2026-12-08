@@ -184,10 +184,15 @@ function create({ readPolicy, findSubagent, probeWorker }) {
           ? finish('available', 'OK', '')
           : finish('provider_error', 'EMPTY_RESPONSE', '隔离模型探针未收到有效输出。')
       }
-      const c = classifyProbeFailure({ code: result.code, message: result.diagnostic || '隔离模型探针未完成', failure: result.failure })
+      // worker 把失败形状平铺在结果顶层（{code,status}），failure 仅嵌套载体；
+      // 双读保证 403/402 等上游状态参与分类（B：403 → permission_denied）。
+      const failure = { ...(result.failure || {}), ...(Number.isSafeInteger(result.status) ? { status: result.status } : {}) }
+      const c = classifyProbeFailure({ code: result.code, message: result.diagnostic || '隔离模型探针未完成', failure })
       return finish(c.status, c.code, c.message)
     } catch (e) {
-      if (!e?.code) return finish('isolation_unavailable', 'MODEL_BRIDGE_UNAVAILABLE', sanitizeProbeMessage(errMsg(e)))
+      // worker 启动失败（缺控制管道/路径无效等）抛的是无 code 普通 Error：
+      // 归一为隔离面结论，绝不让探针本身以 ReferenceError 崩掉整轮探测。
+      if (!e?.code) return finish('isolation_unavailable', 'MODEL_BRIDGE_UNAVAILABLE', sanitizeProbeMessage(String(e?.message || e)))
       const c = classifyProbeFailure(e)
       return finish(c.status, c.code, c.message)
     }

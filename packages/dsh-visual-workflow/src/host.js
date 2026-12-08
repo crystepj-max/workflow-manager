@@ -171,7 +171,7 @@ return {
         return { ok: false, detail: 'construction-preflight-gate 输出解析失败：' + errMsg(e) }
       }
     }
-    async function prepareConstructionQualification(rec, args, dsl) {
+    async function prepareConstructionQualification(rec, args, dsl, baseBranch) {
       const qualifying = (dsl.nodes || []).find(node => node.id === 'preflight' && node.mechanical === 'construction-preflight')
       if (!qualifying && dsl.id !== 'wf-construction-full-feature') return null
       const old = rec.construction_preflight
@@ -202,7 +202,7 @@ return {
           return { result: old.result }
         }
         const gateRun = await runConstructionPreflightHost({
-          repo: cwd, baseBranch: args.baseBranch || frozenConfig.baseBranch || null,
+          repo: cwd, baseBranch,
           multicaTaskId: args.multicaTaskId || frozenConfig.multicaTaskId,
           multicaProfile: args.multicaProfile || frozenConfig.multicaProfile,
           multicaWorkspaceId: args.multicaWorkspaceId || frozenConfig.multicaWorkspaceId,
@@ -3239,7 +3239,11 @@ return {
         const modelOverridesForExec = (isResumeLike || probeResume) ? deepCloneData(activeSnap ? activeSnap.provider_model : null) : undefined
 
         // LOC-038：先核实建设资格、固定报告，再发送任何模型请求或分配 workspace。
-        const qualification = await prepareConstructionQualification(logicalRec, args, v.sanitized)
+        // base 解析一次、全链统一（资格门 / workspace 分配 / 脚本参数 / 机械续跑绑定）：
+        // 显式参数 > Rev1 冻结配置 > 公开约定缺省 main。续跑沿用冻结分支时三处不再漂移。
+        const frozenRunBase = activeSnapshot(logicalRec)?.revision === 1 ? logicalRec.snapshots[0].config?.baseBranch : (logicalRec.snapshots.find(s => s.revision === 1)?.config?.baseBranch ?? null)
+        const effectiveBase = String(args.baseBranch || frozenRunBase || 'main')
+        const qualification = await prepareConstructionQualification(logicalRec, args, v.sanitized, effectiveBase)
         if (qualification?.blocked) return JSON.stringify(qualification, null, 2)
         if (qualification?.result && !logicalRec.segments.length) {
           delete args.entry
@@ -3265,7 +3269,7 @@ return {
         // Codex R2 ③：派生运行按自身 logical_run_id 分配 workspace——沿用原 taskId 会让
         // #93 注册表把前任（仍注册）的 workspace 复用给派生运行，或在清理后把溯源记到
         // 旧身份下。markWorkspaceLifecycle/refreshWorkspaceContext 同步用该 ID。
-        const prepared = await prepareRunWorkspace({ taskId: wsIdentity, templateId: args.templateId || v.sanitized.id, baseBranch: args.baseBranch || 'main', declaredWorkspace: v.sanitized.workspace, resourceKind: args.resource_kind })
+        const prepared = await prepareRunWorkspace({ taskId: wsIdentity, templateId: args.templateId || v.sanitized.id, baseBranch: effectiveBase, declaredWorkspace: v.sanitized.workspace, resourceKind: args.resource_kind })
         if (!prepared.ok) {
           // Codex R2 ⑥：分配失败不得留下 READY 悬挂记录（否则下次重试被误判为崩溃残留）
           logicalSetState(logicalRec, 'FAILED', logicalReason('WORKSPACE_ALLOCATE_FAILED', String(prepared.error || '')))
@@ -3344,7 +3348,7 @@ return {
         }
 
         const scriptArgs = Object.assign({
-          taskId: args.taskId, logical_run_id: logicalRec.logical_run_id, runDir: args.runDir, roleDir: args.roleDir || c.roleDir, baseBranch: args.baseBranch,
+          taskId: args.taskId, logical_run_id: logicalRec.logical_run_id, runDir: args.runDir, roleDir: args.roleDir || c.roleDir, baseBranch: effectiveBase,
           issueRef: args.issueRef, issueTitle: args.issueTitle, issueBody: args.issueBody, issueComments: args.issueComments,
           issuePath: args.issuePath, specPath: args.specPath, repo_path: CODE_ROOT || projectRoot(),
           run_baseline: args.run_baseline || args.runBaseline, env_store: args.env_store || args.envStore,

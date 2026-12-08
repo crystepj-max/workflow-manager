@@ -239,22 +239,28 @@ export function buildNodeExecutionProfile(ctx, options = {}) {
     ? ' ' + [...new Set(executables.flatMap((file) => resolveExecutableLibraryRoots(file)))]
         .map((root) => `(subpath ${sbplString(root)})`).join(' ')
     : ''
+  const tempRoot = resolveDarwinUserTempRoot()
+  const tempException = toolchainExceptionRules(ctx, caps, normalizedReadRoots, normalizedWriteRoots, tempRoot)
+  const tempRead = tempException.allow || tempException.deny ? ' ' + buildTempSubpaths(tempRoot) : ''
+  const tempDeny = tempException.deny ? ' ' + tempException.deny : ''
 
   const rules = [
     '(version 1)',
     '(deny default)',
     `(import ${sbplString(dyldSupport)})`,
     '(allow process-exec process-fork)',
-    `(allow file-read* (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/private/etc") (subpath "/dev") (subpath "/Library/Developer") (subpath "/private/var/folders")${toolchainRead})`,
+    `(allow file-read* (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/private/etc") (subpath "/dev") (subpath "/Library/Developer")${tempRead}${toolchainRead})`,
     ...normalizedReadRoots.map((root) => `(allow file-read* (subpath ${sbplString(root)}))`),
     ...normalizedReadFiles.map((file) => `(allow file-read* (literal ${sbplString(file)}))`),
     '(allow file-read-metadata)',
-    `(allow file-map-executable (subpath "/System") (subpath "/usr/lib") (subpath "/Library/Developer") (subpath "/private/var/folders")${toolchainRead})`,
+    `(allow file-map-executable (subpath "/System") (subpath "/usr/lib") (subpath "/Library/Developer")${tempRead}${toolchainRead})`,
     ...normalizedExecutables.map((file) => `(allow file-read* file-map-executable (literal ${sbplString(file)}))`),
     '(allow sysctl-read)',
     '(allow signal (target self))',
-    '(allow file-write* (literal "/dev/null") (subpath "/private/var/folders"))',
+    '(allow file-write* (literal "/dev/null"))',
+    ...(tempException.allow ? [`(allow file-write* (subpath ${sbplString(tempRoot)}))`] : []),
     ...normalizedWriteRoots.map((root) => `(allow file-write* (subpath ${sbplString(root)}))`),
+    ...(tempDeny ? [tempDeny.trim()] : []),
   ]
 
   if (options.loopback_port !== undefined && options.loopback_port !== null) {
@@ -441,11 +447,60 @@ function sbplString(value) {
 }
 
 // 工具链隔离的固定面（受信宿主维护，不接受运行时传入路径）：
-// 写：/dev/null 是 git 与 shell 重定向的硬依赖；/private/var/folders 承载
-//     confstr(DARWIN_USER_TEMP_DIR) 与 xcrun 缓存，无凭据内容。
+// 写：/dev/null 是 git 与 shell 重定向的硬依赖；darwin 用户 temp 子树承载
+//     confstr(DARWIN_USER_TEMP_DIR) 与 xcrun 缓存（getconf 受信解析出当前
+//     用户专属子树，非共享全树），无凭据内容。
 // 读：CommandLineTools 承载 /usr/bin/git 等 xcrun shim 的真实实现。
-const TOOLCHAIN_WRITE_RULES = '(allow file-write* (literal "/dev/null") (subpath "/private/var/folders"))'
-const TOOLCHAIN_READ_SUBPATHS = '(subpath "/Library/Developer") (subpath "/private/var/folders")'
+const TOOLCHAIN_WRITE_RULES = '(allow file-write* (literal "/dev/null"))'
+const TOOLCHAIN_READ_SUBPATHS = '(subpath "/Library/Developer")'
+
+// 解析当前用户的 darwin temp 用户子树（/var/folders/<h1>/<h2>）；解析失败
+// 返回 null，profile 不含 var/folders 规则——工具链显式报错而非拿越权面。
+export function resolveDarwinUserTempRoot(getconfBin = 'getconf') {
+  if (process.platform !== 'darwin') return null
+  try {
+    const tempDir = execFileSync(getconfBin, ['DARWIN_USER_TEMP_DIR'], { encoding: 'utf-8' }).trim()
+    // 形如 /var/folders/<h1>/<h2>/T/：去掉末段功能目录（T/C/0/X）取用户子树
+    const match = /^\/var\/folders\/[^/]+\/[^/]+/.exec(tempDir)
+    if (!match) return null
+    // macOS /var 是 /private/var 的别名：与 normalizeProfileDirectories 的
+    // realpath 结果统一前缀，重叠判定才可靠。
+    return realpathSync(match[0])
+  } catch {
+    return null
+  }
+}
+
+// temp 用户子树的 SBPL 子路径集合（含 /var ↔ /private/var 别名对）。
+function buildTempSubpaths(tempRoot) {
+  const alias = tempRoot.replace(/^\/private\//, '/')
+  return [tempRoot, ...(alias === tempRoot ? [] : [alias])]
+    .map((root) => `(subpath ${sbplString(root)})`).join(' ')
+}
+
+// 工具固定例外与节点授权矩阵的一致性：例外写路径若覆盖只读区（候选/证据/
+// 覆盖层/只读 extra root），以 deny 显式收窄（SBPL deny 优先于 allow）。
+function toolchainExceptionRules(ctx, caps, normalizedReadRoots, normalizedWriteRoots, tempRoot) {
+  if (!tempRoot) return { allow: '', deny: '' }
+  const readOnlyZones = []
+  const zoneOf = (zonePath, writable) => {
+    if (!zonePath) return
+    const real = existsSync(zonePath) ? realpathSync(zonePath) : resolve(zonePath)
+    if (isUnder(real, tempRoot) && writable !== true) readOnlyZones.push(real)
+  }
+  zoneOf(ctx.candidate_path, caps.candidate?.write || caps.source?.write)
+  zoneOf(ctx.evidence_path, caps.evidence?.write)
+  zoneOf(ctx.test_overlay_path, caps.test_overlay?.write)
+  zoneOf(ctx.artifact_input_path, false)
+  for (const root of normalizedReadRoots) if (isUnder(root, tempRoot)) readOnlyZones.push(root)
+  // macOS 上 /var 是 /private/var 的别名：getconf 返回 /var 形态，动态根已
+  // realpath 成 /private 形态——两个前缀指向同一目录，须一并放行/收窄。
+  const tempRules = buildTempSubpaths(tempRoot)
+  // 即使写区覆盖了 temp 子树（covered），同树内的只读区仍需 deny 收窄——
+  // allow 的 subpath 会连带放行整个子树，deny 优先保证只读区不可写。
+  const deny = [...new Set(readOnlyZones)].map((zone) => `(deny file-write* (subpath ${sbplString(zone)}))`).join(' ')
+  return { allow: tempRules, deny }
+}
 
 // 受信宿主解析一个可执行文件的 Homebrew dyld 依赖闭包（otool -L 递归）。
 // SBPL subpath 不跟随符号链接：opt/* 一律 realpath 到真实 Cellar 前缀；

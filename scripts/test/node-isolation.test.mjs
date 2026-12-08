@@ -11,7 +11,7 @@ import {
   ISOLATION_GUARANTEE, NODE_ROLE_CAPABILITIES,
   probeIsolationCapability, buildProbeProfile, resolveNodeCapabilities, prepareNodeContext,
   writeInZone, publishProbe, runPrivilegeProbes,
-  verifyCandidateUnchanged, canIssueIndependentProof,
+  verifyCandidateUnchanged, canIssueIndependentProof, resolveDarwinUserTempRoot, buildNodeExecutionProfile,
 } from '../node-isolation.mjs'
 import { WORKSPACE_MODE, createRegistry, allocateWorkspace } from '../workspace-isolation.mjs'
 
@@ -609,4 +609,37 @@ test('node-isolation-host：为已准备节点 context 生成默认拒绝策略'
   assert.match(result.profile, /dyld-support\.sb/)
   assert.match(result.profile, new RegExp(context.evidence_path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
   assert.match(result.profile, /localhost:61383/)
+})
+
+// 审查 R1 A1 回归：工具链 temp 例外收窄到用户子树，同树只读区以 deny 显式保护。
+test('A1 工具链 temp 例外：用户子树别名放行，同树只读区 deny 收窄', () => {
+  const tempRoot = resolveDarwinUserTempRoot()
+  assert.match(tempRoot, /^\/private\/var\/folders\/[^/]+\/[^/]+$/, 'temp 根须为用户专属二级子树')
+  const root = mkdtempSync(join(tmpdir(), 'ni-a1-'))
+  cleanups.push(() => { try { rmSync(root, { recursive: true, force: true }) } catch { /* ignore */ } })
+  const source = join(root, 'source')
+  mkdirSync(source)
+  const readOnlyInTemp = join(root, 'outside-ro')
+  mkdirSync(readOnlyInTemp)
+  // profile 内路径统一 realpath（/private 前缀），断言按同一形态
+  const readOnlyInTempReal = realpathSync(readOnlyInTemp)
+  const ctx = prepareNodeContext(
+    { workspace_path: root, source_path: source, resources: {} },
+    { node_id: 'review', profile: 'review', isolation_guarantee: ISOLATION_GUARANTEE.ENFORCED },
+  )
+  const profile = buildNodeExecutionProfile(ctx, {
+    executable_paths: [process.execPath],
+    extra_read_roots: [readOnlyInTemp],
+  })
+  // 不再放行共享全树
+  assert.doesNotMatch(profile, /\(subpath "\/private\/var\/folders"\)/, '不得放行 var/folders 全树')
+  assert.doesNotMatch(profile, /\(subpath "\/var\/folders"\)/, '不得放行 /var/folders 全树')
+  // 用户子树别名对都在（读写与 map）
+  const alias = tempRoot.replace(/^\/private\//, '/')
+  const expected = (profile.match(new RegExp(tempRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g')) || []).length
+  assert.ok(expected >= 3, '读面/map 面/写面均应携带用户子树')
+  assert.match(profile, new RegExp(alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), 'getconf 的 /var 形态别名需一并放行')
+  // 同树只读 extra root 必须有显式 deny 写收窄
+  assert.match(profile, new RegExp('\\(deny file-write\\* \\(subpath "' + readOnlyInTempReal.replace(/[.*+?^${}()|[\]\\]/g, '\\  // 同树只读 extra root 必须有显式 deny 写收窄') + '"\\)\\)'), '同树只读区必须 deny 写')
+  assert.match(profile, new RegExp('\\(deny file-write\\* \\(subpath "' + readOnlyInTempReal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '"\\)\\)'), '同树只读区必须 deny 写')
 })
