@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import { loadHost } from './helpers/load-host.mjs'
-import { REPO, DSH_HOME, USER_DIR, SKILL_ROOT, makeFs, makeIsolatedSubprocess, sandboxPolicy } from './helpers/fake-services.mjs'
+import { REPO, DSH_HOME, USER_DIR, SKILL_ROOT, asModelOnlyLlm, makeFs, makeIsolatedSubprocess, sandboxPolicy } from './helpers/fake-services.mjs'
 
 const require = createRequire(new URL('../package.json', import.meta.url))
 const { AgentRegistry } = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-agent')))
@@ -34,7 +34,7 @@ async function env(t, { seed = {} } = {}) {
   const fs = makeFs({ [USER_DIR + '/ui-resume-spec.json']: JSON.stringify(BLUEPRINT), [SKILL_ROOT + '/ui-resume-spec/script.mjs']: '//FROZEN-UI-SCRIPT', ...seed })
   const streamModels = []
   let failModel = ''
-  const llm = { listProviders: () => [{ id: 'p' }], listModels: () => [{ id: 'm1' }, { id: 'm2' }], stream(opts) { streamModels.push(opts.model); return (async function* () { if (opts.model === failModel) yield { type: 'finish', reason: { kind: 'error', failure: { code: 'MODEL_NOT_FOUND', message: 'model unavailable' } } }; else { yield { type: 'text-delta', index: 0, text: 'ok' }; yield { type: 'finish', reason: { kind: 'stop' } } } })() } }
+  const llm = asModelOnlyLlm({ listProviders: () => [{ id: 'p' }], listModels: () => [{ id: 'm1' }, { id: 'm2' }], stream(opts) { streamModels.push(opts.model); return (async function* () { if (opts.model === failModel) yield { type: 'finish', reason: { kind: 'error', failure: { code: 'MODEL_NOT_FOUND', message: 'model unavailable' } } }; else { yield { type: 'text-delta', index: 0, text: 'ok' }; yield { type: 'finish', reason: { kind: 'stop' } } } })() } })
   const sub = makeIsolatedSubprocess({ fs, compileScript: '//FROZEN-UI-SCRIPT' })
   let holdContext = false
   const heldContexts = []
@@ -168,7 +168,7 @@ test('WFM-67 旧记录缺会话归属：不猜测、无修订、不派生；仅�
 test('WFM-67 UI 决定续跑探针失败：不消费决定，改模型恢复保留真实选择和理由', async t => {
   const h = await env(t); await h.start(); h.setFail('m1')
   const failed = await h.call({ action: 'decision', decision_id: 'd1', user_choice: 'USER_ACCEPTED', reason: '接受当前成果' })
-  assert.equal(failed.ok, false); assert.match(failed.errors[0].message, /model unavailable/); await drain()
+  assert.equal(failed.ok, false); assert.match(failed.errors[0].message, /MODEL_NOT_FOUND/); await drain()
   assert.equal(h.read().lifecycle.state, 'BLOCKED'); assert.equal(h.read().segments.length, 1); assert.equal(h.engine.starts.length, 1)
   h.setFail('')
   const result = await h.call({ action: 'recover', model_overrides: { $default: { provider: 'p', model: 'm2' } } })

@@ -7,10 +7,11 @@ const foreground = new Map()
 const fail = message => ({ ok: false, errors: [{ at: '$', message }] })
 const object = value => value && typeof value === 'object' && !Array.isArray(value)
 const MODEL_REQUIRED_CODES = new Set(['PROBE_FAILED', 'MODEL_UNAVAILABLE'])
-const UNSTARTED_BLOCKED_CODES = new Set(['PROBE_FAILED', 'PREFLIGHT_BLOCKED', 'PREFLIGHT_GATE_FAILED'])
+const UNSTARTED_BLOCKED_CODES = new Set(['PROBE_FAILED', 'PREFLIGHT_BLOCKED', 'PREFLIGHT_GATE_FAILED', 'LEGACY_MECHANICAL_SNAPSHOT'])
 const UNRESUMABLE_CODES = {
   NEEDS_REDEFINE: 'NEEDS_REDEFINE：须重定义基线，不能从原运行恢复。',
   EVALUATION_BASELINE_RESUME_LOST: '评价基线已冻结，但缺少可核验的恢复入口，请在原会话确认后恢复。',
+  LEGACY_MECHANICAL_SNAPSHOT: '冻结定义缺少机械资格节点，请用当前建设模板另起运行。',
 }
 const messageOf = value => {
   if (typeof value === 'string') return value
@@ -255,7 +256,7 @@ function execute(run, args, ui) {
 
 function config(args, parent, roleDir) {
   const value = { roleDir: args.roleDir || roleDir, execution_session_id: parent.session && parent.session.id }
-  for (const key of ['runDir', 'baseBranch', 'issueRef', 'issueTitle', 'issueBody', 'issueComments', 'requirement', 'resource_kind', 'issuePath', 'specPath', 'technical_budget', 'retry_policy_overrides', 'run_baseline', 'env_store']) if (args[key] !== undefined && args[key] !== null && args[key] !== '') value[key] = args[key]
+  for (const key of ['runDir', 'baseBranch', 'issueRef', 'issueTitle', 'issueBody', 'issueComments', 'requirement', 'resource_kind', 'issuePath', 'specPath', 'technical_budget', 'retry_policy_overrides', 'run_baseline', 'env_store', 'multicaTaskId', 'multicaProfile', 'multicaWorkspaceId']) if (args[key] !== undefined && args[key] !== null && args[key] !== '') value[key] = args[key]
   for (const [key, alias] of [['run_baseline', 'runBaseline'], ['env_store', 'envStore']]) if (args[key] || args[alias]) value[key] = args[key] || args[alias]
   return JSON.parse(JSON.stringify(value))
 }

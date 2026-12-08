@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 
 import { loadHost } from './helpers/load-host.mjs'
-import { REPO, DSH_HOME, makeFs, makeIsolatedSubprocess, sandboxPolicy, USER_DIR, SKILL_ROOT } from './helpers/fake-services.mjs'
+import { REPO, DSH_HOME, asModelOnlyLlm, makeFs, makeIsolatedSubprocess, sandboxPolicy, USER_DIR, SKILL_ROOT } from './helpers/fake-services.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const LOGICAL_DIR = DSH_HOME + '/visual-workflow/logical-runs'
@@ -47,7 +47,7 @@ async function until(fn, label, ms = 4000) {
 
 function makeLlm({ providers = ['p1', 'p2'], models = { p1: ['m1'], p2: ['m2'] }, fail = {}, noStream = false, emptyStop = false, closeEarly = false, internalError = false, modelsThrow = false } = {}) {
   const streams = []
-  const llm = {
+  const llm = asModelOnlyLlm({
     listProviders() { return providers.map((id) => ({ id: id, name: id })) },
     async listModels(id) {
       if (modelsThrow) throw new Error('catalog unavailable')
@@ -90,7 +90,7 @@ function makeLlm({ providers = ['p1', 'p2'], models = { p1: ['m1'], p2: ['m2'] }
       })()
     },
     _streams: streams,
-  }
+  })
   return llm
 }
 
@@ -167,7 +167,7 @@ test('vwf.probe：全可用 + 同绑定去重（两节点只探一次）', async
   assert.equal(r.results[0].status, 'available')
   assert.deepEqual(r.results[0].nodes.sort(), ['a', 'b'], '受影响节点回填')
   assert.equal(llm._streams.length, 1)
-  assert.equal(llm._streams[0].maxTokens, 1, '最小真实调用')
+  assert.equal(llm._streams[0].maxTokens, 16, '受限探针额度')
   assert.equal(llm._streams[0].messages.length, 1)
   // 请求形态契约（UAT-02）：content 必须是内容块数组，不能是裸字符串——宿主
   // LlmRuntime 会对 content 做投影，字符串会 TypeError 并被归一化为终态失败。
@@ -336,17 +336,15 @@ test('wf_run BLOCKED 恢复缺 model_overrides：提示且不启动', async () =
   assert.equal(rec.snapshots.length, 1, '未产生新 Revision')
 })
 
-test('wf_run：探针降级（llm 无生成流能力）不阻断启动', async () => {
+test('wf_run：llm 无生成流能力时隔离探针阻断启动', async () => {
   const llm = makeLlm({ noStream: true })
   const eng = makeEngine()
-  const { events, definedTools } = engineEnv(eng, { extra: { llm } })
+  const { definedTools } = engineEnv(eng, { extra: { llm } })
   const wfRun = definedTools.find((t) => t.name === 'wf_run')
-  const p = wfRun.execute({ templateId: 'preflight-spec', taskId: 'issue-dg' })
-  await until(() => eng.starts.length >= 1, '降级不阻断启动')
-  events.get('workflow/start')({ id: 'run-1', meta: { name: '探针规格图' } })
-  eng.end('run-1', 'completed', { status: 'DONE', results: { explore: { verdict: 'PASS' }, closeout: { result: 'ok' } } })
-  events.get('workflow/end')({ id: 'run-1' }, { stopReason: 'completed' })
-  await p
+  const out = JSON.parse(await wfRun.execute({ templateId: 'preflight-spec', taskId: 'issue-dg' }))
+  assert.equal(out.blocked, true)
+  assert.equal(out.stage, 'preflight_probe')
+  assert.equal(eng.starts.length, 0)
 })
 
 test('wf_run 新启全可用：探针通过后正常启动', async () => {
@@ -389,16 +387,13 @@ test('wf_run 恢复后再失败：新 Revision 保留 + 再次 BLOCKED + 引擎�
   assert.equal(rec.snapshots[1].active, true)
 })
 
-test('wf_run 无 llm 服务：跳过探针不阻断启动', async () => {
+test('wf_run 无 llm 服务：隔离节点不绕过模型准入', async () => {
   const eng = makeEngine()
-  const { events, definedTools } = engineEnv(eng)
+  const { definedTools } = engineEnv(eng, { extra: { llm: undefined } })
   const wfRun = definedTools.find((t) => t.name === 'wf_run')
-  const p = wfRun.execute({ templateId: 'preflight-spec', taskId: 'issue-nl' })
-  await until(() => eng.starts.length >= 1, '无 llm 服务不阻断启动')
-  events.get('workflow/start')({ id: 'run-1', meta: { name: '探针规格图' } })
-  eng.end('run-1', 'completed', { status: 'DONE', results: { explore: { verdict: 'PASS' }, closeout: { result: 'ok' } } })
-  events.get('workflow/end')({ id: 'run-1' }, { stopReason: 'completed' })
-  await p
+  const out = JSON.parse(await wfRun.execute({ templateId: 'preflight-spec', taskId: 'issue-nl' }))
+  assert.equal(out.failures[0].code, 'LLM_SERVICE_UNAVAILABLE')
+  assert.equal(eng.starts.length, 0)
 })
 
 // ── UAT-02 误报回归（可用模型被判不可用）────────────────────────────────────
@@ -461,20 +456,18 @@ test('vwf.probe：探针内部错误单独成类，不伪装成"其他 Provider 
   const r = await call(handlers, 'vwf.probe', { dsl: EDITOR_DSL, force: true })
   assert.equal(r.ok, false)
   assert.equal(r.results[0].status, 'probe_internal_error')
-  assert.ok(r.results[0].message.includes('content.some is not a function'), '保留宿主原始信息供定位')
+  assert.equal(r.results[0].code, 'PROBE_INTERNAL_ERROR')
+  assert.ok(!r.results[0].message.includes('content.some is not a function'), '只传稳定的安全诊断')
 })
 
-test('wf_run：探针内部错误（疑似探针缺陷）不阻断启动', async () => {
+test('wf_run：探针内部错误不被当作隔离路径验证通过', async () => {
   const llm = makeLlm({ internalError: true })
   const eng = makeEngine()
-  const { events, definedTools } = engineEnv(eng, { extra: { llm } })
+  const { definedTools } = engineEnv(eng, { extra: { llm } })
   const wfRun = definedTools.find((t) => t.name === 'wf_run')
-  const p = wfRun.execute({ templateId: 'preflight-spec', taskId: 'issue-ie' })
-  await until(() => eng.starts.length >= 1, '探针内部错误不阻断启动')
-  events.get('workflow/start')({ id: 'run-1', meta: { name: '探针规格图' } })
-  eng.end('run-1', 'completed', { status: 'DONE', results: { explore: { verdict: 'PASS' }, closeout: { result: 'ok' } } })
-  events.get('workflow/end')({ id: 'run-1' }, { stopReason: 'completed' })
-  await p
+  const out = JSON.parse(await wfRun.execute({ templateId: 'preflight-spec', taskId: 'issue-ie' }))
+  assert.equal(out.failures[0].code, 'PROBE_INTERNAL_ERROR')
+  assert.equal(eng.starts.length, 0)
 })
 
 test('wf_run：绑定模型已从配置删除 → BLOCKED 且原因为模型未配置', async () => {

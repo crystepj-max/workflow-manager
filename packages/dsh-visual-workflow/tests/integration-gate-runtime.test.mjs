@@ -15,7 +15,7 @@ import path, { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { loadHost } from './helpers/load-host.mjs'
-import { REPO, DSH_HOME, USER_DIR, SKILL_ROOT, makeFs, makeIsolatedSubprocess, sandboxPolicy } from './helpers/fake-services.mjs'
+import { REPO, DSH_HOME, USER_DIR, SKILL_ROOT, asModelOnlyLlm, makeFs, makeIsolatedSubprocess, sandboxPolicy } from './helpers/fake-services.mjs'
 import { recordsCommit, recordsList, recordsGet, recordsAssertIntegration, recordsAssertCandidates } from '../../../scripts/records-host.mjs'
 import {
   createRegistry, allocateWorkspace, getRunWorkspace, setLifecycle,
@@ -596,7 +596,7 @@ test('W9 探针恢复不误伤：PROBE_FAILED 的 BLOCKED 不触发闸门拒绝�
     [SKILL_ROOT + '/gate-spec/script.mjs']: '//MOCK-SCRIPT',
   }
   const fs = makeFs(base)
-  const llm = {
+  const llm = asModelOnlyLlm({
     listProviders() { return [{ id: 'p1', name: 'p1' }, { id: 'p2', name: 'p2' }] },
     async listModels(id) { return (id === 'p1' ? ['m1'] : ['m2']).map((m) => ({ id: m, name: m })) },
     stream(opts) {
@@ -605,7 +605,7 @@ test('W9 探针恢复不误伤：PROBE_FAILED 的 BLOCKED 不触发闸门拒绝�
       }
       return (async function* () { yield { type: 'text-delta', index: 0, text: 'ok' }; yield { type: 'finish', reason: { kind: 'stop' } } })()
     },
-  }
+  })
   let engineCalls = 0
   const sub = makeIsolatedSubprocess({ fs, compileScript: '//MOCK-SCRIPT', recordsHost: realRecordsHost(recordsHostDir), wsHost: realWs.wsHost })
   const { definedTools } = loadHost({

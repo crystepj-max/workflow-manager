@@ -42,6 +42,13 @@ const constructionTable = (closeoutFollowups = 'note') => ({
   '收口': { status: 'DELIVERED', completion_type: 'DELIVERED', summary: 'done', followups: closeoutFollowups },
 })
 
+// 机械节点结果只来自受信宿主（A.mechanical_results），公开 results 不能再提供；
+// 模拟宿主预填：从表中取资格门结论，绑定到 blueprint 的真实机械节点 id。
+const mechanicalResultsOf = (table) => {
+  const node = constructionBp.nodes.find((n) => n && n.mechanical)
+  return node ? { [node.id]: table[node.label] || { route: 'PASS', summary: 'ok', blockers: '', baseline_version: 'V1', mechanical: true } } : {}
+}
+
 test('decision_ref 内核：伪造 actor_source 拒绝', () => {
   assert.throws(() => createDecisionRef({
     decision_id: 'd1',
@@ -164,6 +171,7 @@ test('AC-03：建设三态走原定路径；USER_ACCEPTED 控制项被拒绝', a
     decision_id: halt.result.decision_id,
     user_choice: 'REJECT',
     results: halt.result.results,
+    mechanical_results: mechanicalResultsOf(table),
     decision_ref: hostRef('ac03', halt.result.decision_id, 'REJECT'),
   })
   assert.equal(reject.agentCalls.some((c) => c.label === '开发'), true)

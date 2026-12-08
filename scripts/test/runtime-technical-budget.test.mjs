@@ -4,10 +4,12 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import { compileBlueprint } from '../generate.mjs'
+import { recordsAttempt, recordsList } from '../records-host.mjs'
 import { runGeneratedScript, makeAgentScript } from './helpers/runtime-harness.mjs'
 import validatorCore from '../validate-core.cjs'
 
@@ -434,4 +436,93 @@ test('AC-05 受阻卡：停止原因指出预算种类、已用量与下一步',
   assert.ok(why.includes('technical_budget_grant'), '下一步')
   assert.ok(result.decision_package.options.some((o) => o.id === 'STOP'))
   assert.equal(result.resume.technical_budget.activation_key.startsWith('evaluate|'), true)
+})
+
+// ---------- WFM-616：技术重试前必须闭合当次 attempt，避免残留 running 被段末晚补关 ----------
+
+function parseAttemptEvents(logs) {
+  const tag = '[vwf-attempt]'
+  const out = []
+  for (const line of logs || []) {
+    const s = String(line || '')
+    const i = s.indexOf(tag)
+    if (i >= 0) out.push(JSON.parse(s.slice(i + tag.length)))
+  }
+  return out
+}
+
+function replayToRecordsStore(events, logicalRunId) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'vwf-wfm616-'))
+  for (const ev of events) {
+    recordsAttempt({
+      records_dir: dir,
+      logical_run_id: logicalRunId,
+      attempt_id: 'a1k' + ev.k,
+      segment: 1,
+      snapshot_revision: '1',
+      provider: 'p1',
+      model: 'm1',
+      ev,
+    })
+  }
+  const closed = recordsAttempt({ records_dir: dir, logical_run_id: logicalRunId, close: { segment: 1, status: 'interrupted' } })
+  const list = recordsList({ records_dir: dir, logical_run_id: logicalRunId })
+  return { closed, list }
+}
+
+test('WFM-616 暂时错误技术重试：重试前先闭合当次为 failed，段末零残留 running', async () => {
+  let now = 1000
+  let calls = 0
+  const agent = async (prompt, opts = {}) => {
+    calls += 1
+    const label = opts.label || ''
+    if (calls === 1) throw new Error('upstream 503 temporarily unavailable')
+    if (label.startsWith('intake')) return { go: 'NEXT' }
+    if (label.startsWith('execute')) return { status: 'DONE' }
+    return { verdict: 'PASS', completion_type: 'EVALUATION_PASSED' }
+  }
+  agent.calls = []
+  const { result, logs } = await runGeneratedScript(compile(evaluateBp), {
+    args: {
+      clock_now: () => now,
+      clock_sleep: (ms) => { now += ms; return Promise.resolve() },
+    },
+    agent,
+  })
+  assert.equal(result.status, 'DONE')
+  const evs = parseAttemptEvents(logs).filter((e) => e.n === 'intake')
+  assert.equal(evs.filter((e) => e.a === 's').length, 2, 'intake 发出 2 次 start 事件')
+  assert.equal(evs.filter((e) => e.a === 'e').length, 2, 'intake 发出 2 次 end 事件（重试前已闭合）')
+  const firstEnd = evs.find((e) => e.a === 'e' && e.k === evs[0].k)
+  assert.equal(firstEnd.s, 'failed', '暂时错误首次在重试前闭合为 failed')
+  assert.equal(firstEnd.rk, 'normal')
+  assert.match(firstEnd.x, /503|temporarily unavailable/i)
+  const { closed, list } = replayToRecordsStore(parseAttemptEvents(logs), 'lr-wfm616-transient')
+  assert.deepEqual(closed.closed, [], '段末 close 兜底不得再看到残留 running 的 attempt')
+  const intakeAttempts = list.attempts.filter((a) => a.node === 'intake')
+  assert.deepEqual(intakeAttempts.map((a) => [a.attempt_id, a.status, a.retry_kind]), [
+    ['a1k1', 'failed', 'normal'],
+    ['a1k2', 'completed', 'technical_retry'],
+  ])
+})
+
+test('WFM-616 格式校验失败重试：重试前先闭合当次为 failed，段末零残留 running', async () => {
+  let evals = 0
+  const { result, logs } = await runEngine(evaluateBp, {
+    intake: { go: 'NEXT' },
+    '/^execute/': { status: 'DONE' },
+    '/^evaluate/': () => {
+      evals += 1
+      return evals === 1 ? null : { verdict: 'PASS', completion_type: 'EVALUATION_PASSED' }
+    },
+  })
+  assert.equal(result.status, 'DONE')
+  const { closed, list } = replayToRecordsStore(parseAttemptEvents(logs), 'lr-wfm616-format')
+  assert.deepEqual(closed.closed, [], '格式修复重试后无残留 running')
+  const evalAttempts = list.attempts.filter((a) => a.node === 'evaluate')
+  assert.deepEqual(evalAttempts.map((a) => [a.status, a.retry_kind]), [
+    ['failed', 'normal'],
+    ['completed', 'technical_retry'],
+  ])
+  assert.ok(evalAttempts[0].attempt_id !== evalAttempts[1].attempt_id)
 })
