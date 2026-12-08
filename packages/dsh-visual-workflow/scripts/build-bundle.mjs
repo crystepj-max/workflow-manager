@@ -227,7 +227,12 @@ function collectClientVwfClasses(minified) {
   let m
   while ((m = re.exec(minified))) found.add(m[0])
   // CSS 变量 --vwf-* 不是类名，必须排除（其缩短走 shortenClientVwfTokens 域）
-  return [...found].filter((t) => !minified.includes('--' + t)).sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0))
+  let list = [...found].filter((t) => !minified.includes('--' + t))
+  // SVG 片段引用（url(#id) / id 键值与运行时拼接的 '-sel'/'-fail'/'-tech'）不是类名：
+  // 改名会让 marker-end 解析不到同一 SVG 内的 marker（连线丢方向箭头），整体保留。
+  // id 键在 esbuild 压缩后是 id:"vwf-arrow" 形态，用 id:"…"/id:'…'/id= 三种写法都查。
+  list = list.filter((t) => !minified.includes('url(#' + t) && !minified.includes('id:"' + t + '"') && !minified.includes("id:'" + t + "'") && !minified.includes('id="' + t + '"') && !minified.includes("id='" + t + "'"))
+  return list.sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0))
 }
 
 function shortenClientVwfClasses(minified) {
@@ -251,10 +256,23 @@ function shortenClientVwfClasses(minified) {
     out = out.replace(new RegExp(token + '(?![a-zA-Z0-9-])', 'g'), short)
   }
   if (pairs.length) console.log('client vwf classes shortened:', pairs.length, 'of', tokens.length)
-  // 断言：每个被缩短的类名在产物中不再出现，且对应短名存在
+  // 断言 1：每个被缩短的类名在产物中不再出现，且对应短名存在
   for (const [token, short] of pairs) {
     if (new RegExp('\\b' + token + '(?![a-zA-Z0-9-])').test(out)) throw new Error('类名未同步：' + token)
     if (!out.includes(short)) throw new Error('短名缺失：' + short)
+  }
+  // 断言 2：SVG 侧完整性——产物内每个 url(#id) 引用的 id 都必须在同一产物中定义，
+  // 且四个 arrow 变体（运行时拼接 -sel/-fail/-tech）的 id 保留原名。id 定义形态
+  // 覆盖 esbuild 压缩后的 id:"…" 与常规 id="…" / id='…'。
+  const definedIds = new Set([...out.matchAll(/id: ?["']([a-zA-Z0-9-]+)["']|id=["']([a-zA-Z0-9-]+)["']/g)].map((m) => m[1] || m[2]))
+  for (const m of out.matchAll(/url\(#([a-zA-Z0-9-]+)\)/g)) {
+    if (!definedIds.has(m[1])) throw new Error('SVG 引用悬空：url(#' + m[1] + ') 无同产物 id 定义')
+  }
+  for (const id of ['vwf-arrow', 'vwf-arrow-sel', 'vwf-arrow-fail', 'vwf-arrow-tech', 'vwf-dots']) {
+    if (out.includes('url(#' + id) && !definedIds.has(id)) throw new Error('SVG marker/pattern id 丢失：' + id)
+    if (out.includes('"url(#' + id) || out.includes("'url(#" + id)) {
+      if (!out.includes("id: '" + id + "'") && !out.includes('id: "' + id + '"') && !definedIds.has(id)) throw new Error('运行时拼接 id 缺定义：' + id)
+    }
   }
   return out
 }
