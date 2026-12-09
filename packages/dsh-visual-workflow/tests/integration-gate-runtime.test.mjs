@@ -15,7 +15,7 @@ import path, { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { loadHost } from './helpers/load-host.mjs'
-import { REPO, DSH_HOME, USER_DIR, SKILL_ROOT, makeFs, makeIsolatedSubprocess, sandboxPolicy } from './helpers/fake-services.mjs'
+import { REPO, DSH_HOME, USER_DIR, SKILL_ROOT, asModelOnlyLlm, makeFs, makeIsolatedSubprocess, sandboxPolicy } from './helpers/fake-services.mjs'
 import { recordsCommit, recordsList, recordsGet, recordsAssertIntegration, recordsAssertCandidates } from '../../../scripts/records-host.mjs'
 import {
   createRegistry, allocateWorkspace, getRunWorkspace, setLifecycle,
@@ -200,9 +200,14 @@ function env({ value, wsHost, recordsHostDir, engineCapture = null, recordsWrap 
       return { id: 'run-' + this.starts.length, result: Promise.resolve({ stopReason: 'completed', value: v, agentsStarted: 2 }) }
     },
   }
+  const owner = { id: 'sess-gate', session: { id: 'sess-gate' } }
   const { handlers, definedTools, ctx, events } = loadHost({
     fs, subprocess: sub, sandboxPolicy, workflowEngine: engine,
-    agents: { requireInitiator: () => ({}) },
+    agents: {
+      requireInitiator: () => owner,
+      get: (id) => (id === owner.id ? owner : null),
+      withInitiator: (_a, fn) => fn(),
+    },
   })
   const tool = definedTools.find((t) => t.name === 'wf_run')
   return { handlers, tool, ctx, events, fs, sub, engine }
@@ -362,6 +367,7 @@ test('W2 锁被占用（B10/UAT-03）：BLOCKED 提示占用方、不重跑、�
   assert.equal(logical.lifecycle.reason.code, 'GATE_LOCK_BUSY')
   const outer = readRun(fs, 'run-1')
   assert.equal(outer.status, 'BLOCKED')
+  assert.equal(outer.node, 'uat', 'GATE 拦截落盘真实恢复入口节点')
   assert.equal(gate.decision, 'blocked')
   assert.equal(activeLockFor(realWs.registry, key).logical_run_id, 'run-other', '他人锁不受影响')
   // 释放后可恢复：不再 BLOCKED 于锁（恢复语义由 wf_run entry=uat 承接，本测只验证锁事实）
@@ -590,7 +596,7 @@ test('W9 探针恢复不误伤：PROBE_FAILED 的 BLOCKED 不触发闸门拒绝�
     [SKILL_ROOT + '/gate-spec/script.mjs']: '//MOCK-SCRIPT',
   }
   const fs = makeFs(base)
-  const llm = {
+  const llm = asModelOnlyLlm({
     listProviders() { return [{ id: 'p1', name: 'p1' }, { id: 'p2', name: 'p2' }] },
     async listModels(id) { return (id === 'p1' ? ['m1'] : ['m2']).map((m) => ({ id: m, name: m })) },
     stream(opts) {
@@ -599,7 +605,7 @@ test('W9 探针恢复不误伤：PROBE_FAILED 的 BLOCKED 不触发闸门拒绝�
       }
       return (async function* () { yield { type: 'text-delta', index: 0, text: 'ok' }; yield { type: 'finish', reason: { kind: 'stop' } } })()
     },
-  }
+  })
   let engineCalls = 0
   const sub = makeIsolatedSubprocess({ fs, compileScript: '//MOCK-SCRIPT', recordsHost: realRecordsHost(recordsHostDir), wsHost: realWs.wsHost })
   const { definedTools } = loadHost({
@@ -732,4 +738,88 @@ test('W12 LOC-026 兼容：无 candidate_ref 的历史 Proof 记 legacy_unverifi
   assert.ok(Array.isArray(gate.candidate_checks) && gate.candidate_checks.every((c) => c.state === 'legacy_unverified'), '缺绑定 Proof 明确标 legacy_unverified，不静默当作已验证')
   const logical = readLogical(fs, 'task-1')
   assert.equal(logical.lifecycle.state, 'WAITING_HUMAN')
+})
+
+test('W12 门禁受阻分开保存恢复种子：清旧人工决定同时保留上游 test.result/test.evidence，解锁后经 vwf.run.control 恢复', async () => {
+  const repo = initRepo()
+  const recordsHostDir = mkdtempSync(join(tmpdir(), 'vwf-gate-records-'))
+  after(() => { try { rmSync(recordsHostDir, { recursive: true, force: true }) } catch { /* ignore */ } })
+  const realWs = makeRealWsHost({ repo })
+  const captured = []
+  const { handlers, tool, fs } = env({
+    wsHost: realWs,
+    recordsHostDir,
+    engineCapture: (spec, n) => captured.push({ n, args: JSON.parse(JSON.stringify(spec.args)) }),
+    value: (n) => {
+      const ws = getRunWorkspace(realWs.registry, 'task-1')
+      if (n === 1) {
+        commitInWorktree(ws, 'feat.txt', 'work\n', 'branch work')
+        commitFile(repo, 'main.txt', 'main advance\n', 'advance main')
+        const candSha = captureSha(realWs, 'task-1')
+        return {
+          status: 'WAITING_HUMAN', node: 'uat', decision_id: 'hd-1', decision_package: hdPackage('hd-1'),
+          round: 2, budgetUsed: 1, maxRounds: 3, decisionSeq: 1,
+          history: [{ round: 1, stage: 'test', verdict: 'PASS' }],
+          results: {
+            impl: { verdict: 'READY' },
+            review: { verdict: 'APPROVE', verified_branch: ws.work_branch, verified_head: ws.base_commit, candidate_sha256: candSha },
+            test: { verdict: 'PASS', result: 'ALL_PASS', evidence: 'vitest: 42 passed', verified_branch: ws.work_branch, verified_head: ws.base_commit, candidate_sha256: candSha },
+            uat: { status: 'READY_FOR_HUMAN' },
+          },
+        }
+      }
+      if (n === 2) {
+        return { status: 'WAITING_HUMAN', node: 'uat', decision_id: 'hd-2', decision_package: hdPackage('hd-2'), results: { uat: { status: 'READY_FOR_HUMAN' } }, history: [{ round: 1, stage: 'test', verdict: 'PASS' }] }
+      }
+      const candSha = captureSha(realWs, 'task-1')
+      return {
+        status: 'WAITING_HUMAN', node: 'uat', decision_id: 'hd-3', decision_package: hdPackage('hd-3'),
+        results: {
+          impl: { verdict: 'READY' },
+          review: { verdict: 'APPROVE', verified_branch: ws.work_branch, verified_head: 'post-sync', candidate_sha256: candSha },
+          test: { verdict: 'PASS', result: 'ALL_PASS', evidence: 'vitest: 42 passed', verified_branch: ws.work_branch, verified_head: 'post-sync', candidate_sha256: candSha },
+          uat: { status: 'READY_FOR_HUMAN' },
+        },
+        history: [{ round: 1, stage: 'test', verdict: 'PASS' }],
+      }
+    },
+  })
+  // 占用集成锁 → 首段 BLOCKED（GATE_LOCK_BUSY）
+  const ws = allocateWorkspace(realWs.registry, { logical_run_id: 'run-other', workspace_id: 'ws-other', mode: 'ISOLATED_WRITE', work_root: realWs.workRoot, repository_path: repo, base_ref: 'main', task_identity: 'run-other', allow_parallel: true })
+  const key = integrationResourceKey({ repository: ws.repository, target_ref: 'main' })
+  acquireLock(realWs.registry, { logical_run_id: 'run-other', resource_key: key, owner: 'other-gate', ttl_ms: 60000 })
+  const out1 = JSON.parse(await tool.execute({ templateId: 'gate-spec', taskId: 'task-1' }))
+  await drain()
+  assert.equal(out1.integration_gate.blocked.code, 'GATE_LOCK_BUSY')
+  const outer = readRun(fs, 'run-1')
+  assert.equal(outer.decision_id, '', '旧人工决定必须失效')
+  assert.equal(outer.decision_package, null, '旧决策包必须清空')
+  assert.equal(outer.results, null, '停靠记录顶层 HD results 保持清空')
+  assert.equal(outer.recovery_seed.entry, 'uat', '恢复种子单独保留入口')
+  assert.equal(outer.recovery_seed.results.test.result, 'ALL_PASS', '恢复种子保留 test.result')
+  assert.equal(outer.recovery_seed.results.test.evidence, 'vitest: 42 passed', '恢复种子保留 test.evidence')
+  const got = await handlers.get('vwf.logicalRuns.get')({ logical_run_id: 'task-1' })
+  assert.deepEqual(got.record.recovery, {
+    resumable: true, requires_model_override: false, allow_model_override: true,
+    entry_node: 'uat', reason_code: 'GATE_LOCK_BUSY', blocked_reason: null,
+  })
+  // 释放锁 → 经 vwf.run.control recover 提交到新执行段
+  releaseLock(realWs.registry, { lock_id: activeLockFor(realWs.registry, key).lock_id, owner: 'other-gate', logical_run_id: 'run-other', reason: 'done' })
+  const ctrl = await handlers.get('vwf.run.control')({
+    action: 'recover', logical_run_id: 'task-1', run_id: 'run-1', snapshot_revision: 1,
+  })
+  assert.equal(ctrl.ok, true, JSON.stringify(ctrl))
+  await drain()
+  assert.ok(captured.length >= 2, '解锁后启动第 2 执行段')
+  const seg2Args = captured[1].args
+  assert.equal(seg2Args.entry, 'uat', '从 uat 节点恢复')
+  assert.equal(seg2Args.decision_id, undefined, '不得重放已失效的旧人工决定')
+  assert.equal(seg2Args.results.test.result, 'ALL_PASS', '新执行段保留上游 test.result')
+  assert.equal(seg2Args.results.test.evidence, 'vitest: 42 passed', '新执行段保留上游 test.evidence')
+  assert.equal(seg2Args.results.uat, undefined, '重跑入口 uat 自身不作为旧结果注入')
+  assert.deepEqual(seg2Args.history, [{ round: 1, stage: 'test', verdict: 'PASS' }])
+  assert.equal(seg2Args.startRound, 2)
+  const logical = readLogical(fs, 'task-1')
+  assert.equal(logical.lifecycle.state, 'WAITING_HUMAN', '解锁并重过闸门后进入验收等待')
+  assert.ok(logical.segments.length >= 2)
 })

@@ -17,7 +17,6 @@ import { runGeneratedScript, makeAgentScript } from './helpers/runtime-harness.m
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const constructionBp = JSON.parse(fs.readFileSync(path.join(root, 'templates/wf-construction-full-feature.json'), 'utf8'))
-const gateCli = path.join(root, 'scripts/construction-preflight-gate.mjs')
 
 function tmpdir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'loc038-'))
@@ -141,12 +140,12 @@ test('UAT-02：逐种拒绝——版本冲突/缺许可/未勾选 Definition Che
 
 test('UAT-03：建设模板 preflight 机械节点不调用 agent；预填 BLOCKED 不被 agent PASS 覆盖', async () => {
   const { script } = compileBlueprint(constructionBp)
-  const blocked = { ...mapPreflightNodeOutput({ ok: false, failures: ['测试阻断'], reasons: [{ code: 'TEST', field: null, source: 'test', message: '测试阻断' }], fields: null }), mechanical: true }
+  const blocked = { route: 'BLOCKED', summary: '测试阻断', blockers: '测试阻断', baseline_version: '' }
   const agent = makeAgentScript({
     '/实施前检查/': { route: 'PASS', summary: '模型企图放行', blockers: '', baseline_version: 'V1' },
   })
   const run = await runGeneratedScript(script, {
-    args: { taskId: 't', results: { preflight: blocked } },
+    args: { taskId: 't', mechanical_results: { preflight: blocked } },
     agent,
   })
   assert.equal(run.agentCalls.length, 0, 'preflight 不得调用 agent')
@@ -161,9 +160,7 @@ test('UAT-04：缺少 Multica Task ID 时机械门禁阻断，不解析本地 ta
 })
 
 test('UAT-03：机械 PASS 合法任务 preflight 零 agent 调用并进入 dev', async () => {
-  const dir = tmpdir()
-  const { basicsPath, specPath } = writeTask(dir, LEGAL_GITHUB)
-  const passGate = await runConstructionPreflightGate({ issuePath: basicsPath, specPath, repo: dir })
+  const passGate = { route: 'PASS', summary: 'Multica 资格已验证', blockers: '', baseline_version: 'V1' }
   const { script } = compileBlueprint(constructionBp)
   const agent = makeAgentScript({
     开发: { route: 'READY', summary: 'ok', blockers: '', self_check: 'ok' },
@@ -172,7 +169,7 @@ test('UAT-03：机械 PASS 合法任务 preflight 零 agent 调用并进入 dev'
     'UAT 准备': { route: 'READY_FOR_HUMAN', summary_for_human: 's', why: 'w', current_state: 'c', details: 'd' },
   })
   const run = await runGeneratedScript(script, {
-    args: { taskId: 't', issuePath: basicsPath, specPath, results: { preflight: passGate } },
+    args: { taskId: 't', mechanical_results: { preflight: passGate } },
     agent,
   })
   const preflightCalls = run.agentCalls.filter((c) => /实施前检查/.test(c.label))

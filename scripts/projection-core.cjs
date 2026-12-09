@@ -68,12 +68,14 @@ function projectToVwf(bp) {
       if (isDefined(n.kind)) node.kind = cloneValue(n.kind)
       if (isDefined(n.items)) node.items = cloneValue(n.items)
       if (isDefined(n.failOn)) node.failOn = cloneValue(n.failOn)
+      if (isDefined(n.mechanical)) node.mechanical = cloneValue(n.mechanical)
+      if (isDefined(n.node_capabilities)) node.node_capabilities = cloneValue(n.node_capabilities)
       if (n.output) node.output = cloneValue(n.output)
       if (n.manualCheck) node.manualCheck = true
       if (n.verifyBranch) node.verifyBranch = true
       // LOC-024 节点输入声明：编辑器另存 / 投影往返必须保留 inputs，否则返工交接声明静默丢失
       if (isDefined(n.inputs)) node.inputs = cloneValue(n.inputs)
-      if (models[n.id]) node.model = cloneValue(models[n.id])
+      if (!n.mechanical && models[n.id]) node.model = cloneValue(models[n.id])
       return node
     }),
     edges: bp.edges.map((e) => {
@@ -105,12 +107,14 @@ function projectToBlueprint(dsl) {
     if (isDefined(n.kind)) node.kind = cloneValue(n.kind)
     if (isDefined(n.items)) node.items = cloneValue(n.items)
     if (isDefined(n.failOn)) node.failOn = cloneValue(n.failOn)
+    if (isDefined(n.mechanical)) node.mechanical = cloneValue(n.mechanical)
+    if (isDefined(n.node_capabilities)) node.node_capabilities = cloneValue(n.node_capabilities)
     if (n.output) node.output = cloneValue(n.output)
     if (n.manualCheck) node.manualCheck = true
     if (n.verifyBranch) node.verifyBranch = true
     // LOC-024 节点输入声明：DSL → 蓝图逆投影同样保留（宿主保存落盘与校验都经此投影）
     if (isDefined(n.inputs)) node.inputs = cloneValue(n.inputs)
-    if (n.model && typeof n.model === 'object' && n.model.provider && n.model.model) {
+    if (!n.mechanical && n.model && typeof n.model === 'object' && n.model.provider && n.model.model) {
       models[n.id] = {
         provider: cloneValue(n.model.provider),
         model: cloneValue(n.model.model),

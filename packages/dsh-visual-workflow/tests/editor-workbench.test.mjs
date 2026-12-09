@@ -106,7 +106,10 @@ function makeRuntime(opts) {
       case 'vwf.workflows.list':
         return state.list.map((w) => ({ id: w.id, name: w.name, description: w.description, builtin: !!w.builtin, dsl: w.dsl }))
       case 'vwf.models':
-        return { providers: options.providers || [{ id: 'deepseek-official', models: ['deepseek-v4-pro', 'deepseek-v4-flash'] }] }
+        // 对象形态为宿主现役响应；字符串目录仅旧回退夹具（恢复卡用例按 id 读 ID）
+        return options.modelCatalog
+          || (options.providers ? { providers: options.providers } : null)
+          || { providers: [{ id: 'deepseek-official', models: ['deepseek-v4-pro', 'deepseek-v4-flash'] }] }
       case 'vwf.roles':
         return { roles: ROLES }
       case 'vwf.runs.list':
@@ -213,6 +216,74 @@ async function openTab(root, key) {
   }
   return tab
 }
+
+test('隔离模型设置保留旧 ACP 值和原因，但不能选给其他节点；机械步骤不设置模型', async () => {
+  const oldRoute = { provider: 'antigravity-acp', model: 'old-model' }
+  const reason = '外部 Agent 未通过隔离验证'
+  const dsl = { ...BUILTIN_DSL, nodes: [
+    { ...BUILTIN_DSL.nodes[0], model: oldRoute },
+    BUILTIN_DSL.nodes[1],
+    { id: 'preflight', label: '资格检查', profile: 'dev', mechanical: 'construction-preflight' },
+  ] }
+  const { container, root, state } = await mountPage({
+    list: [{ id: dsl.id, name: dsl.name, builtin: true, dsl }],
+    modelCatalog: {
+      providers: [{ id: 'workbuddy', models: ['eligible-model'] }],
+      unavailable: [{ id: oldRoute.provider, status: 'isolation_unsupported', code: 'EXTERNAL_AGENT_ISOLATION_REQUIRED', message: reason }],
+    },
+  })
+  state.overrides = { b1: oldRoute, preflight: oldRoute }
+  try {
+    const editor = await openEditor(container, '查看流程')
+    const selectNode = async (id) => {
+      await act(async () => {
+        editor.querySelector('g[data-node-id="' + id + '"]').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))
+        await flush()
+      })
+      await openTab(editor, 'advanced')
+      return editor.querySelector('.vwf-inspector')
+    }
+    let inspector = await selectNode('b1')
+    assert.ok(inspector.textContent.includes(reason))
+    const old = inspector.querySelector('option[value="antigravity-acp"]')
+    assert.ok(old?.disabled && old.selected, '旧 ACP 仅作当前值展示')
+    assert.ok(inspector.querySelector('option[value="old-model"]')?.selected)
+    inspector = await selectNode('preflight')
+    assert.ok(inspector.textContent.includes('无需选择模型'))
+    assert.equal(inspector.querySelector('option[value="workbuddy"]'), null)
+    await act(async () => { byText(editor, '关闭').click(); await flush() })
+    await act(async () => { byText(container, '模型设置').click(); await flush(); await flush() })
+    const dialog = container.querySelector('dialog.vwf-editor-dialog')
+    const current = dialog.querySelector('[data-vwf-model-node="b1"]')
+    const other = dialog.querySelector('[data-vwf-model-node="b2"]')
+    assert.equal(dialog.querySelector('[data-vwf-model-node="preflight"]'), null)
+    assert.ok(current.textContent.includes(reason))
+    assert.equal(other.querySelector('option[value="antigravity-acp"]'), null)
+    assert.ok(other.querySelector('option[value="workbuddy"]'))
+    await act(async () => { byText(dialog, '保存节点设置').click(); await flush(); await flush() })
+    assert.deepEqual(state.overrideCalls.at(-1), { op: 'save', overrides: { b1: oldRoute } })
+    await act(async () => { byText(container, '模型设置').click(); await flush(); await flush() })
+    const reopened = container.querySelector('dialog.vwf-editor-dialog')
+    const row = reopened.querySelector('[data-vwf-model-node="b1"]')
+    const [provider, model] = row.querySelectorAll('select')
+    await act(async () => {
+      provider.value = 'workbuddy'
+      provider.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+      await flush()
+    })
+    assert.equal(model.value, '', '换供应商不能暗中继续使用旧模型')
+    assert.ok(byText(reopened, '保存节点设置').disabled, '选定新模型后才能保存覆盖')
+    await act(async () => {
+      model.value = 'eligible-model'
+      model.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+      await flush()
+    })
+    await act(async () => { byText(reopened, '保存节点设置').click(); await flush(); await flush() })
+    assert.deepEqual(state.overrideCalls.at(-1), { op: 'save', overrides: { b1: { provider: 'workbuddy', model: 'eligible-model' } } })
+  } finally {
+    await act(async () => { root.unmount(); container.remove() })
+  }
+})
 
 // 连接信息（V-13）：常驻清单改为「查看连接」按钮 + 弹窗
 async function openConnections(container) {
@@ -701,7 +772,7 @@ test('模型设置：沿用预设时可改推理等级，换供应商后不保�
     await flush(); await flush()
   })
   assert.equal(state.overrideCalls.length, 1, '旧模型不属于新供应商时不能保存')
-  assert.ok(container.textContent.includes('请重新选择模型'), '保存前提示重新选择模型')
+  assert.ok(byText(container, '保存节点设置').disabled, '旧模型不在新供应商目录时保存被禁用并要求重选')
 })
 
 test('模型设置：同名模型沿用不需要重选，$default 在场时单节点仍可保存', async () => {

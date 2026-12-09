@@ -61,12 +61,16 @@ test('node provider worker redacts the resolved API credential from diagnostics'
 
 test('隔离节点让工具继承启动垫片的沙箱，不再请求 macOS 嵌套沙箱', () => {
   assert.equal(typeof buildIsolatedNodeProfilePatch, 'function')
-  const patch = buildIsolatedNodeProfilePatch(payload, '/opt/vwf/dist/structured-output.mjs')
+  const bridge = { modulePath: '/opt/vwf/dist/node-provider-bridge-adapter.mjs', port: 4321, token: 'a'.repeat(64) }
+  const patch = buildIsolatedNodeProfilePatch(payload, '/opt/vwf/dist/structured-output.mjs', bridge)
   assert.match(patch, /- id: sandbox-policy\n  config:\n    mode: danger-full-access/)
-  assert.doesNotMatch(patch, /disabled: true/)
+  assert.doesNotMatch(patch, /(?:tool-bash|tool-fs)\n  disabled: true/)
+  assert.match(patch, /- id: llm-deepseek\n  disabled: true/)
+  assert.match(patch, /- id: vwf-host-model-bridge/)
+  assert.match(patch, /provider: "deepseek-official"/)
   assert.doesNotMatch(patch, /vwf-structured-output/)
   const schema = { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] }
-  const structured = buildIsolatedNodeProfilePatch({ ...payload, outputSchema: schema }, '/opt/vwf/dist/structured-output.mjs')
+  const structured = buildIsolatedNodeProfilePatch({ ...payload, outputSchema: schema }, '/opt/vwf/dist/structured-output.mjs', bridge)
   assert.match(structured, /id: vwf-structured-output/)
   assert.ok(structured.includes('schema: ' + JSON.stringify(schema)))
   assert.throws(() => buildIsolatedNodeProfilePatch({ ...payload, context: { ...payload.context, isolation_guarantee: 'unavailable' } }), /context does not match route/)
@@ -125,7 +129,8 @@ async function assertRuntimePackageRoots(localModulesPresent) {
     if (localModulesPresent) mkdirSync(localNodeModules, { recursive: true })
     copyFileSync(workerPath, join(dist, 'node-provider-worker.mjs'))
     // 这里只调用目录收集器；SDK 与执行辅助入口均不启动。
-    writeFileSync(join(dist, 'node-provider-loopback-proxy.mjs'), 'export const createDeepSeekApiLoopbackProxy = () => {}\n')
+    writeFileSync(join(dist, 'node-provider-loopback-proxy.mjs'), 'export const createNodeModelLoopback = () => {}\n')
+    writeFileSync(join(dist, 'node-provider-bridge-protocol.mjs'), 'export const openWorkerModelCarrier = () => {}\n')
     writeFileSync(join(dist, 'structured-output.mjs'), 'export const buildStructuredOutputPatch = () => {}; export const extractStructuredOutput = () => {}\n')
     const install = (modules, name, manifest, entry = '') => {
       const packageRoot = join(modules, name)

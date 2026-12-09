@@ -588,7 +588,16 @@ function compileInputSizeViolation(bp) {
 }
 
 // ---------- 业务规则层（蓝图声明的规则） ----------
-// opts：{ requireModels }——宿主编辑器保存路径的产品收紧（每节点模型绑定必填）。
+function mechanicalNodeError(node) {
+  if (!node || node.mechanical === undefined) return null
+  if (typeof node.mechanical !== 'string' || !node.mechanical.trim()) {
+    return 'mechanical 须为非空字符串（机械节点 id，如 construction-preflight）'
+  }
+  if (node.kind !== undefined && node.kind !== 'worker') return 'mechanical 仅允许用于 kind=worker 节点'
+  return null
+}
+
+// opts：{ requireModels }——宿主编辑器保存路径的产品收紧（非机械节点模型绑定必填）。
 function validateBlueprint(bp, opts) {
   const errors = []
   const err = (at, message) => errors.push({ at, message, fieldKey: fieldKeyOf(at) })
@@ -650,6 +659,8 @@ function validateBlueprint(bp, opts) {
   // fanout 节点契约：类型、items 来源、逐项目标、失败阈值与互斥字段。
   bp.nodes.forEach((n) => {
     if (!n || !n.id) return
+    const mechanicalError = mechanicalNodeError(n)
+    if (mechanicalError) err('$.nodes[' + n.id + '].mechanical', mechanicalError)
     const kind = n.kind === undefined ? 'worker' : n.kind
     if (kind !== 'worker' && kind !== 'fanout') {
       err('$.nodes[' + n.id + '].kind', 'kind 仅接受 worker | fanout，缺省为 worker')
@@ -658,12 +669,6 @@ function validateBlueprint(bp, opts) {
     if (kind !== 'fanout') {
       if (n.items !== undefined) err('$.nodes[' + n.id + '].items', 'items 仅允许用于 kind=fanout 节点')
       if (n.failOn !== undefined) err('$.nodes[' + n.id + '].failOn', 'failOn 仅允许用于 kind=fanout 节点')
-      if (n.mechanical !== undefined) {
-        if (typeof n.mechanical !== 'string' || !String(n.mechanical).trim()) {
-          err('$.nodes[' + n.id + '].mechanical', 'mechanical 须为非空字符串（机械节点 id，如 construction-preflight）')
-        }
-        if (kind !== 'worker') err('$.nodes[' + n.id + '].mechanical', 'mechanical 仅允许用于 kind=worker 节点')
-      }
       return
     }
 
@@ -805,7 +810,7 @@ function validateBlueprint(bp, opts) {
   }
   if (requireModels) {
     bp.nodes.forEach((n) => {
-      if (!n || !n.id) return
+      if (!n || !n.id || n.mechanical) return
       const m = (bp.bindings && bp.bindings.models && bp.bindings.models[n.id]) || null
       const label = n.label || n.id
       if (!m || !m.provider) err('$.nodes[' + n.id + '].model.provider', '节点 ' + label + ' 未绑定 Agent（model.provider 必填）。')
@@ -1162,9 +1167,166 @@ function validateBlueprint(bp, opts) {
   return { ok: errors.length === 0, errors, warnings, counts: { nodes: bp.nodes.length, edges: bp.edges.length } }
 }
 
+// ── 宿主 DSL 校验管道（单点收敛：ingestToDsl + sanitizeDsl + 坐标反解）─────────
+function ingestToDsl(raw) {
+  if (!raw || typeof raw !== 'object') return raw
+  if (typeof raw.displayName !== 'string') {
+    const hasBindings = !!(raw.bindings && raw.bindings.models && typeof raw.bindings.models === 'object' && Object.keys(raw.bindings.models).length)
+    let dsl = raw
+    if (hasBindings && Array.isArray(raw.nodes)) {
+      const models = raw.bindings.models
+      dsl = {
+        ...raw,
+        nodes: raw.nodes.map((n) => {
+          if (!n || typeof n !== 'object') return n
+          if (n.model && n.model.provider && n.model.model) return n
+          const b = models[n.id]
+          return (b && b.provider && b.model) ? { ...n, model: { provider: b.provider, model: b.model } } : n
+        }),
+      }
+    }
+    if (dsl.heteroCheck === true) return { ...dsl, heteroCheck: 'weak' }
+    if (dsl.heteroCheck === false) return { ...dsl, heteroCheck: 'off' }
+    return dsl
+  }
+  if (!Array.isArray(raw.nodes) || !Array.isArray(raw.edges)) return raw
+  return projectToVwf({ ...raw, displayName: raw.displayName })
+}
+
+function sanitizeDsl(dsl) {
+  const next = JSON.parse(JSON.stringify(dsl || {}))
+  next.edges = Array.isArray(next.edges) ? next.edges : []
+  next.nodes = Array.isArray(next.nodes) ? next.nodes : []
+  const candidates = deriveEntryCandidates(next.nodes, next.edges)
+  next.entry = candidates.length === 1 ? candidates[0] : (next.entry || '')
+  next.edges = next.edges.map((e) => {
+    const edge = { ...e }
+    if (edge.on !== 'success') delete edge.when
+    return edge
+  })
+  if (next.control && next.control.maxRounds != null) {
+    const v = Number(next.control.maxRounds)
+    next.control = { ...next.control, maxRounds: Number.isFinite(v) ? Math.trunc(v) : 0 }
+  }
+  return next
+}
+
+function validateDslPipeline(input) {
+  const dsl = ingestToDsl(input)
+  if (!dsl || typeof dsl !== 'object') {
+    return { ok: false, errors: [{ at: '$', message: 'dsl 必须是对象' }], fieldErrors: {}, sanitized: null, warnings: [] }
+  }
+  const errors = []
+  const fieldErrors = {}
+  const locateOf = (at) => {
+    if (typeof at !== 'string') return null
+    const node = /^\$\.nodes\[([^\]]+)\]/.exec(at)
+    if (node) return { nodeId: node[1] }
+    const edge = /^\$\.edges\[(\d+)\]/.exec(at)
+    if (edge) return { edgeIndex: Number(edge[1]) }
+    return null
+  }
+  const push = (e) => {
+    const entry = { at: e.at, message: e.message }
+    if (e.fieldKey !== undefined) entry.fieldKey = e.fieldKey
+    const loc = locateOf(e.at)
+    if (loc) {
+      if (loc.nodeId !== undefined) entry.nodeId = loc.nodeId
+      if (loc.edgeIndex !== undefined) entry.edgeIndex = loc.edgeIndex
+    }
+    errors.push(entry)
+    if (entry.fieldKey !== undefined) (fieldErrors[entry.fieldKey] = fieldErrors[entry.fieldKey] || []).push(e.message)
+  }
+  ;(Array.isArray(dsl.edges) ? dsl.edges : []).forEach((e, i) => {
+    if (e && e.when !== undefined && e.on !== 'success') push({ at: '$.edges[' + i + '].when', message: 'when 只允许用于 success 边', fieldKey: 'edge:' + i + ':when' })
+  })
+  const sanitized = sanitizeDsl(dsl)
+  const v = validateBlueprint(projectToBlueprint(sanitized), { requireModels: true })
+  for (const e of v.errors || []) push(e)
+  return { ok: v.ok && errors.length === 0, errors, fieldErrors, sanitized, warnings: v.warnings || [] }
+}
+
+const MODEL_OVERRIDE_DEFAULT_KEY = '$default'
+function safeTemplateId(id) {
+  return typeof id === 'string' && id !== '' && !id.includes('/') && !id.includes('\\') && !id.includes('..') && /^[A-Za-z0-9._$-]+$/.test(id)
+}
+function sanitizeOverride(ov) {
+  const out = {}
+  for (const k of Object.keys(ov || {})) {
+    if (!safeTemplateId(k)) continue
+    const v = ov[k]
+    if (!v || typeof v !== 'object' || Array.isArray(v)) continue
+    const provider = typeof v.provider === 'string' ? v.provider.trim() : ''
+    const model = typeof v.model === 'string' ? v.model.trim() : ''
+    if (!provider || !model) continue
+    out[k] = { provider, model }
+  }
+  return out
+}
+function hasActiveModelOverride(dsl, ov) {
+  return !!(ov && (ov[MODEL_OVERRIDE_DEFAULT_KEY] || (dsl && Array.isArray(dsl.nodes) && dsl.nodes.some((n) => n && !n.mechanical && ov[n.id]))))
+}
+function composeModelBindings(dsl, ov) {
+  if (!ov || typeof ov !== 'object' || !Object.keys(ov).length) return dsl
+  if (!dsl || typeof dsl !== 'object') return dsl
+  const next = JSON.parse(JSON.stringify(dsl))
+  if (!next.bindings || typeof next.bindings !== 'object') next.bindings = {}
+  if (!next.bindings.models || typeof next.bindings.models !== 'object') next.bindings.models = {}
+  const models = next.bindings.models
+  const nodes = (Array.isArray(next.nodes) ? next.nodes : []).filter((n) => n && typeof n.id === 'string' && n.id)
+  for (const n of nodes) {
+    if (n.mechanical) continue
+    const v = ov[n.id] || ov[MODEL_OVERRIDE_DEFAULT_KEY]
+    if (!v || typeof v !== 'object') continue
+    const patch = { provider: v.provider, model: v.model }
+    n.model = { ...(typeof n.model === 'object' && n.model ? n.model : {}), ...patch }
+    models[n.id] = { ...(typeof models[n.id] === 'object' && models[n.id] ? models[n.id] : {}), ...patch }
+  }
+  return next
+}
+function filterModelOverrideForBuiltin(rawOv, builtinDsl, strict) {
+  const src = rawOv && typeof rawOv === 'object' && !Array.isArray(rawOv) ? rawOv : {}
+  const validIds = new Set(((builtinDsl && builtinDsl.nodes) || []).map((n) => n && n.id).filter(Boolean).concat([MODEL_OVERRIDE_DEFAULT_KEY]))
+  if (strict) {
+    const bad = Object.keys(src).filter((k) => !validIds.has(k))
+    if (bad.length) return { ok: false, error: '模型覆盖包含不存在的节点：' + bad.join('、') }
+    const invalidVal = Object.keys(src).filter((k) => {
+      const v = src[k]
+      return !v || typeof v !== 'object' || Array.isArray(v) || typeof v.provider !== 'string' || !v.provider.trim() || typeof v.model !== 'string' || !v.model.trim()
+    })
+    if (invalidVal.length) return { ok: false, error: '模型覆盖缺少有效 provider 或 model：' + invalidVal.join('、') }
+  }
+  const ov = sanitizeOverride(src)
+  // 推理等级随覆盖保存（非空去空白；空值剔除）：sanitizeOverride 不读该字段，这里补齐。
+  for (const k of Object.keys(ov)) {
+    const v = src && typeof src === 'object' ? src[k] : null
+    const reason = v && typeof v.reasoningEffort === 'string' ? v.reasoningEffort.trim() : ''
+    if (reason) ov[k].reasoningEffort = reason
+  }
+  for (const k of Object.keys(ov)) if (!validIds.has(k)) delete ov[k]
+  if (!Object.keys(ov).length) return { ok: false, error: '覆盖内容为空：请至少填写一个节点（或默认）的 Provider 与 Model；如需恢复默认请使用清除覆盖' }
+  return { ok: true, overrides: ov }
+}
+function inspectSkillMeta(metaText, id) {
+  try {
+    const j = JSON.parse(metaText)
+    if (!j || typeof j !== 'object') return 'foreign'
+    if (j.managedBy !== undefined) return (j.managedBy === 'dsh-visual-workflow' && (j.templateId === id || j.name === 'vwf-' + id)) ? 'managed' : 'foreign'
+    return (j.name === 'vwf-' + id && Array.isArray(j.phases)) ? 'managed' : 'foreign'
+  } catch (e) { return 'foreign' }
+}
+
 module.exports = {
   validateStructure,
   validateBlueprint,
+  validateDslPipeline,
+  safeTemplateId,
+  sanitizeOverride,
+  hasActiveModelOverride,
+  composeModelBindings,
+  filterModelOverrideForBuiltin,
+  inspectSkillMeta,
+  mechanicalNodeError,
   deriveEntryCandidates,
   // LOC-005 parity 门禁：补导出图语义判定，供 client 副本对拍（行为不变，仅导出）。
   isStructuralEdge,

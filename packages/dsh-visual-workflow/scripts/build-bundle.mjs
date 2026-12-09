@@ -314,6 +314,7 @@ const stateRecoveryCoreSrc = join(root, '..', '..', 'scripts', 'state-recovery-c
 const artifactManifestSrc = join(root, '..', '..', 'scripts', 'artifact-manifest.cjs')
 const nodeProviderCoreSrc = join(root, '..', '..', 'scripts', 'node-provider-core.cjs')
 const nodeIsolationHostClientSrc = join(root, '..', '..', 'scripts', 'node-isolation-host-client.cjs')
+const nodeModelPolicySrc = join(repoRoot, 'scripts', 'node-model-policy.cjs')
 const nodeIsolationSrc = join(root, '..', '..', 'scripts', 'node-isolation.mjs')
 const nodeArtifactsSrc = join(root, '..', '..', 'scripts', 'node-artifacts.mjs')
 const exploreHandoffSrc = join(repoRoot, 'scripts', 'explore-handoff.mjs')
@@ -324,6 +325,8 @@ const nodeIsolationSchemaSrc = join(root, '..', '..', 'docs', 'design', 'node-is
 const structuredOutputSrc = join(root, 'src', 'structured-output.mjs')
 const nodeProviderWorkerSrc = join(root, 'src', 'node-provider-worker.mjs')
 const nodeProviderProxySrc = join(root, 'src', 'node-provider-loopback-proxy.mjs')
+const bridgeAdapterSrc = join(root, 'src', 'node-provider-bridge-adapter.mjs')
+const bridgeProtocolSrc = join(root, 'src', 'node-provider-bridge-protocol.mjs')
 const roleManifestSrc = join(root, '..', '..', 'dsh', 'roles', 'builtin-roles.json')
 // #75 S-2b：内置 Outcome Preset 数据随 dist 分发（宿主只读下发，客户端不内嵌副本）
 const outcomePresetsSrc = join(root, '..', '..', 'docs', 'design', 'outcome-presets.json')
@@ -390,6 +393,7 @@ const stamp = {
   artifactManifest: sha256(artifactManifestBody),
   nodeProviderCore: sha256(nodeProviderCoreBody),
   nodeIsolationHostClient: sha256(nodeIsolationHostClientBody),
+  nodeModelPolicy: sha256(readFileSync(nodeModelPolicySrc)),
   nodeIsolation: sha256(nodeIsolationBody),
   nodeArtifacts: sha256(nodeArtifactsBody),
   exploreHandoff: sha256(exploreHandoffBody),
@@ -402,6 +406,8 @@ const stamp = {
   dashboardProjection: sha256(dashboardProjectionBody),
   nodeProviderWorker: sha256(nodeProviderWorkerBody),
   nodeProviderProxy: sha256(nodeProviderProxyBody),
+  nodeProviderBridgeAdapter: sha256(readFileSync(bridgeAdapterSrc)),
+  nodeProviderBridgeProtocol: sha256(readFileSync(bridgeProtocolSrc)),
   locales: dirStamp(localesSrc, '.json'),
   roles: dirStamp(rolesSrc, '.md'),
   // 打包脚本自身也计入：改了包装/压缩逻辑后产物必须重建
@@ -425,6 +431,7 @@ const requiredArtifacts = [
   join(dist, 'artifact-manifest.cjs'),
   join(dist, 'route.cjs'),
   join(dist, 'node-isolation-host-client.cjs'),
+  join(dist, 'node-model-policy.cjs'),
   join(dist, 'node-isolation.mjs'),
   join(dist, 'node-artifacts.mjs'),
   join(dist, 'explore-handoff.mjs'),
@@ -437,6 +444,8 @@ const requiredArtifacts = [
   join(dist, 'structured-output.mjs'),
   join(dist, 'node-provider-worker.mjs'),
   join(dist, 'node-provider-loopback-proxy.mjs'),
+  join(dist, 'node-provider-bridge-adapter.mjs'),
+  join(dist, 'node-provider-bridge-protocol.mjs'),
   join(dist, 'projection-core.cjs'),
   join(dist, 'role-library.cjs'),
   join(dist, 'builtin-roles.json'),
@@ -489,8 +498,7 @@ writeFileSync(
   // 这些服务激活前 apply，导致 RPC 路由或工具注册永久错过。
   // #122: subprocess 必须加入 inject——否则 apply 时 ctx.get('subprocess') 返回 undefined，
   // 导致删除模板/子进程调用等操作失败（子进程服务不可用）。
-  // 静态 host 需要等待 DSH 节点 provider 与凭据服务就绪后才注册；动态闭包从 src 声明同样的依赖。
-  `export const inject = ['webServer', 'tools', 'subprocess', 'subagents', 'credentials'];\n` +
+  `export const inject = ['webServer', 'tools', 'subprocess', 'subagents'];\n` +
   `export function apply(ctx) { return plugin.apply(ctx); }\n`
 )
 
@@ -528,6 +536,7 @@ copyFileSync(stateRecoveryCoreSrc, join(dist, 'state-recovery-core.cjs'))
 copyFileSync(artifactManifestSrc, join(dist, 'artifact-manifest.cjs'))
 copyFileSync(nodeProviderCoreSrc, join(dist, 'route.cjs'))
 copyFileSync(nodeIsolationHostClientSrc, join(dist, 'node-isolation-host-client.cjs'))
+copyFileSync(nodeModelPolicySrc, join(dist, 'node-model-policy.cjs'))
 copyFileSync(nodeIsolationSrc, join(dist, 'node-isolation.mjs'))
 copyFileSync(nodeArtifactsSrc, join(dist, 'node-artifacts.mjs'))
 copyFileSync(exploreHandoffSrc, join(dist, 'explore-handoff.mjs'))
@@ -541,6 +550,8 @@ copyFileSync(dashboardProjectionSrc, join(dist, 'dashboard-projection.cjs'))
 copyFileSync(structuredOutputSrc, join(dist, 'structured-output.mjs'))
 copyFileSync(nodeProviderWorkerSrc, join(dist, 'node-provider-worker.mjs'))
 copyFileSync(nodeProviderProxySrc, join(dist, 'node-provider-loopback-proxy.mjs'))
+copyFileSync(bridgeAdapterSrc, join(dist, 'node-provider-bridge-adapter.mjs'))
+copyFileSync(bridgeProtocolSrc, join(dist, 'node-provider-bridge-protocol.mjs'))
 // 角色库内核 + 内置角色清单：静态安装的可信加载源（host.js 只从 pluginRoot/dist 加载）
 copyFileSync(roleLibrarySrc, join(dist, 'role-library.cjs'))
 copyFileSync(roleManifestSrc, join(dist, 'builtin-roles.json'))

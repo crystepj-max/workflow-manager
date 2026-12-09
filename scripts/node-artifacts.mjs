@@ -1,7 +1,7 @@
 // 隔离节点的文件交接由宿主执行：声明输入只读拷贝，声明输出在节点结束后发布。
 // 模型进程始终不能写 canonical 目录，也不能读取其他节点未声明的证据。
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { prepareExploreHandoff, restoreExploreHandoff, finishExploreHandoff, failExploreHandoff } from './explore-handoff.mjs'
 
@@ -40,6 +40,26 @@ function canonicalRoot(binding) {
   const cwd = realpathSync(binding.cwd)
   const runDir = artifactPath(binding.runDir || ('.agent-runs/' + binding.taskId))
   return checkedPath(cwd, runDir)
+}
+
+// 机械门是受信宿主生产者，没有节点输出目录，也不接受自选文件名。
+export function constructionPreflightReport(binding, { markdown, expected_sha256: expected }) {
+  const canonical = canonicalRoot(binding)
+  const name = 'preflight-report.md'
+  const digest = (bytes) => createHash('sha256').update(bytes).digest('hex')
+  if (expected !== undefined) {
+    if (markdown !== undefined || !/^[a-f0-9]{64}$/.test(expected)) throw new Error('建设资格报告摘要无效')
+    const path = checkedPath(canonical, name)
+    const stat = lstatSync(path)
+    if (!stat.isFile() || stat.size > 65536 || digest(readFileSync(path)) !== expected) throw new Error('建设资格报告与宿主签发结果不匹配')
+    return { sha256: expected }
+  }
+  if (typeof markdown !== 'string' || !markdown.trim() || Buffer.byteLength(markdown) > 65536) throw new Error('建设资格报告为空或超出大小限制')
+  const target = checkedPath(canonical, name, true)
+  const temp = checkedPath(canonical, '.preflight-report-' + randomUUID())
+  writeFileSync(temp, markdown, { flag: 'wx', mode: 0o600 })
+  try { renameSync(temp, target) } finally { if (existsSync(temp)) unlinkSync(temp) }
+  return { sha256: digest(markdown) }
 }
 
 function outputDeclarations(node) {

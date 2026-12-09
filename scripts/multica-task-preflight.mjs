@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { execFileSync } from 'node:child_process'
 import { parseSpecVersion } from './task-card-parse.mjs'
 import { specOpenItemsZero, strictDefinitionCheck } from './task-definition-checks.mjs'
 import { MulticaTaskSourceError, readMulticaJsonMetadata, readMulticaTask } from './multica-task-source.mjs'
@@ -90,17 +91,35 @@ export async function runMulticaTaskPreflight(taskId, opts = {}) {
     fail('Multica spec_ref 必须是仓库内的相对路径。', 'MULTICA_SPEC_REF_INVALID', 'spec_ref')
     return resultForFailures(failures, reasons)
   }
-  if (!fs.existsSync(specPath)) {
-    fail(`Multica spec_ref 指向的文件不存在：${definition.spec_ref}`, 'MULTICA_SPEC_MISSING', 'spec_ref')
-    return resultForFailures(failures, reasons)
+  const baseRef = String(opts.baseRef || '').trim()
+  // 规格解析顺序：工作区现文件优先（隔离 worktree 已含任务分支内容）；
+  // 工作区缺失时按 base_ref 只读回读目标分支版本——机械门不要求规格先行合入主检出。
+  const gitShowAtBase = (refPath) => {
+    if (!baseRef) return null
+    try {
+      return execFileSync('git', ['-C', repo, 'show', `${baseRef}:${refPath}`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch {
+      return null
+    }
   }
-
+  const definitionCheckRel = path.join(path.dirname(definition.spec_ref), 'definition-check.md').split(path.sep).join('/')
   let spec
-  try {
-    spec = fs.readFileSync(specPath, 'utf8')
-  } catch {
-    fail(`无法读取 Multica spec_ref 指向的文件：${definition.spec_ref}`, 'MULTICA_SPEC_UNREADABLE', 'spec_ref')
-    return resultForFailures(failures, reasons)
+  let specSource = 'worktree'
+  if (fs.existsSync(specPath)) {
+    try {
+      spec = fs.readFileSync(specPath, 'utf8')
+    } catch {
+      fail(`无法读取 Multica spec_ref 指向的文件：${definition.spec_ref}`, 'MULTICA_SPEC_UNREADABLE', 'spec_ref')
+      return resultForFailures(failures, reasons)
+    }
+  } else {
+    spec = gitShowAtBase(definition.spec_ref)
+    if (spec === null) {
+      const where = baseRef ? `（工作区与 base_ref=${baseRef} 均未找到）` : ''
+      fail(`Multica spec_ref 指向的文件不存在：${definition.spec_ref}${where}`, 'MULTICA_SPEC_MISSING', 'spec_ref')
+      return resultForFailures(failures, reasons)
+    }
+    specSource = baseRef
   }
   const specVersion = parseSpecVersion(spec, specPath)
   if (!specVersion) fail('本地规格无法解析版本号。', 'MULTICA_SPEC_VERSION_MISSING', 'spec_ref')
@@ -113,11 +132,18 @@ export async function runMulticaTaskPreflight(taskId, opts = {}) {
     fail(`Run 绑定版本不一致：Run=${runBaseline}，Multica=${baseline}。`, 'MULTICA_RUN_BASELINE_MISMATCH', 'runBaseline')
   }
 
-  const definitionCheckPath = path.join(path.dirname(specPath), 'definition-check.md')
-  if (!fs.existsSync(definitionCheckPath)) {
-    fail(`Multica spec_ref 同目录缺少 definition-check.md：${definitionCheckPath}`, 'MULTICA_DEFINITION_CHECK_MISSING', 'definition-check')
+  let definitionCheckText = null
+  if (specSource === 'worktree') {
+    const definitionCheckPath = path.join(path.dirname(specPath), 'definition-check.md')
+    if (fs.existsSync(definitionCheckPath)) definitionCheckText = fs.readFileSync(definitionCheckPath, 'utf8')
   } else {
-    const check = strictDefinitionCheck(fs.readFileSync(definitionCheckPath, 'utf8'))
+    definitionCheckText = gitShowAtBase(definitionCheckRel)
+  }
+  if (definitionCheckText === null) {
+    const where = specSource === 'worktree' ? '工作区' : `base_ref ${baseRef}`
+    fail(`Multica spec_ref 同目录缺少 definition-check.md：${definition.spec_ref}（${where}）`, 'MULTICA_DEFINITION_CHECK_MISSING', 'definition-check')
+  } else {
+    const check = strictDefinitionCheck(definitionCheckText)
     if (!check.ok) fail(check.reason, 'MULTICA_DEFINITION_CHECK_INCOMPLETE', 'definition-check')
   }
   if (!specOpenItemsZero(spec)) fail('规格未声明未决产品事项=0。', 'MULTICA_SPEC_OPEN_ITEMS', 'spec_ref')
@@ -163,6 +189,8 @@ export async function runMulticaTaskPreflight(taskId, opts = {}) {
       workspace_role: definition.env_role,
       priority: issue.priority || null,
       spec_path: specPath,
+      spec_source: specSource,
+      spec_base_ref: specSource === 'worktree' ? null : baseRef,
     },
   }
 }

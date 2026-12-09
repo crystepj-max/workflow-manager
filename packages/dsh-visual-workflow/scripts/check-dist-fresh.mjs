@@ -55,9 +55,19 @@ if (!existsSync(join(root, 'dist', 'node-artifacts.mjs')) || stamp.nodeArtifacts
 for (const [key, source, target] of [
   ['exploreHandoff', join(root, '..', '..', 'scripts', 'explore-handoff.mjs'), 'explore-handoff.mjs'],
   ['exploreHandoffTemplate', join(root, '..', '..', 'templates', 'wf-explore.json'), 'explore-handoff-template.json'],
+  ...[
+    ['nodeProviderBridgeAdapter', 'node-provider-bridge-adapter.mjs'],
+    ['nodeProviderBridgeProtocol', 'node-provider-bridge-protocol.mjs'],
+    ['nodeProviderWorker', 'node-provider-worker.mjs'], ['nodeProviderProxy', 'node-provider-loopback-proxy.mjs'],
+  ].map(([key, target]) => [key, join(root, 'src', target), target]),
+  ...[
+    ['nodeIsolationLauncher', 'node-isolation-launcher.mjs'], ['nodeIsolation', 'node-isolation.mjs'],
+    ['nodeIsolationHostClient', 'node-isolation-host-client.cjs'],
+    ['nodeModelPolicy', 'node-model-policy.cjs'],
+  ].map(([key, target]) => [key, join(root, '..', '..', 'scripts', target), target]),
 ]) {
   const bundled = join(root, 'dist', target)
-  if (!existsSync(bundled) || stamp[key] !== sha256(source) || sha256(bundled) !== sha256(source)) fail('探索交接版本/语义映射缺失或未重建：' + target)
+  if (!existsSync(bundled) || stamp[key] !== sha256(source) || sha256(bundled) !== sha256(source)) fail('隔离执行运行件缺失或未重建：' + target)
 }
 // 角色库内核与清单也纳入新鲜度闸门：改内核/manifest 未重建 dist 时正式安装会加载过期逻辑
 const roleLibrary = sha256(roleLibraryPath)

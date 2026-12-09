@@ -8,12 +8,12 @@ import { dirname, join } from 'node:path'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const script = join(here, '..', 'template-binding-audit.mjs')
-// 四套正式内置绑定节点总数：construction 6 + diagnose 5 + optimize 4 + explore 4 = 19
-const EXPECTED_NODES = 19
+// 四套正式内置模型节点总数：construction 5 + diagnose 5 + optimize 4 + explore 4 = 18
+const EXPECTED_NODES = 18
 
 const BINDINGS = {
   'wf-construction-full-feature': {
-    preflight: { provider: 'deepseek-official', model: 'deepseek-flash' },
+    dev: { provider: 'deepseek-official', model: 'deepseek-flash' },
     review: { provider: 'deepseek-official', model: 'deepseek-v4-pro' },
     test: { provider: 'deepseek-official', model: 'deepseek-v4-pro' },
   },

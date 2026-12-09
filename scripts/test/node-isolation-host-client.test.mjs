@@ -2,6 +2,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { createRequire } from 'node:module'
+import { Duplex, PassThrough } from 'node:stream'
+import { createWorkerModelCarrier } from '../../packages/dsh-visual-workflow/src/node-provider-bridge-protocol.mjs'
 
 const require = createRequire(import.meta.url)
 const { createNodeIsolationHostClient, isolationFieldsOf, recordIsolation } = require('../node-isolation-host-client.cjs')
@@ -65,6 +67,7 @@ test('WFM-81 legacy attempts without segments still prevent a failed preparation
 
 function subprocessHandle() {
   const stdout = new EventEmitter()
+  const control = Object.assign(new EventEmitter(), { setEncoding() {}, write() {}, destroy() {} })
   let resolveDone
   let rejectDone
   const done = new Promise((resolve, reject) => { resolveDone = resolve; rejectDone = reject })
@@ -72,12 +75,16 @@ function subprocessHandle() {
   let waited = false
   const handle = {
     stdout,
+    control,
     done,
     terminate() { terminated = true },
     async waitForExit() { waited = true; return true },
   }
   return { handle, resolveDone, rejectDone, state: () => ({ terminated, waited }) }
 }
+
+const route = { provider: 'configured-subscription', model: 'selected' }
+const openModelBridge = async () => ({ resolveModel() {}, stream() {} })
 
 test('node isolation host client preserves the one-shot isolation host call contract', async () => {
   let invocation
@@ -96,16 +103,44 @@ test('node isolation host client preserves the one-shot isolation host call cont
   assert.equal(invocation.options.graceMs, 1200)
 })
 
+test('third-party worker starts using a trusted bridge without a DeepSeek credential', async () => {
+  const spawned = subprocessHandle()
+  spawned.handle.control = Object.assign(new EventEmitter(), { setEncoding() {}, write() {}, destroy() {} })
+  let spec
+  let opened
+  let disposed = 0
+  const payload = { sessionId: 'vwf-node-test', route: { provider: 'subscription', model: 'selected' }, context: { agent_cwd: '/workspace' } }
+  const client = createNodeIsolationHostClient({
+    workerPath: '/plugin/dist/node-provider-worker.mjs',
+    resolveNode: async () => '/runtime/node',
+    credentials: { resolve() { assert.fail('must not resolve any credential in worker launcher') } },
+    subprocess: { spawn(value) { spec = value; return spawned.handle } },
+    async openModelBridge(value) {
+      opened = value
+      return { resolveModel() {}, stream() {}, dispose() { disposed++ } }
+    },
+  })
+  const worker = await client('spawnProviderWorker', payload)
+  assert.deepEqual(opened, payload)
+  assert.equal(spec.stdio.control, 'pipe')
+  assert.equal(spec.env.DEEPSEEK_API_KEY, undefined)
+  assert.equal(spec.env.OPENAI_API_KEY, undefined)
+  spawned.resolveDone({ exitCode: 78, signal: null })
+  await assert.rejects(worker.accepted, /before prompt acceptance/)
+  await worker.dispose()
+  assert.equal(disposed, 1)
+})
+
 test('node isolation host client streams an isolated provider worker and waits for quiescence', async () => {
   const spawned = subprocessHandle()
   const signal = new AbortController().signal
-  const payload = { sessionId: 'session-test', context: { agent_cwd: '/workspace/evidence' }, prompt: [{ type: 'text', text: '审查。' }] }
+  const payload = { sessionId: 'vwf-node-test', route, context: { agent_cwd: '/workspace/evidence' }, prompt: [{ type: 'text', text: '审查。' }] }
   let spec
   const client = createNodeIsolationHostClient({
     scriptPath: '/repo/scripts/node-isolation-host.mjs',
     workerPath: '/plugin/dist/node-provider-worker.mjs',
     resolveNode: async () => '/runtime/node',
-    credentials: { resolve: async () => ({ value: 'fixture-deepseek-key', source: 'test' }) },
+    openModelBridge,
     subprocess: { spawn(value) { spec = value; return spawned.handle } },
   })
   const worker = await client('spawnProviderWorker', payload, { signal })
@@ -116,8 +151,9 @@ test('node isolation host client streams an isolated provider worker and waits f
   assert.equal(spec.stdio.stdout, 'pipe')
   assert.equal(spec.env.NODE_OPTIONS, undefined)
   assert.equal(spec.env.DSH_HOME, undefined)
-  assert.equal(spec.env.DEEPSEEK_API_KEY, 'fixture-deepseek-key', '真实 API 凭据只传给受信任 worker')
+  assert.equal(spec.env.DEEPSEEK_API_KEY, undefined, '模型凭据不能传给 worker')
   assert.equal(spec.env.OPENAI_API_KEY, undefined, '不得转发无关 provider 凭据')
+  assert.equal(spec.stdio.control, 'pipe')
 
   spawned.handle.stdout.emit('data', '{"type":"accepted"}\n')
   await worker.accepted
@@ -134,10 +170,10 @@ test('node isolation host client rejects a worker that exits before acceptance a
     scriptPath: '/repo/scripts/node-isolation-host.mjs',
     workerPath: '/plugin/dist/node-provider-worker.mjs',
     resolveNode: async () => '/runtime/node',
-    credentials: { resolve: async () => ({ value: 'fixture-deepseek-key', source: 'test' }) },
+    openModelBridge,
     subprocess: { spawn() { return spawned.handle } },
   })
-  const worker = await client('spawnProviderWorker', { sessionId: 'session-test', context: { agent_cwd: '/workspace' } })
+  const worker = await client('spawnProviderWorker', { sessionId: 'vwf-node-test', route, context: { agent_cwd: '/workspace' } })
   spawned.resolveDone({ exitCode: 78, signal: null })
   await assert.rejects(worker.accepted, /worker exited before prompt acceptance/)
   await assert.rejects(worker.result, /worker exited before prompt acceptance/)
@@ -151,10 +187,10 @@ test('node isolation host client reports a nonzero exit after prompt acceptance'
     scriptPath: '/repo/scripts/node-isolation-host.mjs',
     workerPath: '/plugin/dist/node-provider-worker.mjs',
     resolveNode: async () => '/runtime/node',
-    credentials: { resolve: async () => ({ value: 'fixture-deepseek-key', source: 'test' }) },
+    openModelBridge,
     subprocess: { spawn() { return spawned.handle } },
   })
-  const worker = await client('spawnProviderWorker', { sessionId: 'session-test', context: { agent_cwd: '/workspace' } })
+  const worker = await client('spawnProviderWorker', { sessionId: 'vwf-node-test', route, context: { agent_cwd: '/workspace' } })
   spawned.handle.stdout.emit('data', '{"type":"accepted"}\n')
   await worker.accepted
   spawned.resolveDone({ exitCode: 78, signal: null })
@@ -163,17 +199,92 @@ test('node isolation host client reports a nonzero exit after prompt acceptance'
   assert.deepEqual(spawned.state(), { terminated: false, waited: true })
 })
 
-test('node isolation host client refuses to start when the model credential is missing', async () => {
+test('node isolation host client refuses to start when the trusted bridge is missing', async () => {
   let spawned = false
   const client = createNodeIsolationHostClient({
     workerPath: '/plugin/dist/node-provider-worker.mjs',
     resolveNode: async () => '/runtime/node',
-    credentials: { resolve: async () => undefined },
     subprocess: { spawn() { spawned = true; throw new Error('must not spawn') } },
   })
   await assert.rejects(
-    client('spawnProviderWorker', { sessionId: 'session-test', context: { agent_cwd: '/workspace' } }),
-    /DeepSeek API 凭据不可用/,
+    client('spawnProviderWorker', { sessionId: 'vwf-node-test', route, context: { agent_cwd: '/workspace' } }),
+    /隔离节点模型桥不可用/,
   )
-  assert.equal(spawned, false, '凭据不可用时不得启动 worker 或模型请求')
+  assert.equal(spawned, false, '桥不可用时不得启动 worker 或模型请求')
+})
+
+function controlPair() {
+  const fromHost = new PassThrough()
+  const fromWorker = new PassThrough()
+  return [Duplex.from({ readable: fromWorker, writable: fromHost }), createWorkerModelCarrier(Duplex.from({ readable: fromHost, writable: fromWorker }))]
+}
+
+test('model bridge refuses foreign authority and attachment IDs, sanitizes quota and detects a missing finish', async (t) => {
+  const spawned = subprocessHandle()
+  const [control, carrier] = controlPair()
+  spawned.handle.control = control
+  const calls = []
+  const client = createNodeIsolationHostClient({
+    workerPath: '/plugin/dist/node-provider-worker.mjs', resolveNode: async () => '/runtime/node',
+    subprocess: { spawn: () => spawned.handle },
+    async openModelBridge() {
+      return { async resolveModel() { return { provider: route.provider, id: route.model, name: route.model, inputModalities: ['image', 'text'] } },
+        async *stream(request) {
+          calls.push(request)
+          if (calls.length === 1) yield { type: 'finish', reason: { kind: 'error', failure: { code: 'RATE_LIMIT', status: 429, message: 'Insufficient quota: fixture-secret' } } }
+          else yield { type: 'text-delta', index: 0, text: 'unterminated' }
+        } }
+    },
+  })
+  const worker = await client('spawnProviderWorker', { sessionId: 'vwf-node-test', route, context: { agent_cwd: '/workspace' } })
+  t.after(async () => { spawned.resolveDone({ exitCode: 78, signal: null }); await worker.dispose() })
+  const results = async (op, request) => { const found = []; for await (const item of carrier.call(op, request)) found.push(item); return found }
+  const [metadata] = await results('resolve')
+  assert.deepEqual(metadata.inputModalities, ['text'])
+  const messages = [{ role: 'user', content: [{ type: 'text', text: 'local' }] }]
+  await assert.rejects(results('stream', { messages, sessionId: 'host-other-session' }))
+  await assert.rejects(results('stream', { messages: [{ role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'host-secret' } }] }] }),
+    { failure: { code: 'BRIDGE_CONTENT_UNSUPPORTED', message: '节点模型调用失败（BRIDGE_CONTENT_UNSUPPORTED）' } })
+  assert.equal(calls.length, 0)
+  const [quota] = await results('stream', { messages, maxTokens: 27 })
+  assert.deepEqual(quota.reason.failure, { code: 'QUOTA', message: '节点模型调用失败（QUOTA）', status: 429 })
+  assert.equal(calls[0].maxTokens, 27)
+  assert.equal(calls[0].sessionId, 'vwf-node-test')
+  await assert.rejects(results('stream', { messages }), { failure: { code: 'STREAM_CLOSED', message: '节点模型调用失败（STREAM_CLOSED）' } })
+})
+
+test('worker control cancellation reaches upstream but does not cancel a node-scoped lease', async (t) => {
+  const spawned = subprocessHandle()
+  const [control, carrier] = controlPair()
+  spawned.handle.control = control
+  let cancelObserved
+  const cancelled = new Promise(resolve => { cancelObserved = resolve })
+  let disposed = false
+  const client = createNodeIsolationHostClient({
+    workerPath: '/plugin/dist/node-provider-worker.mjs', resolveNode: async () => '/runtime/node',
+    subprocess: { spawn: () => spawned.handle },
+    async openModelBridge() {
+      return {
+        async resolveModel() { return { provider: route.provider, id: route.model, name: route.model } },
+        async *stream(_request, signal) {
+          signal.addEventListener('abort', cancelObserved, { once: true })
+          yield { type: 'text-delta', index: 0, text: 'first' }
+          await cancelled
+        },
+        dispose() { disposed = true },
+      }
+    },
+  })
+  const worker = await client('spawnProviderWorker', { sessionId: 'vwf-node-test', route, context: { agent_cwd: '/workspace' } })
+  t.after(async () => { spawned.resolveDone({ exitCode: 78, signal: null }); await worker.dispose() })
+  const ctl = new AbortController()
+  const stream = carrier.call('stream', { messages: [{ role: 'user', content: [{ type: 'text', text: 'local' }] }] }, ctl.signal)
+  assert.deepEqual((await stream.next()).value, { type: 'text-delta', index: 0, text: 'first' })
+  ctl.abort()
+  await assert.rejects(stream.next(), { name: 'AbortError' })
+  await cancelled
+  const model = []
+  for await (const item of carrier.call('resolve')) model.push(item)
+  assert.equal(model[0].id, route.model)
+  assert.equal(disposed, false)
 })

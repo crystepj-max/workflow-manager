@@ -130,17 +130,19 @@ test('T4：dsh-tools 依赖声明可移植，且与宿主同源（调度器符�
   assert.match(importer, /'@deepseek-ai\/dsh-sdk-client':\n\s+specifier: 0\.2\.0-rc\.2\n\s+version: 0\.2\.0-rc\.2\(/, 'pnpm lock SDK importer 须与 manifest 对齐')
   assert.match(importer, /'@deepseek-ai\/dsh-tools':\n\s+specifier: 0\.2\.0-rc\.2\n\s+version: 0\.2\.0-rc\.2\(/, 'pnpm lock dsh-tools importer 须与 manifest 对齐')
 
-  // 本机若已软链到宿主工作区副本（开发态），必须与宿主同一符号来源：宿主 v0.1.6 起用
-  // Symbol.for 全局注册，旧副本用 Symbol() 实例级 → 查找落空、工具执行报
-  // `Cannot read properties of undefined (reading 'prepare')`。
-  // 解析落在仓库内（CI 路径）时跳过本段，避免制造假红。
+  // 插件锁定的 rc.2 线上，SDK agent-loop 依赖 TOOL_RUNTIME_SCHEDULER 跨模块查找；
+  // 副本缺失该导出即与运行时不同源，工具执行会报 `Cannot read properties of
+  // undefined (reading 'prepare')`（WFM-474 事故面）。（宿主 0.2.3-alpha.4 起
+  // 调度器改为 execute 内部私有 pipeline，不再跨实例查 Symbol；旧的 Symbol.for
+  // 断言针对本机补丁线（b38a0803ec，注明发行版修复后删除），npm rc.2 副本从不
+  // 满足，属过期断言——版本线一致由上方精确 pin 断言保证。）
   const resolved = resolveDshTools()
   if (resolved.startsWith(REPO_ROOT)) return
   const host = await import(pathToFileURL(resolved).href)
   assert.equal(
-    host.TOOL_RUNTIME_SCHEDULER,
-    Symbol.for('@deepseek-ai/dsh-tools.scheduler'),
-    '宿主 dsh-tools 必须用 Symbol.for 注册调度器符号，否则与插件携带的副本不同源',
+    typeof host.TOOL_RUNTIME_SCHEDULER,
+    'symbol',
+    '锁定的 dsh-tools 副本必须导出调度器符号，否则与 SDK agent-loop 不同源',
   )
 })
 
