@@ -1303,6 +1303,30 @@ test('vwf.models 无 llm 服务时返回空 providers', async () => {
   assert.deepEqual(r, { providers: [] })
 })
 
+test('vwf.models 按供应商和模型返回推理等级选项', async () => {
+  const { handlers } = loadHost({
+    llm: {
+      listProviders: async () => [{ id: 'glm' }],
+      listConfigurableProviders: async () => [{ settingsNs: 'llm-pi-ai', provider: 'glm' }],
+      listModels: async () => [{ id: 'glm-5.3-flash' }, { id: 'plain' }],
+      resolveModelInfo: async (_provider, model) => (
+        model === 'plain' ? { id: model } : { id: model, reasoning: { efforts: [{ id: 'high', name: '高' }, { id: '', name: '空' }] } }
+      ),
+    },
+  })
+  const r = await call(handlers, 'vwf.models')
+  assert.deepEqual(r, {
+    providers: [{
+      id: 'glm',
+      models: [
+        { id: 'glm-5.3-flash', efforts: [{ id: 'high', name: '高' }] },
+        { id: 'plain', efforts: [] },
+      ],
+    }],
+    unavailable: [],
+  })
+})
+
 test('vwf.state 未找到返回 found:false', async () => {
   const { handlers } = env()
   const r = await call(handlers, 'vwf.state', { runId: 'nope' })

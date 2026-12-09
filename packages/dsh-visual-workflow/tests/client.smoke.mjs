@@ -457,8 +457,9 @@ function makeRuntime() {
     switch (method) {
       case 'vwf.workflows.list':
         return state.wfList || [{ id: 'wf1', name: '测试流', description: 'seed', builtin: false, dsl: JSON.parse(JSON.stringify(SEED_DSL)) }]
+      // 宿主 vwf.models 新形态：模型带对象结构（恢复卡/模型设置共用此目录）；默认目录可注入
       case 'vwf.models':
-        return state.modelCatalog || { providers: [{ id: 'deepseek-official', models: ['deepseek-v4-pro', 'deepseek-v4-flash'] }] }
+        return state.modelCatalog || { providers: [{ id: 'deepseek-official', models: [{ id: 'deepseek-v4-pro', efforts: [] }, { id: 'deepseek-v4-flash', efforts: [] }] }] }
       case 'vwf.roles':
         // FEAT-86：读取失败必须与「没有角色」区分（规格 §11 边界）
         if (state.failRoles) return { ok: false, errors: [{ at: '$', message: '角色服务不可用' }] }

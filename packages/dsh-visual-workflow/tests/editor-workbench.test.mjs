@@ -106,7 +106,10 @@ function makeRuntime(opts) {
       case 'vwf.workflows.list':
         return state.list.map((w) => ({ id: w.id, name: w.name, description: w.description, builtin: !!w.builtin, dsl: w.dsl }))
       case 'vwf.models':
-        return options.modelCatalog || { providers: [{ id: 'deepseek-official', models: ['deepseek-v4-pro', 'deepseek-v4-flash'] }] }
+        // 对象形态为宿主现役响应；字符串目录仅旧回退夹具（恢复卡用例按 id 读 ID）
+        return options.modelCatalog
+          || (options.providers ? { providers: options.providers } : null)
+          || { providers: [{ id: 'deepseek-official', models: ['deepseek-v4-pro', 'deepseek-v4-flash'] }] }
       case 'vwf.roles':
         return { roles: ROLES }
       case 'vwf.runs.list':
@@ -669,6 +672,7 @@ test('V-7 内置模板：结构控件不可用并给出只读说明，另存为�
   assert.equal(activeTabOf(container), 'advanced', '内置模板同样可在三档之间切换查看')
   const kindSelect = container.querySelector('.vwf-wb-tabpanel select')
   assert.equal(kindSelect.disabled, true, '内置模板技术档字段同样不可编辑')
+  assert.ok(Array.from(container.querySelectorAll('.vwf-inspector select, .vwf-inspector input')).every((el) => el.disabled), '内置查看页不能改模型或推理等级')
 
   // 模型默认 / 覆盖入口不在自定义模板口径里扩展：流程库行内入口保持存在
   assert.ok(container.textContent.indexOf('模型设置') >= 0, '内置模板保留流程库「模型设置」入口')
@@ -683,6 +687,140 @@ test('V-7 自定义模板无模型默认 / 覆盖入口，节点结构可编辑'
   assert.equal(saveBtn.disabled, false, '自定义模板可保存')
   assert.ok(!container.querySelector('.vwf-inspector .vwf-wb-readonly'), '自定义模板无只读说明')
   assert.ok(container.textContent.indexOf('模型设置') < 0, '自定义模板不出现模型设置入口')
+})
+
+test('模型设置：推理等级按供应商和模型出选项，三个字段等宽对齐', async () => {
+  const { container, styleText } = await mountPage({
+    providers: [
+      { id: 'glm', models: [{ id: 'glm-5.3-flash', efforts: [{ id: 'high', name: '高' }, { id: 'low', name: '低' }] }] },
+      { id: 'deepseek-official', models: [{ id: 'deepseek-v4-flash', efforts: [{ id: 'xhigh', name: '极高' }] }] },
+    ],
+    dsl: BUILTIN_DSL,
+    list: [{ id: 'wf-builtin', name: '内置流程', description: '', builtin: true, dsl: JSON.parse(JSON.stringify(BUILTIN_DSL)) }],
+  })
+  await act(async () => {
+    byText(container, '模型设置').click()
+    await flush(); await flush()
+  })
+  const dialog = Array.from(container.querySelectorAll('dialog.vwf-editor-dialog')).find((d) => d.textContent.indexOf('模型设置') >= 0)
+  const css = compactCss(styleText.join('\n'))
+  assert.match(css, /\.vwf-ov\{[^}]*width:min\(800px/, '模型设置与设置页同宽')
+  assert.ok(dialog.classList.contains('vwf-ov'), '模型设置不使用大工作区宽度')
+  assert.match(css, /\.vwf-model-fields\{[^}]*grid-template-columns:repeat\(3,minmax\(0,1fr\)\)/, '三个字段等宽对齐')
+  assert.match(css, /\.vwf-model-fields>\.vwf-field\{[^}]*min-width:0/, '同一行控件可对齐且不溢出')
+  const row = dialog.querySelector('.vwf-model-row')
+  const fields = row.querySelector('.vwf-model-fields')
+  assert.equal(fields.children.length, 3, '供应商、模型、推理等级在同一行')
+  const selects = () => Array.from(row.querySelectorAll('select'))
+  assert.equal(row.querySelector('input'), null, '推理等级不再是手填文本框')
+  assert.equal(selects()[2].disabled, true, '未选模型前不能填写推理等级')
+  const selectSetter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
+  await act(async () => {
+    selectSetter.call(selects()[0], 'glm')
+    selects()[0].dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+    await flush()
+    selectSetter.call(selects()[1], 'glm-5.3-flash')
+    selects()[1].dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+    await flush()
+  })
+  const labels = Array.from(selects()[2].options).map((o) => o.textContent)
+  assert.deepEqual(labels.filter((x) => x === '高' || x === '低'), ['高', '低'], '选项来自当前供应商和模型')
+  await act(async () => {
+    selectSetter.call(selects()[2], 'high')
+    selects()[2].dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+    await flush()
+    selectSetter.call(selects()[0], 'deepseek-official')
+    selects()[0].dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+    await flush()
+  })
+  assert.equal(selects()[1].value, '', '换供应商后模型被清空')
+  assert.equal(selects()[2].disabled, true, '模型清空后推理等级不可选')
+  assert.equal(Array.from(selects()[2].options).some((o) => o.value === 'high'), false, '旧模型的推理等级不再出现')
+})
+
+test('模型设置：沿用预设时可改推理等级，换供应商后不保存旧模型', async () => {
+  const preset = JSON.parse(JSON.stringify(BUILTIN_DSL))
+  preset.nodes[0].model = { provider: 'A', model: 'm1' }
+  const { container, state } = await mountPage({
+    providers: [
+      { id: 'A', models: [{ id: 'm1', efforts: [{ id: 'high', name: '高' }] }] },
+      { id: 'B', models: [{ id: 'm2', efforts: [] }] },
+    ],
+    dsl: preset,
+    list: [{ id: 'wf-builtin', name: '内置流程', description: '', builtin: true, dsl: preset }],
+  })
+  await act(async () => { byText(container, '模型设置').click(); await flush(); await flush() })
+  const row = container.querySelector('[data-vwf-model-node="b1"]')
+  const selects = () => Array.from(row.querySelectorAll('select'))
+  const set = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
+  assert.equal(selects()[2].disabled, false, '沿用预设模型时可以单独设置推理等级')
+  await act(async () => {
+    set.call(selects()[2], 'high')
+    selects()[2].dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+    await flush()
+  })
+  await act(async () => { byText(container, '保存节点设置').click(); await flush(); await flush() })
+  assert.deepEqual(state.overrideCalls.at(-1).overrides.b1, { provider: 'A', model: 'm1', reasoningEffort: 'high' })
+  await act(async () => { byText(container, '模型设置').click(); await flush(); await flush() })
+  const again = container.querySelector('[data-vwf-model-node="b1"]')
+  const againSelects = () => Array.from(again.querySelectorAll('select'))
+  await act(async () => {
+    set.call(againSelects()[0], 'B')
+    againSelects()[0].dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+    await flush()
+    byText(container, '保存节点设置').click()
+    await flush(); await flush()
+  })
+  assert.equal(state.overrideCalls.length, 1, '旧模型不属于新供应商时不能保存')
+  assert.ok(byText(container, '保存节点设置').disabled, '旧模型不在新供应商目录时保存被禁用并要求重选')
+})
+
+test('模型设置：同名模型沿用不需要重选，$default 在场时单节点仍可保存', async () => {
+  // 场景 1：A/m1 → B/m1（同名模型在新目录中）→ 直接选 B/m1 的等级即可保存
+  const sameModel = JSON.parse(JSON.stringify(BUILTIN_DSL))
+  sameModel.nodes[0].model = { provider: 'A', model: 'm1' }
+  const { container, state } = await mountPage({
+    providers: [
+      { id: 'A', models: [{ id: 'm1', efforts: [{ id: 'high', name: '高' }] }] },
+      { id: 'B', models: [{ id: 'm1', efforts: [{ id: 'low', name: '低' }] }] },
+    ],
+    dsl: sameModel,
+    list: [{ id: 'wf-builtin', name: '内置流程', description: '', builtin: true, dsl: sameModel }],
+  })
+  await act(async () => { byText(container, '模型设置').click(); await flush(); await flush() })
+  let row = container.querySelector('[data-vwf-model-node="b1"]')
+  const set = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
+  const change = (el, v) => { set.call(el, v); el.dispatchEvent(new dom.window.Event('change', { bubbles: true })) }
+  await act(async () => {
+    change(Array.from(row.querySelectorAll('select'))[0], 'B')
+    await flush()
+    change(Array.from(row.querySelectorAll('select'))[2], 'low')
+    await flush()
+    byText(container, '保存节点设置').click()
+    await flush(); await flush()
+  })
+  assert.deepEqual(state.overrideCalls.at(-1).overrides.b1, { provider: 'B', model: 'm1', reasoningEffort: 'low' }, '同名模型沿用目录中的预设并保存新等级')
+  // 场景 2：已保存 $default + 单节点等级 → 修改后保存发出 RPC 且 $default 保留
+  state.overrides = { $default: { provider: 'A', model: 'm1' } }
+  state.overrideCalls = []
+  const base = JSON.parse(JSON.stringify(BUILTIN_DSL))
+  const { container: c2, state: s2 } = await mountPage({
+    providers: [{ id: 'A', models: [{ id: 'm1', efforts: [{ id: 'high', name: '高' }] }] }],
+    dsl: base,
+    list: [{ id: 'wf-builtin', name: '内置流程', description: '', builtin: true, dsl: base }],
+  })
+  s2.overrides = { $default: { provider: 'A', model: 'm1' } }
+  await act(async () => { byText(c2, '模型设置').click(); await flush(); await flush() })
+  const row2 = c2.querySelector('[data-vwf-model-node="b1"]')
+  await act(async () => {
+    change(Array.from(row2.querySelectorAll('select'))[2], 'high')
+    await flush()
+    byText(c2, '保存节点设置').click()
+    await flush(); await flush()
+  })
+  assert.equal(s2.overrideCalls.length, 1, '$default 在场时编辑节点可保存')
+  assert.deepEqual(s2.overrideCalls.at(-1).overrides.$default, { provider: 'A', model: 'm1' }, '$default 原样保留')
+  assert.deepEqual(s2.overrideCalls.at(-1).overrides.b1, { provider: 'A', model: 'm1', reasoningEffort: 'high' })
 })
 
 
@@ -720,7 +858,7 @@ test('V-7 内置模板模型设置兼容：默认 / 覆盖 / 单节点还原 / �
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set
       const selects = Array.from(rows()[rowIndex].querySelectorAll('select'))
-      assert.equal(selects.length, 2, '每行有 provider / model 两个选择器')
+      assert.equal(selects.length, 3, '每行有供应商、模型和推理等级三个选择器')
       setter.call(selects[0], 'deepseek-official')
       selects[0].dispatchEvent(new dom.window.Event('change', { bubbles: true }))
       await flush()

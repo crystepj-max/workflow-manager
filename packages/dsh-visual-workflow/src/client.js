@@ -156,7 +156,7 @@ body[data-ds-dark-theme], :root[data-ds-dark-theme] {
 /* @vwf-token-dark-end */
 /* 非颜色 token（间距 / 尺寸）：与主题无关，单处定义 */
 :root { --vwf-safe-gap:clamp(12px, 3vw, 32px); }
-.vwf-root { display:flex; flex-direction:column; gap:12px; font-size:13px; color:var(--vwf-text); }
+.vwf-root { display:flex; flex-direction:column; gap:12px; min-width:0; font-size:13px; color:var(--vwf-text); }
 /* 画布与嵌入层的滚动条统一由本作用域承担（原按容器逐个列举；角色详情、引用位置
    与角色管理滚动区一并纳入，不新增分叉规则）。 */
 .vwf-root ::-webkit-scrollbar { width:10px; height:10px; }
@@ -195,13 +195,17 @@ body[data-ds-dark-theme], :root[data-ds-dark-theme] {
 .vwf-badge { display:inline-block; padding:1px 8px; border-radius:99px; font-size:10px; border:1px solid var(--vwf-border-strong); color:var(--vwf-text-2); }
 .vwf-badge.accent { color:var(--vwf-accent); border-color:currentColor; }
 .vwf-list { display:flex; flex-direction:column; gap:8px; }
-/* 模型设置每节点一块（原型 modelRow）：名称 + 默认/覆盖徽标同行，默认值一行，两个字段并排 */
-.vwf-model-row { padding:10px 12px; border:1px solid var(--vwf-border); border-radius:10px; background:var(--vwf-canvas); }
+/* 模型设置每节点一块：标题与徽标两端对齐，三个字段等宽对齐。侧栏放不下三列时改为纵向对齐。 */
+.vwf-model-row { padding:12px; border:1px solid var(--vwf-border); border-radius:10px; background:var(--vwf-canvas); }
 .vwf-two-fields { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
-.vwf-list-item { display:flex; align-items:center; gap:10px; padding:10px 12px; border:1px solid var(--vwf-border); border-radius:10px; background:var(--vwf-canvas); }
+.vwf-model-fields { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:12px; align-items:end; margin-top:12px; }
+.vwf-model-fields > .vwf-field { margin-top:0; min-width:0; }
+.vwf-model-row-foot { display:flex; justify-content:flex-end; align-items:center; margin-top:12px; }
+.vwf-inspector .vwf-model-fields { grid-template-columns:1fr; }
+.vwf-list-item { display:flex; align-items:center; flex-wrap:wrap; gap:10px; min-width:0; padding:10px 12px; border:1px solid var(--vwf-border); border-radius:10px; background:var(--vwf-canvas); }
 .vwf-list-item:hover { border-color:var(--vwf-border-strong); }
 .vwf-list-name { font-weight:600; font-size:13px; }
-.vwf-list-desc { color:var(--vwf-text-2); font-size:11px; margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:520px; }
+.vwf-list-desc { color:var(--vwf-text-2); font-size:11px; margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .vwf-field { display:flex; flex-direction:column; gap:4px; margin-top:10px; }
 .vwf-field-label { display:flex; align-items:center; gap:5px; font-size:12px; font-weight:500; color:var(--vwf-text-2); }
 .vwf-field-label .req { color:var(--vwf-err); }
@@ -209,6 +213,10 @@ body[data-ds-dark-theme], :root[data-ds-dark-theme] {
 .vwf-help { display:inline-flex; align-items:center; justify-content:center; width:14px; height:14px; border-radius:99px; border:1px solid var(--vwf-border-strong); color:var(--vwf-text-3); font-size:9px; cursor:help; }
 .vwf-input, .vwf-select, .vwf-textarea { padding:6px 9px; border:1px solid var(--vwf-border-ctl); border-radius:8px; background:var(--vwf-surface); color:var(--vwf-text); font:inherit; font-size:12px; width:100%; box-sizing:border-box; }
 .vwf-select { appearance:auto; }
+.vwf-select.vwf-select-fit { width:max-content; max-width:100%; field-sizing:content; }
+.vwf-two-fields > .vwf-field { min-width:0; }
+.vwf-card.vwf-inspector { overflow:auto; min-height:0; max-height:100%; }
+.vwf-override-body { flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; padding:0 2px 12px; }
 .vwf-textarea { resize:vertical; line-height:1.5; }
 .vwf-mono { font-family:var(--dsw-font-family-mono, ui-monospace, SFMono-Regular, Consolas, monospace); }
 .vwf-input.err, .vwf-select.err, .vwf-textarea.err { border-color:var(--vwf-err); }
@@ -216,7 +224,8 @@ body[data-ds-dark-theme], :root[data-ds-dark-theme] {
 .vwf-ok-line { color:var(--vwf-ok); font-size:11px; margin-top:2px; }
 .vwf-section { border:1px solid var(--vwf-border); border-radius:10px; background:var(--vwf-surface); padding:10px 12px; margin-top:10px; }
 .vwf-subsection { border:1px solid var(--vwf-border); border-radius:8px; background:var(--vwf-canvas); padding:10px 12px; margin-top:10px; }
-.vwf-editor-dialog { --vwf-editor-safe-gap:var(--vwf-safe-gap); position:fixed; inset:var(--vwf-editor-safe-gap); z-index:900; width:min(1440px, calc(100vw - var(--vwf-editor-safe-gap) - var(--vwf-editor-safe-gap))); height:min(920px, calc(100vh - var(--vwf-editor-safe-gap) - var(--vwf-editor-safe-gap))); max-width:none; max-height:none; margin:auto; padding:0; border:1px solid var(--vwf-border); border-radius:18px; background:var(--vwf-surface); color:var(--vwf-text); box-shadow:0 24px 80px rgba(0,0,0,.48); overflow:hidden; }
+.vwf-editor-dialog { --vwf-editor-safe-gap:var(--vwf-safe-gap); position:fixed; inset:var(--vwf-editor-safe-gap); z-index:900; width:min(1440px, calc(100vw - 2*var(--vwf-editor-safe-gap))); height:min(920px, calc(100vh - 2*var(--vwf-editor-safe-gap))); max-width:none; max-height:none; margin:auto; padding:0; border:1px solid var(--vwf-border); border-radius:18px; background:var(--vwf-surface); color:var(--vwf-text); box-shadow:0 24px 80px rgba(0,0,0,.48); overflow:hidden; }
+.vwf-ov{width:min(800px,calc(100vw - 48px));height:min(760px,calc(100vh - 48px))}
 .vwf-editor-dialog[open] { display:flex; flex-direction:column; }
 .vwf-editor-dialog::backdrop { background:var(--vwf-mask); backdrop-filter:blur(2px); }
 .vwf-editor-head { display:flex; align-items:center; gap:10px; padding:12px 16px; border-bottom:1px solid var(--vwf-border); flex:0 0 auto; }
@@ -564,8 +573,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
     ))
     // 大工作区层 dialog 的公共属性（详情 / 编辑器 / 模型覆盖三处打开层共用）。
     // onClose 与「点遮罩 / Esc」的关闭不同：详情层只在自己仍处于详情视图时回列表。
-    const bigDialogProps = (ref, label, dismiss, onClose) => ({
-      className: 'vwf-editor-dialog',
+    const bigDialogProps = (ref, label, dismiss, onClose, extra) => ({
+      className: 'vwf-editor-dialog' + (extra || ''),
       ref: ref,
       'aria-label': label,
       onClick: (ev) => { if (ev.target === ev.currentTarget) dismiss() },
@@ -1009,6 +1018,25 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       )
     }
 
+    function modelEntries(providers, providerId) {
+      const hit = (providers || []).find((p) => p && p.id === providerId)
+      return ((hit && hit.models) || []).map((m) => (typeof m === 'string' ? { id: m, efforts: [] } : { id: String((m && m.id) || ''), efforts: (m && m.efforts) || [] })).filter((m) => m.id)
+    }
+    function effortsFor(providers, providerId, modelId) {
+      const hit = modelEntries(providers, providerId).find((m) => m.id === modelId)
+      return hit ? hit.efforts.filter((e) => e && e.id) : []
+    }
+    function ReasonSelect(props) {
+      const known = effortsFor(props.providers, props.provider, props.model)
+      const saved = String(props.value || '').trim()
+      const efforts = saved && !known.some((e) => e.id === saved) ? known.concat([{ id: saved, name: saved }]) : known
+      return h(VwfSelect, {
+        value: saved,
+        disabled: !!props.disabled || !(props.provider && props.model && efforts.length),
+        options: [{ value: '', label: !props.provider ? t('reasoningNeedProvider') : !props.model ? t('reasoningNeedModel') : efforts.length ? t('modelOverrideKeepDefault') : t('reasoningNone') }].concat(efforts.map((e) => ({ value: e.id, label: e.name || e.id }))),
+        onChange: props.onChange,
+      })
+    }
     function VwfSelect(props) {
       // 支持分组选项：option 带 group 时按连续 group 渲染 <optgroup>（角色选择区分
       // 内置/自定义；无 group 的选项（占位、兜底值）平铺在 optgroup 之外）。
@@ -1026,7 +1054,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         }
       }
       return h('select', {
-        className: 'vwf-select' + (props.invalid ? ' err' : ''),
+        className: 'vwf-select' + (props.className ? ' ' + props.className : '') + (props.invalid ? ' err' : ''),
         value: props.value,
         disabled: !!props.disabled,
         title: props.title || '',
@@ -1955,10 +1983,15 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         }
       }
 
-      // provider/model 选项（vwf.models 数据源；当前值不在列表时保留显示）
+      // provider/model 选项（vwf.models 数据源；当前值不在列表时由 modelChoices 兜底展示为禁用项，
+      // 不可选给其他节点——旧 ACP/缺席值仅作当前值显示）
       const providers = props.modelCatalog?.providers || []
       const curProv = node.model && node.model.provider ? node.model.provider : ''
       const curModel = node.model && node.model.model ? node.model.model : ''
+      const curReason = node.model && typeof node.model.reasoningEffort === 'string' ? node.model.reasoningEffort : ''
+      const withReason = (model, reasoningEffort = curReason) => (
+        reasoningEffort ? { ...model, reasoningEffort } : model
+      )
       const provOpts = providers.map(p => p.id)
       const modelOpts = (providers.find(p => p.id === curProv) || {}).models || []
 
@@ -2188,23 +2221,29 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             onChange: (ev) => { if (!ro) props.onUpdate(node.id, { items: ev.target.value }) },
           })
         ) : null,
-        // AI 服务与模型：技术信息按契约收进高级层；内置模板的默认 / 覆盖入口在流程库侧
+        // AI 服务与模型：技术信息按契约收进高级层；内置模板的默认 / 覆盖入口在流程库侧。
+        // 三个字段同一行对齐；推理等级选项来自 vwf.models 的 efforts（本分支功能）。
         node.mechanical ? mutedDiv(t('mechanicalNoModel')) : h(React.Fragment, null,
           h(Field, { label: t('agent'), required: true, help: t('wbAgentHelp'), errors: errorsFor('model.provider') },
             h(VwfSelect, {
+              className: 'vwf-select-fit',
               value: curProv,
               options: [{ value: '', label: t('selectAgent') }].concat(modelChoices(provOpts, curProv)),
               disabled: ro || !provOpts.length, title: ro ? t('wbBuiltinStructureReadonly') : '',
-              onChange: (v) => { if (!ro) props.onUpdate(node.id, { model: { provider: v || undefined, model: undefined } }) },
+              onChange: (v) => { if (!ro) props.onUpdate(node.id, { model: withReason({ provider: v || undefined, model: undefined }, '') }) },
             })
           ),
           h(Field, { label: t('model'), required: true, errors: errorsFor('model.model') },
             h(VwfSelect, {
+              className: 'vwf-select-fit',
               value: curModel,
               options: [{ value: '', label: t('selectModel') }].concat(modelChoices(modelOpts, curModel)),
               disabled: ro || !modelOpts.length, title: ro ? t('wbBuiltinStructureReadonly') : '',
-              onChange: (v) => { if (!ro) props.onUpdate(node.id, { model: { provider: curProv || undefined, model: v || undefined } }) },
+              onChange: (v) => { if (!ro) props.onUpdate(node.id, { model: withReason({ provider: curProv || undefined, model: v || undefined }, effortsFor(providers, curProv, v).some((e) => e.id === curReason) ? curReason : '') }) },
             })
+          ),
+          h(Field, { label: t('reasoningEffort'), help: t('reasoningEffortHelp') },
+            h(ReasonSelect, { providers, provider: curProv, model: curModel, value: curReason, disabled: ro, onChange: (v) => { if (!ro) props.onUpdate(node.id, { model: withReason({ provider: curProv || undefined, model: curModel || undefined }, v) }) } })
           ),
           modelNotice(props.modelCatalog, curProv, curModel),
           mutedDiv(t('wbModelScopeNote'), { marginTop: 2 })
@@ -4750,7 +4789,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                   const pm = lrProviderModel[nid] || {}, dr = modelDraft[nid] || {}
                   const chosen = dr.provider || pm.provider || ''
                   const model = dr.model !== undefined ? dr.model : pm.model || ''
-                  const models = modelsOf(chosen)
+                  const models = modelEntries(catalogProviders, chosen).map((m) => m.id)
                   return h('tr', { key: nid },
                     h('td', null, nid),
                     h('td', null, (pm.provider || 'default') + ' / ' + (pm.model || 'default'), modelNotice(modelCatalog, pm.provider, pm.model)),
@@ -4768,7 +4807,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           const d = modelDraft[nid] || {}
           if (!d.provider && !d.model) continue
           const pm = lrProviderModel[nid] || {}
-          if (!modelsOf(d.provider || pm.provider).includes(d.model || (d.provider === pm.provider ? pm.model : ''))) { incomplete = true; continue }
+          const listed = modelEntries(catalogProviders, d.provider || pm.provider).map((m) => m.id)
+          if (!listed.includes(d.model || (d.provider === pm.provider ? pm.model : ''))) { incomplete = true; continue }
           ov[nid] = Object.fromEntries(Object.entries(d).filter(([, v]) => v))
         }
         const hasOv = Object.keys(ov).length > 0
@@ -4935,7 +4975,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         const v = d[k]
         const provider = String((v && v.provider) || '').trim()
         const model = String((v && v.model) || '').trim()
-        if (provider && model) a[k] = { provider, model }
+        const reasoningEffort = String((v && v.reasoningEffort) || '').trim()
+        if (provider && model) a[k] = reasoningEffort ? { provider, model, reasoningEffort } : { provider, model }
         return a
       }, {}))
       useDialogOpen(ovDialogRef, ovId, { attrFallback: true, allowNoRef: true })
@@ -4944,8 +4985,13 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         host.call('vwf.workflows.modelOverride.get', { id: w.id }).then((r) => {
           const saved = (r && r.ok && r.overrides) || {}
           const draft = {}
-          if (saved['$default']) draft['$default'] = { provider: saved['$default'].provider, model: saved['$default'].model }
-          for (const n of ((w.dsl && w.dsl.nodes) || [])) if (!n.mechanical && saved[n.id]) draft[n.id] = { provider: saved[n.id].provider, model: saved[n.id].model }
+          const keepModel = (row) => {
+            const next = { provider: row.provider, model: row.model }
+            if (typeof row.reasoningEffort === 'string' && row.reasoningEffort.trim()) next.reasoningEffort = row.reasoningEffort
+            return next
+          }
+          if (saved['$default']) draft['$default'] = keepModel(saved['$default'])
+          for (const n of ((w.dsl && w.dsl.nodes) || [])) if (!n.mechanical && saved[n.id]) draft[n.id] = keepModel(saved[n.id])
           setOvW(w); setOvDraft(draft); setOvSaved(ovNorm(ovResolvedOf(w, draft))); setOvConfirm(null); setOvId(w.id)
         }).catch((e) => setMsg(t('modelOverrideLoadFailed') + String(e)))
       }
@@ -4955,7 +5001,13 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         if (ovNorm(ovDraft) !== ovSaved) { setOvConfirm('close'); return }
         closeOv()
       }
-      const ovSet = (k, field, v) => setOvDraft((d) => ({ ...d, [k]: field === 'provider' ? { provider: v, model: '' } : { ...d[k], model: v } }))
+      const ovSet = (k, field, v) => setOvDraft((d) => ({ ...d, [k]: { ...(d[k] || {}), [field]: v } }))
+      const ovSetProvider = (k, v) => setOvDraft((d) => ({ ...d, [k]: { ...(d[k] || {}), provider: v, model: '', reasoningEffort: '' } }))
+      const ovSetModel = (k, v) => setOvDraft((d) => {
+        const row = d[k] || {}
+        const keep = effortsFor(providers, row.provider, v).some((e) => e.id === row.reasoningEffort)
+        return { ...d, [k]: { ...row, model: v, reasoningEffort: keep ? row.reasoningEffort : '' } }
+      })
       // 「还原本节点默认」（FEAT-101 V-7，原型 reset-node-model）＝删掉该节点的草稿项。
       // 不能写成「两列同时留空」：留空列的口径是「沿用该行当前默认」，节点有预设时会被
       // 解析回预设值，于是行仍算覆盖、保存反而把预设固化成了显式覆盖（还原不生效）。
@@ -4971,15 +5023,28 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       // 解析草稿为最终覆盖（留空列 = 沿用该行当前默认，UAT 反馈：只切 model 不动 provider）
       const ovResolvedOf = (w, draft) => {
         const models = (w && w.dsl && w.dsl.bindings && w.dsl.bindings.models && typeof w.dsl.bindings.models === 'object') ? w.dsl.bindings.models : {}
+        const def = (draft || {})['$default'] || null
         const out = {}
-        for (const n of ((w && w.dsl && w.dsl.nodes) || [])) {
-          if (n.mechanical) continue
-          const d = (draft || {})[n.id]
+        for (const k of Object.keys(draft || {})) {
+          if (k !== '$default') {
+            const n = (w && w.dsl && w.dsl.nodes || []).find((x) => x && x.id === k)
+            if (n && n.mechanical) continue
+          }
+          const d = (draft || {})[k]
           if (!d) continue
-          const eff = (n.model && (n.model.provider || n.model.model)) ? n.model : (models[n.id] || null)
+          const n = (w && w.dsl && w.dsl.nodes || []).find((x) => x && x.id === k)
+          // 有效绑定与运行时 composeModelBindings 同构：显式节点覆盖优先，$default 兜底。
+          const tplEff = k === '$default' ? null : (n && (n.model && (n.model.provider || n.model.model)) ? n.model : (models[k] || null))
+          const eff = k === '$default' ? null : (def ? { provider: def.provider, model: def.model } : tplEff)
           const provider = String(d.provider || '').trim() || (eff ? String(eff.provider || '') : '')
-          const model = String(d.model || '').trim() || (provider === eff?.provider ? String(eff.model || '') : '')
-          if (provider && model) out[n.id] = { provider, model }
+          const listed = provider ? modelEntries(providers, provider).map((m) => m.id) : []
+          const picked = String(d.model || '').trim()
+          const inherited = eff ? String(eff.model || '') : ''
+          // 与 ovRows 的占位/等级选择同一规则：预设模型在新供应商目录中时沿用，
+          // 不在（或显式重选）时以草稿为准；目录缺失（回退文本输入）不拦截。
+          const model = picked || ((listed.length ? listed.includes(inherited) : true) ? inherited : '')
+          const reasoningEffort = String(d.reasoningEffort || '').trim()
+          if (provider && model) out[k] = reasoningEffort ? { provider, model, reasoningEffort } : { provider, model }
         }
         return out
       }
@@ -5239,34 +5304,55 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       // 两列下拉的「沿用默认」各自带出本列实际值；旧路由只展示，不加入其他节点选项。
       const ovRows = () => {
         const models = (ovW && ovW.dsl && ovW.dsl.bindings && ovW.dsl.bindings.models && typeof ovW.dsl.bindings.models === 'object') ? ovW.dsl.bindings.models : {}
+        const defRow = (ovDraft || {})['$default'] || null
         const provList = (providers || []).map(p => p.id)
-        const modelsOfProv = (pid) => (((providers || []).find(p => p.id === pid) || {}).models || [])
+        const modelsOfProv = (pid) => modelEntries(providers, pid).map((m) => m.id)
+        const resolved = ovResolvedOf(ovW, ovDraft)
         return ((ovW && ovW.dsl && ovW.dsl.nodes) || []).filter(n => !n.mechanical).map((n) => {
-          const eff = (n.model && (n.model.provider || n.model.model)) ? n.model : (models[n.id] || null)
+          const tplEff = (n.model && (n.model.provider || n.model.model)) ? n.model : (models[n.id] || null)
+          // $default 兜底在场时它就是该节点的有效绑定（与保存/运行时同构）
+          const eff = defRow ? { provider: defRow.provider, model: defRow.model } : tplEff
           const d = (ovDraft || {})[n.id] || {}
-          const provKeep = t('modelOverrideKeepDefault') + '（' + (eff ? eff.provider : t('modelOverrideInherit')) + '）'
+          const isOver = !!resolved[n.id]
+          const hasDefault = !!defRow
+          // $default 兜底在场时，节点行不显式改 = 沿用 $default，仍按覆盖计（还原行即删除行、保存回到 $default）。
+          const isOverRow = isOver || (hasDefault && Object.keys(d).length > 0)
+          // 占位、等级选择与保存共用同一解析结果：模型列「沿用默认」显示的是有效值，
+          // 等级按有效供应商/模型出选项；旧模型不在新供应商目录时有效模型为空，
+          // 等级暂不可选，保存拦截并要求重选。
           const curProv = String(d.provider || '').trim() || (eff ? String(eff.provider || '') : '')
-          const keepModel = !d.provider || curProv === eff?.provider
-          const modelKeep = keepModel ? t('modelOverrideKeepDefault') + '（' + (eff ? eff.model : t('modelOverrideInherit')) + '）' : t('selectModel')
-          const isOver = !!ovResolved[n.id]
-          const availableModels = modelsOfProv(curProv)
-          const provCtl = h(VwfSelect, { value: d.provider || '', disabled: !provList.length, options: [{ value: '', label: provKeep }].concat(modelChoices(provList, d.provider)), onChange: (v) => ovSet(n.id, 'provider', v) })
-          const modelCtl = h(VwfSelect, { value: d.model || '', disabled: !availableModels.length, options: [{ value: '', label: modelKeep }].concat(modelChoices(availableModels, d.model)), onChange: (v) => ovSet(n.id, 'model', v) })
+          const inherited = eff ? String(eff.model || '') : ''
+          const curModel = String(d.model || '').trim() || (modelsOfProv(curProv).includes(inherited) ? inherited : '')
+          const provKeep = t('modelOverrideKeepDefault') + '（' + (eff ? eff.provider : t('modelOverrideInherit')) + '）'
+          const modelKeep = d.model || !curModel
+            ? t('modelOverrideKeepDefault') + '（' + (eff ? eff.model : t('modelOverrideInherit')) + '）'
+            : t('modelOverrideKeepDefault') + '（' + curModel + '）'
+          const provCtl = provList.length
+            ? h(VwfSelect, { className: 'vwf-select-fit', value: d.provider || '', options: [{ value: '', label: provKeep }].concat(modelChoices(provList, d.provider)), onChange: (v) => ovSetProvider(n.id, v) })
+            : h('input', { className: monoInputClass, value: d.provider || '', placeholder: provKeep, onChange: (ev) => ovSetProvider(n.id, ev.target.value) })
+          const modelCtl = provList.length
+            ? h(VwfSelect, { className: 'vwf-select-fit', value: d.model || '', options: [{ value: '', label: modelKeep }].concat(modelChoices(modelsOfProv(curProv), d.model)), onChange: (v) => ovSetModel(n.id, v) })
+            : h('input', { className: monoInputClass, value: d.model || '', placeholder: modelKeep, onChange: (ev) => ovSet(n.id, 'model', ev.target.value) })
           return h('div', { key: 'ov-row-' + n.id, className: 'vwf-model-row', 'data-vwf-model-node': n.id },
             h('div', { className: rowClass, style: { justifyContent: 'space-between', gap: 6 } },
               h('div', { className: 'vwf-list-name' }, (n.label || n.id) + '（' + n.id + '）'),
-              isOver
+              isOverRow
                 ? h('span', { className: badgeClass, style: { color: 'var(--vwf-info)' } }, t('modelOverrideBadge'))
                 : h('span', { className: badgeClass }, t('modelOverrideDefaultBadge'))
             ),
             // 该节点预设即「默认」，覆盖后仍以此行为准（原型：默认：<供应商> / <模型>）
             h('div', { className: 'vwf-muted-sm vwf-mono' }, t('modelOverrideDefaultLine') + '：' + (eff ? eff.provider + ' / ' + eff.model : t('modelOverrideInherit'))),
-            modelNotice(modelCatalog, curProv, d.model || (keepModel ? eff?.model : '')),
-            h('div', { className: 'vwf-two-fields' },
+            modelNotice(modelCatalog, curProv, curModel),
+            h('div', { className: 'vwf-model-fields' },
               h(Field, { label: t('modelOverrideProvider') }, provCtl),
-              h(Field, { label: t('modelOverrideModel') }, modelCtl)
+              h(Field, { label: t('modelOverrideModel') }, modelCtl),
+              h(Field, { label: t('reasoningEffort'), help: t('reasoningEffortHelp') },
+                h(ReasonSelect, { providers, provider: curProv, model: curModel, value: d.reasoningEffort || '', onChange: (v) => ovSet(n.id, 'reasoningEffort', v) })
+              )
             ),
-            h('button', { className: smallButtonClass, disabled: ovBusy || (!isOver && !d.provider), onClick: () => ovClearRow(n.id) }, t('modelOverrideResetRow'))
+            h('div', { className: 'vwf-model-row-foot' },
+              h('button', { className: smallButtonClass, disabled: ovBusy || !isOverRow, onClick: () => ovClearRow(n.id) }, t('modelOverrideResetRow'))
+            )
           )
         })
       }
@@ -5303,7 +5389,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             h('button', { className: btnClass, onClick: onNew }, '＋ ' + t('newTemplate')),
             h('button', { className: btnClass, onClick: refresh }, t('refresh')),
             h('input', {
-              className: inputClass, style: { width: 220, marginLeft: 'auto' },
+              className: inputClass, style: { width: 'min(220px, 100%)', marginLeft: 'auto' },
               value: tplFilter, placeholder: t('wbLibraryFilter'), 'aria-label': t('wbLibraryFilter'),
               onChange: (ev) => setTplFilter(ev.target.value),
             }),
@@ -5391,14 +5477,14 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             )
           ) : null
         ) : null,
-        ovId && ovW ? h('dialog', bigDialogProps(ovDialogRef, t('modelOverride'), requestCloseOv, closeOv),
+        ovId && ovW ? h('dialog', bigDialogProps(ovDialogRef, t('modelOverride'), requestCloseOv, closeOv, ' vwf-ov'),
           h('div', { className: 'vwf-editor-head' },
             h('strong', null, t('modelOverrideTitle') + ' · ' + (ovW.name || ovW.id)),
             h('span', { className: badgeClass }, ovW.id),
             h('span', { className: spacerClass }),
             h('button', { className: smallButtonClass, onClick: requestCloseOv }, t('close'))
           ),
-          h('div', { className: 'vwf-editor-body' },
+          h('div', { className: 'vwf-override-body' },
             mutedDiv(t('modelOverrideHelp'), { marginBottom: 8 }),
             h('div', { className: 'vwf-list' }, ovRows())
           ),

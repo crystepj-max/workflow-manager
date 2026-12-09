@@ -28,12 +28,18 @@ export function createProviderRoutes(input = {}) {
     const override = overrides[node.id] || overrides.$default || {}
     const provider = typeof override.provider === 'string' && override.provider ? override.provider : (typeof base.provider === 'string' ? base.provider : '')
     const model = typeof override.model === 'string' && override.model ? override.model : (typeof base.model === 'string' ? base.model : '')
+    // 等级以本次生效绑定为准：覆盖显式带的等级优先；未带时仅当绑定未变才沿用
+    // 冻结值（换模型继承旧等级会让新模型收到不适用的 reasoningEffort）。
+    const sameBinding = provider === base.provider && model === base.model
+    const activeReason = typeof override.reasoningEffort === 'string' ? override.reasoningEffort : (sameBinding && typeof base.reasoningEffort === 'string' ? base.reasoningEffort : '')
+    const reasoningEffort = activeReason.trim()
     let token
     do { token = randomBytes(32).toString('hex') } while (routes.some((route) => route.token === token))
     routes.push({
       token, logicalRunId: input.logical_run_id, workRoot: input.work_root, nodeId: node.id,
       nodeFolderId: 'route-' + token.slice(0, 24), attributionFolderId: 'route-' + token.slice(0, 24) + '-attribution',
       profile: node.profile, nodeCapabilities: node.node_capabilities || null, provider, model,
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       isolationGuarantee: input.isolation_guarantee,
       ...(handoffContract ? { handoffContract } : {}),
     })

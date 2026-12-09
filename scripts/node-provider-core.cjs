@@ -303,6 +303,7 @@ async function start(request, dependencies = {}) {
   }
   const agentOptions = {}
   if (typeof options.reasoningEffort === 'string') agentOptions.reasoningEffort = options.reasoningEffort
+  else if (typeof resolved.route.reasoningEffort === 'string' && resolved.route.reasoningEffort) agentOptions.reasoningEffort = resolved.route.reasoningEffort
   if (Number.isSafeInteger(options.maxTokens) && options.maxTokens > 0) agentOptions.maxTokens = options.maxTokens
   const payload = {
     sessionId,

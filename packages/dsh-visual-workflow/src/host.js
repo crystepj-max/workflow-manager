@@ -427,7 +427,12 @@ return {
         const provider = typeof v.provider === 'string' ? v.provider.trim() : ''
         const model = typeof v.model === 'string' ? v.model.trim() : ''
         if (partial ? (!provider && !model) : (!provider || !model)) continue
-        out[k] = partial ? { ...(provider ? { provider } : {}), ...(model ? { model } : {}) } : { provider, model }
+        // 推理等级随覆盖保存：非空去除空白保留，空值不写入（本分支功能）。
+        const reasoningEffort = typeof v.reasoningEffort === 'string' ? v.reasoningEffort.trim() : ''
+        const base = partial
+          ? { ...(provider ? { provider } : {}), ...(model ? { model } : {}) }
+          : { provider, model }
+        out[k] = reasoningEffort ? { ...base, reasoningEffort } : base
       }
       return out
     }
@@ -736,6 +741,8 @@ return {
       for (const n of (info.dsl && info.dsl.nodes) || []) {
         if (n && !n.mechanical && n.model && (n.model.provider || n.model.model)) {
           providerModel[n.id] = { provider: String(n.model.provider || 'default'), model: String(n.model.model || 'default') }
+          // Rev 1 冻结等级随绑定入快照：续跑路由按「绑定不变 → 保留冻结值」取用。
+          if (n.model.reasoningEffort && String(n.model.reasoningEffort).trim()) providerModel[n.id].reasoningEffort = String(n.model.reasoningEffort).trim()
         }
       }
       const rec = {
@@ -819,10 +826,16 @@ return {
       for (const k of Object.keys(prev.provider_model || {})) {
         const cur = prev.provider_model[k] || {}
         const o = (ov[k] && typeof ov[k] === 'object') ? ov[k] : def
-        merged[k] = {
-          provider: (o && o.provider !== undefined && o.provider !== '') ? String(o.provider) : String(cur.provider || 'default'),
-          model: (o && o.model !== undefined && o.model !== '') ? String(o.model) : String(cur.model || 'default'),
-        }
+        // reasoningEffort 与 Provider/Model 同属活动快照：显式覆盖优先；绑定未变时
+        // 保留冻结值；换绑后未带等级的修订不得继承旧模型的等级（下游按换模型语义省略）。
+        const provider = (o && o.provider !== undefined && o.provider !== '') ? String(o.provider) : String(cur.provider || 'default')
+        const model = (o && o.model !== undefined && o.model !== '') ? String(o.model) : String(cur.model || 'default')
+        const changed = provider !== String(cur.provider || '') || model !== String(cur.model || '')
+        const reason = (o && typeof o.reasoningEffort === 'string' && o.reasoningEffort.trim())
+          ? o.reasoningEffort.trim()
+          : (!changed && typeof cur.reasoningEffort === 'string' ? cur.reasoningEffort.trim() : '')
+        merged[k] = { provider, model }
+        if (reason) merged[k].reasoningEffort = reason
       }
       const now = Date.now()
       return {
@@ -2015,7 +2028,9 @@ return {
       }
       return fail('未知 action：' + action + '（可用：pause | interrupt | guidance）')
     })
-    // llm 服务就绪可能晚于插件 apply：每次现取
+    // llm 服务就绪可能晚于插件 apply：每次现取。
+    // 主目录清单走 modelPolicy().probeCatalog（不可用供应商进 unavailable，界面提示）；
+    // 推理等级沿用本分支实现：对每个模型调 resolveModelInfo 读 efforts，失败留痕不阻断。
     registerRpc('vwf.models', async () => {
       const llm = ctx.get('llm')
       if (llm === undefined) { log('vwf.models：llm 服务不可用，返回空 provider 列表'); return { providers: [] } }
@@ -2023,8 +2038,23 @@ return {
       const providers = [], unavailable = []
       for (const id of catalog.registered || []) {
         const refusal = catalog.access(id)
-        if (refusal) unavailable.push({ id, ...refusal })
-        else providers.push({ id, models: Array.from(catalog.models.get(id) || []) })
+        if (refusal) { unavailable.push({ id, ...refusal }); continue }
+        const models = []
+        for (const modelId of (catalog.models.get(id) || [])) {
+          const efforts = []
+          const read = llm.resolveModelInfo || llm.resolveModel
+          if (read) {
+            try {
+              const info = await read.call(llm, id, modelId)
+              for (const e of ((info && info.reasoning && info.reasoning.efforts) || [])) {
+                const eid = String((e && e.id) || '')
+                if (eid) efforts.push({ id: eid, name: String((e && e.name) || eid) })
+              }
+            } catch (e) { log('vwf.models：推理等级读取失败 ' + id + '/' + modelId) }
+          }
+          models.push({ id: modelId, efforts })
+        }
+        providers.push({ id, models })
       }
       return { providers, unavailable }
     })
@@ -3175,6 +3205,11 @@ return {
         // $default 兜底未显式覆盖节点）。
         const activeSnap = activeSnapshot(logicalRec)
         const modelOverridesForExec = (isResumeLike || probeResume) ? deepCloneData(activeSnap ? activeSnap.provider_model : null) : undefined
+        // 续跑路由签发的绑定基准 = Rev1 冻结 DSL（工作流定义冻结，R3）：等待期间
+        // 模板被改时，当前模板的等级/绑定不得泄漏进续跑路由。等级由活动快照的
+        // provider_model 承载（绑定不变 → 保留冻结值，换模型 → 省略），见 route 内核。
+        const frozenDsl = snap1 && snap1.workflow && snap1.workflow.dsl ? snap1.workflow.dsl : null
+        const routeDsl = (isResumeLike || probeResume) && frozenDsl ? frozenDsl : v.sanitized
 
         // LOC-038：先核实建设资格、固定报告，再发送任何模型请求或分配 workspace。
         // base 解析一次、全链统一（资格门 / workspace 分配 / 脚本参数 / 机械续跑绑定）：
@@ -3226,7 +3261,7 @@ return {
         let nodeRouteTokens
         try {
           nodeRouteTokens = await nodeProviderCore.issueRun(
-            wsIdentity, v.sanitized, modelOverridesForExec, ws, isolationProbe, homeDirs, niHostCall,
+            wsIdentity, routeDsl, modelOverridesForExec, ws, isolationProbe, homeDirs, niHostCall,
             nodeProviderCore.runArtifactBinding(runArtifactCwd(ws), logicalTaskId, args, logicalRec.evaluation_baseline),
           )
         } catch (e) {

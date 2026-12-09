@@ -76,6 +76,16 @@ test('投影内核：DSL 逆投影保持可保存字段且不制造未知字段'
   assert.equal(Object.hasOwn(bp.nodes.find((n) => n.id === 'dev'), 'model'), false)
 })
 
+test('投影内核：个人模板保存后保留非空推理等级', () => {
+  const dsl = projectToVwf(blueprint())
+  dsl.nodes.find((n) => n.id === 'dev').model.reasoningEffort = ' xhigh '
+  dsl.nodes.find((n) => n.id === 'review').model = { provider: 'kimi-coding', model: 'kimi-k2', reasoningEffort: '   ' }
+  const bp = projectToBlueprint(dsl)
+  assert.equal(bp.bindings.models.dev.reasoningEffort, 'xhigh')
+  assert.equal(Object.hasOwn(bp.bindings.models.review, 'reasoningEffort'), false)
+  assert.equal(projectToVwf(bp).nodes.find((n) => n.id === 'dev').model.reasoningEffort, 'xhigh')
+})
+
 test('投影内核：缺省控制字段使用稳定默认值', () => {
   const dsl = projectToVwf({
     id: 'minimal',

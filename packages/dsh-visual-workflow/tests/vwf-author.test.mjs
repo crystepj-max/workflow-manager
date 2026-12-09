@@ -218,9 +218,10 @@ test('WFM-1330：只读查询覆盖模板列表、真实可用模型、结果预
   assert.ok(builtin && builtin.builtin === true && builtin.dsl.entry === 'dev')
 
   const models = await invoke({ op: 'models' })
+  // vwf.models 现为每个模型附带推理等级目录（efforts；resolveModelInfo 无等级时为空数组）
   assert.deepEqual(models.providers, [
-    { id: 'vendor-http', models: ['model-a', 'model-b'] },
-    { id: 'compatible', models: ['compat-1'] },
+    { id: 'vendor-http', models: [{ id: 'model-a', efforts: [] }, { id: 'model-b', efforts: [] }] },
+    { id: 'compatible', models: [{ id: 'compat-1', efforts: [] }] },
   ])
 
   const presets = await invoke({ op: 'outcome_presets' })

@@ -26,9 +26,272 @@ function minifyCssInStylesInsert(src) {
     return 'styles.insert(`' + min + '`)'
   })
 }
+// 仅动态 client：已压缩 CSS 再做安全替换，并把成对的 --vwf-* 整段换成短名。
+// 源码字面量不动。长名字先换，避免把 --vwf-border-strong、--vwf-text-2 截断。
+function isCssValuePrefix(ch) {
+  return ch === ':' || ch === ' ' || ch === ',' || ch === '('
+}
+
+function isIdentChar(ch) {
+  return !!ch && ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch === '_' || ch === '-')
+}
+
+function isHexChar(ch) {
+  return !!ch && ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))
+}
+
+function replaceCssWord(css, word, replacement) {
+  let out = ''
+  let i = 0
+  while (i < css.length) {
+    const at = css.indexOf(word, i)
+    if (at < 0) {
+      out += css.slice(i)
+      break
+    }
+    const prev = at > 0 ? css[at - 1] : ''
+    const next = css[at + word.length] || ''
+    if (isCssValuePrefix(prev) && !isIdentChar(next)) {
+      out += css.slice(i, at) + replacement
+    } else {
+      out += css.slice(i, at + word.length)
+    }
+    i = at + word.length
+  }
+  return out
+}
+
+function shortenCssHex(css) {
+  let out = ''
+  let i = 0
+  while (i < css.length) {
+    const prev = i > 0 ? css[i - 1] : ''
+    if (css[i] === '#' && isCssValuePrefix(prev)) {
+      let hex = ''
+      let j = i + 1
+      while (hex.length < 8 && isHexChar(css[j])) {
+        hex += css[j]
+        j += 1
+      }
+      if (hex.length === 6 && hex[0] === hex[1] && hex[2] === hex[3] && hex[4] === hex[5] && !isHexChar(css[j])) {
+        out += '#' + (hex[0] + hex[2] + hex[4]).toLowerCase()
+        i = j
+        continue
+      }
+    }
+    out += css[i]
+    i += 1
+  }
+  return out
+}
+
+function shortenCssDecimals(css) {
+  let out = ''
+  let i = 0
+  while (i < css.length) {
+    const prev = i > 0 ? css[i - 1] : ''
+    const digit = css[i + 2]
+    if (css[i] === '0' && css[i + 1] === '.' && isCssValuePrefix(prev) && digit >= '0' && digit <= '9') {
+      out += '.'
+      i += 2
+      continue
+    }
+    out += css[i]
+    i += 1
+  }
+  return out
+}
+
+function shrinkClientCssLiterals(css) {
+  const named = replaceCssWord(replaceCssWord(String(css), 'transparent', '#0000'), 'white', '#fff')
+  return shortenCssDecimals(shortenCssHex(named))
+}
+
+function collectClientVwfTokens(src) {
+  const found = new Set()
+  const mark = '--vwf-'
+  let from = 0
+  while (from < src.length) {
+    const at = src.indexOf(mark, from)
+    if (at < 0) break
+    let j = at + mark.length
+    while (j < src.length && isIdentChar(src[j])) j += 1
+    if (j > at + mark.length) found.add(src.slice(at, j))
+    from = Math.max(j, at + mark.length)
+  }
+  return [...found].sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0))
+}
+
+function quotedTokenIsConcatenated(src, token) {
+  const quotes = ["'", '"', '`']
+  for (const q of quotes) {
+    const needle = q + token + q
+    let from = 0
+    while (from < src.length) {
+      const at = src.indexOf(needle, from)
+      if (at < 0) break
+      let j = at + needle.length
+      while (src[j] === ' ' || src[j] === '\n' || src[j] === '\t') j += 1
+      if (src[j] === '+') return true
+      from = at + 1
+    }
+  }
+  return false
+}
+
+function assignClientVwfShortNames(src, tokens) {
+  const alphabet = 'abcdefghijklmnopqrstuvwxyz'
+  const pairs = []
+  let n = 0
+  while (pairs.length < tokens.length) {
+    if (n >= alphabet.length * alphabet.length) throw new Error('没有足够的短颜色变量名')
+    const short = '--' + alphabet[Math.floor(n / 26)] + alphabet[n % 26]
+    n += 1
+    if (src.includes(short)) continue
+    pairs.push([tokens[pairs.length], short])
+  }
+  return pairs
+}
+
+function replaceWholeToken(src, token, short) {
+  let out = ''
+  let count = 0
+  let i = 0
+  while (i < src.length) {
+    const at = src.indexOf(token, i)
+    if (at < 0) {
+      out += src.slice(i)
+      break
+    }
+    const prev = at > 0 ? src[at - 1] : ''
+    const next = src[at + token.length] || ''
+    if (isIdentChar(prev) || isIdentChar(next)) {
+      out += src.slice(i, at + 1)
+      i = at + 1
+      continue
+    }
+    out += src.slice(i, at) + short
+    count += 1
+    i = at + token.length
+  }
+  return { text: out, count }
+}
+
+function shortenClientVwfTokens(src) {
+  if (quotedTokenIsConcatenated(src, '--vwf-')) {
+    console.warn('client vwf tokens kept: concatenated')
+    return src
+  }
+  const skipped = []
+  const tokens = collectClientVwfTokens(src).filter((token) => {
+    if (quotedTokenIsConcatenated(src, token)) {
+      skipped.push(token)
+      return false
+    }
+    return true
+  })
+  if (skipped.length) console.warn('client vwf tokens skipped:', skipped.join(' '))
+  const pairs = assignClientVwfShortNames(src, tokens)
+  let out = src
+  let count = 0
+  pairs.forEach((pair) => {
+    const next = replaceWholeToken(out, pair[0], pair[1])
+    out = next.text
+    count += next.count
+  })
+  console.log('client vwf tokens:', pairs.length, 'replacements:', count)
+  return out
+}
+
+function mapClientStylesInsert(src, transform) {
+  const startMark = 'styles.insert(`'
+  const start = src.indexOf(startMark)
+  if (start < 0) return src
+  const cssStart = start + startMark.length
+  const end = src.indexOf('`)', cssStart)
+  if (end < 0) return src
+  return src.slice(0, cssStart) + transform(src.slice(cssStart, end)) + src.slice(end)
+}
+
+function prepareClientDynamicSource(src) {
+  // 协议键（reasoningEffort 等字段名、RPC/DSL/落盘契约、翻译键）保持原样；
+  // 仅 CSS 变量做 dist 侧缩短（源码字面量不动，见 shortenClientVwfTokens 同域）。
+  return mapClientStylesInsert(minifyCssInStylesInsert(src), shrinkClientCssLiterals)
+}
+
+// dist 侧类名同步缩短：样式选择器与 DOM/查询字符串一起改名（同一映射），保证
+// 规则仍能匹配实际节点。仅作用于压缩后的 client 产物，源码与测试引用不受影响。
+function collectClientVwfClasses(minified) {
+  const found = new Set()
+  const re = /vwf-[a-z0-9-]+/g
+  let m
+  while ((m = re.exec(minified))) found.add(m[0])
+  // CSS 变量 --vwf-* 不是类名，必须排除（其缩短走 shortenClientVwfTokens 域）
+  let list = [...found].filter((t) => !minified.includes('--' + t))
+  // SVG 片段引用（url(#id) / id 键值与运行时拼接的 '-sel'/'-fail'/'-tech'）不是类名：
+  // 改名会让 marker-end 解析不到同一 SVG 内的 marker（连线丢方向箭头），整体保留。
+  // 识别不依赖压缩写法：只要 id 以「id 键 + 任意空白 + 引号」出现（esbuild 前后的
+  // id:"…" / id: '…' / id = "…" 都覆盖），或被 url(#id) / url(#id… + 拼接 引用，即保留。
+  const idKeyRe = new RegExp('id\\s*[:=]\\s*["\']', 'g')
+  for (const t of found) {
+    const idLit = new RegExp('id\\s*[:=]\\s*["\']' + t + '["\']')
+    if (minified.includes('url(#' + t) || idLit.test(minified)) list = list.filter((x) => x !== t)
+  }
+  // 运行时拼接基名（url(#vwf-arrow' + …'-sel' 等）也要保留：出现 url(#vwf-arrow 加
+  // 字符串拼接即可断定它是 SVG id，而非常规类名。
+  if (/url\(#vwf-arrow["']?\s*\+/.test(minified)) list = list.filter((x) => x !== 'vwf-arrow')
+  return list.sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0))
+}
+
+function shortenClientVwfClasses(minified) {
+  const tokens = collectClientVwfClasses(minified)
+  const alphabet = 'abcdefghijklmnopqrstuvwxyz'
+  const pairs = []
+  let n = 0
+  for (const token of tokens) {
+    while (n < alphabet.length * alphabet.length) {
+      const short = 'w' + alphabet[Math.floor(n / 26)] + alphabet[n % 26]
+      n += 1
+      // 短名不得作为独立标识符出现在产物中（防误伤其余文本）
+      if (new RegExp('\\b' + short + '\\b').test(minified)) continue
+      pairs.push([token, short])
+      break
+    }
+  }
+  let out = minified
+  for (const [token, short] of pairs) {
+    // 整词替换：vwf-xxx 后不接标识符字符时才算类名（不吃 vwf-xxx-y 的前缀）
+    out = out.replace(new RegExp(token + '(?![a-zA-Z0-9-])', 'g'), short)
+  }
+  if (pairs.length) console.log('client vwf classes shortened:', pairs.length, 'of', tokens.length)
+  // 断言 1：每个被缩短的类名在产物中不再出现，且对应短名存在
+  for (const [token, short] of pairs) {
+    if (new RegExp('\\b' + token + '(?![a-zA-Z0-9-])').test(out)) throw new Error('类名未同步：' + token)
+    if (!out.includes(short)) throw new Error('短名缺失：' + short)
+  }
+  // 断言 2：SVG 侧完整性——产物内每个 url(#id) 引用的 id 都必须在同一产物中定义，
+  // 且四个 arrow 变体（运行时拼接 -sel/-fail/-tech）的 id 全部保留原名并可解析。
+  // id 定义形态覆盖 id:"…" / id: '…' / id="…"（压缩前后）。运行时拼接基名
+  // （url(#vwf-arrow' + …）与其全部四个后缀 id 都强制核验。
+  const definedIds = new Set([...out.matchAll(/id\s*[:=]\s*["']([a-zA-Z0-9-]+)["']/g)].map((m) => m[1]))
+  for (const m of out.matchAll(/url\(#([a-zA-Z0-9-]+)\)/g)) {
+    if (!definedIds.has(m[1])) throw new Error('SVG 引用悬空：url(#' + m[1] + ') 无同产物 id 定义')
+  }
+  if (/url\(#vwf-arrow["']?\s*\+/.test(out)) {
+    for (const id of ['vwf-arrow', 'vwf-arrow-sel', 'vwf-arrow-fail', 'vwf-arrow-tech']) {
+      if (!definedIds.has(id)) throw new Error('运行时拼接的 SVG marker id 缺定义：' + id)
+    }
+  }
+  for (const id of ['vwf-dots']) {
+    if (out.includes('url(#' + id) && !definedIds.has(id)) throw new Error('SVG pattern id 丢失：' + id)
+  }
+  return out
+}
+
 function minifyDynamicClosure(src) {
-  const prepared = minifyCssInStylesInsert(src)
-  const wrapped = 'export default (function () {\n' + prepared + '\n})();\n'
+  const prepared = src.includes('--vwf-') ? prepareClientDynamicSource(src) : minifyCssInStylesInsert(src)
+  const minified = src.includes('--vwf-') ? shortenClientVwfClasses(prepared) : prepared
+  const wrapped = 'export default (function () {\n' + minified + '\n})();\n'
   // charset:'utf8'：默认 ascii 会把中文展开成 \uXXXX（每字 6 字节 vs UTF-8 3 字节），
   // 动态载荷白涨 ~7KB。产物全程以 UTF-8 文本读写（粘贴 / fs 读取 / vm 求值），无二次转码。
   const out = transformSync(wrapped, { minify: true, legalComments: 'none', target: 'es2020', charset: 'utf8' }).code
