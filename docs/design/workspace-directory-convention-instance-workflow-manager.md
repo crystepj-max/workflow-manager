@@ -34,11 +34,13 @@ purposes: 把通用模板填入本项目实际取值；并登记存量任务与�
 
 | 对象 | 规则 | 示例 |
 |---|---|---|
-| `TASK_ID` | `LOC-<序号>` 或 `CWF-<issue号>` | `LOC-018`、`CWF-185` |
-| `RUN_ID` | `<TASK_ID>-r<n>` | `LOC-018-r1`、`CWF-185-r1` |
-| 分支 | `dev-<task-id 小写>-r<n>` | `dev-loc-018-r1`、`dev-cwf-185-r1` |
+| `TASK_ID` | `WFM-<序号>`（Multica 轨道，当前在用）；`FEAT-`/`FIX-`/`CHORE-`（CNB 远端发号）；`LOC-`/`CWF-`（历史，永久向后兼容） | `WFM-120`、`FIX-72`、`LOC-018` |
+| `RUN_ID` | `<TASK_ID 小写>-r<n>` | `wfm-1330-r1`、`fix-72-r1`、`loc-018-r1` |
+| 分支 | `dev-<task-id 小写>-r<n>` | `dev-wfm-120-r1`、`dev-loc-018-r1` |
 | 工作区目录 | = 分支名 | `dev-loc-018-r1` |
 | 过程产物目录 | `.task-runs/<TASK_ID>/<RUN_ID>/` | `.task-runs/LOC-018/LOC-018-r1/` |
+
+> `WFM` 前缀对应 Multica Task 标识（仓库 `AGENTS.md` 以 `WFM-120` 作为交付 Task 的可路由 key 示例）。机器校验实现见 `scripts/workspace-convention-core.cjs` 的 `TASK_ID_RE` / `RUN_ID_RE`。
 
 ---
 
