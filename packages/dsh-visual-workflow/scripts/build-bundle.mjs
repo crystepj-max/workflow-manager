@@ -230,8 +230,16 @@ function collectClientVwfClasses(minified) {
   let list = [...found].filter((t) => !minified.includes('--' + t))
   // SVG 片段引用（url(#id) / id 键值与运行时拼接的 '-sel'/'-fail'/'-tech'）不是类名：
   // 改名会让 marker-end 解析不到同一 SVG 内的 marker（连线丢方向箭头），整体保留。
-  // id 键在 esbuild 压缩后是 id:"vwf-arrow" 形态，用 id:"…"/id:'…'/id= 三种写法都查。
-  list = list.filter((t) => !minified.includes('url(#' + t) && !minified.includes('id:"' + t + '"') && !minified.includes("id:'" + t + "'") && !minified.includes('id="' + t + '"') && !minified.includes("id='" + t + "'"))
+  // 识别不依赖压缩写法：只要 id 以「id 键 + 任意空白 + 引号」出现（esbuild 前后的
+  // id:"…" / id: '…' / id = "…" 都覆盖），或被 url(#id) / url(#id… + 拼接 引用，即保留。
+  const idKeyRe = new RegExp('id\\s*[:=]\\s*["\']', 'g')
+  for (const t of found) {
+    const idLit = new RegExp('id\\s*[:=]\\s*["\']' + t + '["\']')
+    if (minified.includes('url(#' + t) || idLit.test(minified)) list = list.filter((x) => x !== t)
+  }
+  // 运行时拼接基名（url(#vwf-arrow' + …'-sel' 等）也要保留：出现 url(#vwf-arrow 加
+  // 字符串拼接即可断定它是 SVG id，而非常规类名。
+  if (/url\(#vwf-arrow["']?\s*\+/.test(minified)) list = list.filter((x) => x !== 'vwf-arrow')
   return list.sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0))
 }
 
@@ -262,17 +270,20 @@ function shortenClientVwfClasses(minified) {
     if (!out.includes(short)) throw new Error('短名缺失：' + short)
   }
   // 断言 2：SVG 侧完整性——产物内每个 url(#id) 引用的 id 都必须在同一产物中定义，
-  // 且四个 arrow 变体（运行时拼接 -sel/-fail/-tech）的 id 保留原名。id 定义形态
-  // 覆盖 esbuild 压缩后的 id:"…" 与常规 id="…" / id='…'。
-  const definedIds = new Set([...out.matchAll(/id: ?["']([a-zA-Z0-9-]+)["']|id=["']([a-zA-Z0-9-]+)["']/g)].map((m) => m[1] || m[2]))
+  // 且四个 arrow 变体（运行时拼接 -sel/-fail/-tech）的 id 全部保留原名并可解析。
+  // id 定义形态覆盖 id:"…" / id: '…' / id="…"（压缩前后）。运行时拼接基名
+  // （url(#vwf-arrow' + …）与其全部四个后缀 id 都强制核验。
+  const definedIds = new Set([...out.matchAll(/id\s*[:=]\s*["']([a-zA-Z0-9-]+)["']/g)].map((m) => m[1]))
   for (const m of out.matchAll(/url\(#([a-zA-Z0-9-]+)\)/g)) {
     if (!definedIds.has(m[1])) throw new Error('SVG 引用悬空：url(#' + m[1] + ') 无同产物 id 定义')
   }
-  for (const id of ['vwf-arrow', 'vwf-arrow-sel', 'vwf-arrow-fail', 'vwf-arrow-tech', 'vwf-dots']) {
-    if (out.includes('url(#' + id) && !definedIds.has(id)) throw new Error('SVG marker/pattern id 丢失：' + id)
-    if (out.includes('"url(#' + id) || out.includes("'url(#" + id)) {
-      if (!out.includes("id: '" + id + "'") && !out.includes('id: "' + id + '"') && !definedIds.has(id)) throw new Error('运行时拼接 id 缺定义：' + id)
+  if (/url\(#vwf-arrow["']?\s*\+/.test(out)) {
+    for (const id of ['vwf-arrow', 'vwf-arrow-sel', 'vwf-arrow-fail', 'vwf-arrow-tech']) {
+      if (!definedIds.has(id)) throw new Error('运行时拼接的 SVG marker id 缺定义：' + id)
     }
+  }
+  for (const id of ['vwf-dots']) {
+    if (out.includes('url(#' + id) && !definedIds.has(id)) throw new Error('SVG pattern id 丢失：' + id)
   }
   return out
 }

@@ -1259,7 +1259,9 @@ function sanitizeOverride(ov) {
     const provider = typeof v.provider === 'string' ? v.provider.trim() : ''
     const model = typeof v.model === 'string' ? v.model.trim() : ''
     if (!provider || !model) continue
-    out[k] = { provider, model }
+    // 推理等级随覆盖清洗保留：非空去空白，空值剔除（空等级沿用模型默认）。
+    const reasoningEffort = typeof v.reasoningEffort === 'string' ? v.reasoningEffort.trim() : ''
+    out[k] = reasoningEffort ? { provider, model, reasoningEffort } : { provider, model }
   }
   return out
 }
@@ -1279,8 +1281,13 @@ function composeModelBindings(dsl, ov) {
     const v = ov[n.id] || ov[MODEL_OVERRIDE_DEFAULT_KEY]
     if (!v || typeof v !== 'object') continue
     const patch = { provider: v.provider, model: v.model }
+    // 推理等级随绑定合成传递：显式非空等级生效；换绑且无新等级时清除旧值，
+    // 避免新模型收到不适用的等级（空等级沿用模型默认，不写入）。
+    if (typeof v.reasoningEffort === 'string' && v.reasoningEffort.trim()) patch.reasoningEffort = v.reasoningEffort.trim()
     n.model = { ...(typeof n.model === 'object' && n.model ? n.model : {}), ...patch }
+    if (!(typeof v.reasoningEffort === 'string' && v.reasoningEffort.trim())) delete n.model.reasoningEffort
     models[n.id] = { ...(typeof models[n.id] === 'object' && models[n.id] ? models[n.id] : {}), ...patch }
+    if (!(typeof v.reasoningEffort === 'string' && v.reasoningEffort.trim())) delete models[n.id].reasoningEffort
   }
   return next
 }
