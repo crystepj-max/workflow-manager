@@ -36,6 +36,19 @@ test('TASK_ID：FIX-72 起认新编号前缀（CNB 远端发号对齐）', () =>
   assert.equal(isTaskId('Fix-65'), false, '大小写敏感');
 });
 
+test('TASK_ID/RUN_ID：WFM 为 Multica Task 标识前缀，属在用轨道', () => {
+  // 仓库 AGENTS.md 明确以 `WFM-120` 作为交付 Task 的可路由 key 示例。
+  assert.equal(isTaskId('WFM-120'), true);
+  assert.equal(isTaskId('WFM-1330'), true);
+  assert.equal(isTaskId('WFM-TASK'), false, 'identifier 中的占位名不是 TASK_ID');
+  assert.equal(isTaskId('wfm-1330'), false, '大小写敏感：小写属 RUN_ID 体系');
+  assert.equal(isRunId('wfm-1330-r1'), true);
+  assert.equal(isRunId('wfm-1330-r2'), true);
+  assert.equal(isRunId('wfm-1330'), false, '缺 -r<n>');
+  assert.equal(isResolvableRunDir('wfm-1330-r1'), true);
+  assert.equal(isResolvableRunDir('WFM-1330'), true);
+});
+
 test('RUN_ID：<task_id 小写>-r<n>，允许切片后缀', () => {
   assert.equal(isRunId('loc-018-r1'), true);
   assert.equal(isRunId('cwf-185-r1'), true);
