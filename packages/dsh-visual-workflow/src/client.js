@@ -5053,11 +5053,6 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const saveOv = () => {
         if (!ovId || ovBusy || ovNeedsModel) return
         const overrides = ovResolved
-        const pending = Object.keys(ovDraft).some((k) => {
-          const d = ovDraft[k] || {}
-          return String(d.provider || d.model || d.reasoningEffort || '').trim() && !overrides[k]
-        })
-        if (pending) { setMsg(t('modelOverrideEmpty')); return }
         if (!Object.keys(overrides).length) {
           // 各节点都已还原成默认、模板上却还留着已保存覆盖：保存即清空该模板的覆盖，
           // 走既有的 clear 通道（与「全部还原默认」同一路径，仍需一次确认）。
