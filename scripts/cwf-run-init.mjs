@@ -19,11 +19,12 @@
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, writeFileSync, existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { pathToFileURL } from 'node:url'
 import {
-  mainCheckout, worktreePathFor, runDirFor, runsRoot,
+  mainCheckout, worktreePathFor, runDirFor,
   DEV_DSH_PORT, pluginNamespaceFor,
 } from './workspace-paths.mjs'
+import { provisionRunSchemaCopy } from './handoff-schema-source.mjs'
 
 const DEFAULT_BUDGET = 3
 
@@ -241,6 +242,13 @@ function main() {
     attempt: 1,
   }
 
+  // handoff schema 副本先于任何 git 副作用解析：真源不可用时直接失败，
+  // 不留下「分支/工作树已建、run.json 却没写成」的半成品现场（WFM-79）。
+  // 产物锚定主检出（§1.6）：工作树只用于干活，不作为产物落点。
+  mkdirSync(runDir, { recursive: true })
+  const schemaProvision = provisionRunSchemaCopy(runDir, { repoRoot: main })
+  for (const warning of schemaProvision.warnings) console.error(`[warn] ${warning}`)
+
   git(['branch', branch, baseRef], main)
   // 绝对路径 + 仓库外目标：无论从哪个工作树执行，都不会把新工作树建到别人内部
   git(['worktree', 'add', worktreePath, branch], main)
@@ -251,18 +259,6 @@ function main() {
   ensureGitExclude(git(['rev-parse', '--git-path', 'info/exclude'], main), ['.agent-runs/', '.scratch/'])
   ensureGitExclude(git(['rev-parse', '--git-path', 'info/exclude'], worktreePath), ['.agent-runs/', '.scratch/'])
 
-  // 产物锚定主检出（§1.6）：工作树只用于干活，不作为产物落点，
-  // 工作树因此成为真正可丢弃的目录。
-  mkdirSync(runDir, { recursive: true })
-  // 提供 handoff schema 到主检出的产物根（外仓库无本仓库 docs 路径；资产随 skill 分发）
-  const scriptDir = dirname(fileURLToPath(import.meta.url))
-  const schemaSrcLocal = join(scriptDir, 'handoff.schema.json')
-  const schemaSrcRepo = join(scriptDir, '..', 'docs', 'design', 'construction-workflow', 'handoff.schema.json')
-  const schemaSrc = existsSync(schemaSrcLocal) ? schemaSrcLocal : schemaSrcRepo
-  const schemaDir = join(runsRoot(main), 'schema')
-  mkdirSync(schemaDir, { recursive: true })
-  writeFileSync(join(schemaDir, 'handoff.schema.json'), readFileSync(schemaSrc))
-
   const runState = {
     ...identity,
     rollback_budget: budget,
@@ -270,6 +266,16 @@ function main() {
     rollback_history: [],
     task_id_namespace: runId,
     env_resources: envResourcesFor(runId),
+    // handoff schema 副本溯源（WFM-79 裁定三·2）：记录本 Run 依据的规则来自哪个层级、
+    // 哪个插件版本、资产哈希、何时建立。争议时可一眼看出依据的是哪版规则。
+    // 只写 run.json，不改记录信封，因此不影响 record_version。
+    handoff_schema: {
+      source: schemaProvision.source,
+      path: 'handoff.schema.json',
+      sha256: schemaProvision.sha256,
+      plugin_version: schemaProvision.plugin_version,
+      frozen_at: schemaProvision.frozen_at,
+    },
     // 施工认领留痕：旧 GitHub claim 已停用，run.json 如实记录停用状态；
     // 互斥以 Multica 人工单写者为准，此处不写远端标签/assignee/评论。
     claim: {

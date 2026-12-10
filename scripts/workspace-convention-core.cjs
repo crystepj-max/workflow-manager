@@ -14,7 +14,9 @@ const RUN_ID_RE = /^(?:loc|cwf|feat|fix|chore)-\d+(?:-s\d+)?-r\d+$/;
 const BRANCH_RE = /^dev-.+-r\d+$/;
 
 // 机制目录（非运行标识，由脚本按约定在产物根内生成，不算违规）：
-//   schema      — handoff schema 的分发副本（cwf-run-init 写入，供外仓库使用）
+//   schema      — handoff schema 的**历史**分发副本位置。WFM-79 起不再写入（每个 Run
+//                 改在自己的 run 目录内持有私有冻结副本）；保留识别是为了让既有目录
+//                 不被判违规，不表示该位置仍是有效来源。
 //   env-store   — 任务环境组登记存储（ai-task-workspace-env 的 store）
 const MECHANISM_DIR_NAMES = ['schema', 'env-store'];
 

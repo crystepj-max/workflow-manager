@@ -314,9 +314,26 @@ test('write：过期 --attempt 拒绝（不得回退 attempt 覆盖旧 proof）'
   assert.equal(existsSync(join(runDir, 'requirements_baseline.a1.json')), false)
 })
 
-test('schema 解析：run 目录提供副本优先，无 docs 路径也能工作', () => {
+test('schema 解析：run 私有副本优先，无 docs 路径也能工作', () => {
+  // WFM-79：来源从「共享 .agent-runs/schema/」改为「run 目录内的私有副本」。
+  // 旧写法固化的是已移除行为（共享副本优先），此处按新口径验证同一用户目标：
+  // 没有仓库 docs 路径时，Run 仍能凭自己的副本完成校验。
   const { root, runDir } = makeRunDir()
-  // 删除仓库 docs 路径的 schema，仅保留 run 侧提供副本
+  rmSync(join(root, 'docs'), { recursive: true, force: true })
+  cpSync(schemaSrc, join(runDir, 'handoff.schema.json'))
+  const payload = join(runDir, 'payload.json')
+  writeFileSync(payload, JSON.stringify({
+    goal: '测试', scope: { include: ['a'], exclude: ['b'] }, acceptance: ['x'],
+    gaps: [], outcome: 'baseline_ready', status: 'draft',
+  }))
+  const r = run(['write', runDir, 'requirements_baseline', payload, '--produced-by', 'test-suite'])
+  assert.equal(r.code, 0, r.out)
+})
+
+test('schema 解析：共享 .agent-runs/schema/ 不再是校验来源（WFM-79）', () => {
+  // 原缺陷的症状：共享目录被任何一次 run-init 覆盖，校验依据取决于「谁最后初始化」。
+  // 现在即使该目录存在且内容合法，也不得被当作来源。
+  const { root, runDir } = makeRunDir()
   rmSync(join(root, 'docs'), { recursive: true, force: true })
   const schemaDir = join(root, '.agent-runs', 'schema')
   mkdirSync(schemaDir, { recursive: true })
@@ -327,7 +344,8 @@ test('schema 解析：run 目录提供副本优先，无 docs 路径也能工作
     gaps: [], outcome: 'baseline_ready', status: 'draft',
   }))
   const r = run(['write', runDir, 'requirements_baseline', payload, '--produced-by', 'test-suite'])
-  assert.equal(r.code, 0, r.out)
+  assert.equal(r.code, 1, '仅有共享副本时必须拒绝，而不是静默采用它')
+  assert.match(r.out, /无法定位 handoff schema 真源|fail closed/)
 })
 
 test('write：已终结记录同 attempt 覆盖拒绝（§8.5/§5），未终结成熟刷新允许', () => {

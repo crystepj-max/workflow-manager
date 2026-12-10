@@ -337,7 +337,17 @@ Controller 的路由动作限定为：`proceed`（前进）/ `rollback(<stage>, 
 
 ### 8.4 Schema、示例与机械校验
 
-- Schema：`docs/design/construction-workflow/handoff.schema.json`（JSON Schema draft-07）
+- Schema 真源：`docs/design/construction-workflow/handoff.schema.json`（JSON Schema draft-07）。该文件同时是插件分发资产 `dist/handoff.schema.json` 的来源。
+
+  **Run 侧副本与解析顺序（WFM-79）**：Run 在初始化时把 schema 复制一份到 `.agent-runs/<run_id>/handoff.schema.json`，此后**全程冻结**——规范升级不会中途改变正在跑的 Run 的判定规则，其他 Run 的初始化也不会覆盖它。校验时按以下顺序取来源，采用第一条**来源可验证**的：
+
+  1. **Run 私有副本**（存在即用；冻结是设计意图，不再与真源实时比对）；
+  2. **插件分发资产** `dist/handoff.schema.json`——本仓内若 `docs/` 真源同时存在，须与其**哈希一致**才采用，不一致则跳过并告警（否则只是把影子副本从共享目录挪到 dist）；
+  3. **仓库 docs 真源**（本仓权威；外仓库无插件资产时的兜底）；
+  4. 全部不可用 → **fail closed**，报错并指明是插件安装异常还是仓库缺文件，不降级、不猜测。
+
+  **溯源与历史 Run**：副本的来源级别、插件版本、资产 SHA-256、建立时间写入该 Run 的 `run.json`（`handoff_schema` 字段），不写记录信封，因此不影响 `record_version`。**共享的 `.agent-runs/schema/` 不再是校验来源，也不再由 `cwf-run-init` 写入**——它是旧的影子副本位置：每次初始化都用当时快照覆盖一次，导致校验依据取决于「谁最后初始化了 Run」。历史 Run（建副本机制之前建立、无私有副本）按上述第 2/3 级回落校验，并**标注为「非冻结校验」**：当时代的规则已不可追溯，补造副本等于伪造溯源，该结论不得作为「按当时代规则通过」的合规依据。
+
 - 示例：`docs/design/construction-workflow/examples/01…07-*.json`（七类各一；取材于本契约开发 Run 的真实场景，其中 review/test/acceptance/closeout 为 **schema 演示值**，不代表本 Run 已发生对应的独立审核、测试或人工签收记录），另有 `08-acceptance-package-lightweight.json`——验收包**存在性分层**（契约 §3.6/§8.3）的轻量档变体示例，同样为演示值。示例链统一绑定到 **v0.1.1 内容完成点 HEAD（`c8d8625`）**：patch 级修订不前移示例链的 HEAD 绑定（各记录 `record_version` 按 §8.2 前移规则处理——**纯放宽不前移**，破坏性变更才前移；`run.current_head`/`verified_head` 始终钉扎），仅 major/minor 语义变更时重新生成示例链
 - 机械校验（可执行验证）：
 
@@ -455,4 +465,3 @@ Closeout 归档时，七类记录与全部 Proof 必须保留并可按 `run_id` 
 **保留的历史事实（不删除）**：`docs/design/construction-workflow/examples/*.json` 中 `produced_by: "dsh:construction-bootstrap"` 是 §8.4 所述**取材于本契约开发 Run 的历史示例值**，钉扎在 v0.1.1 内容完成点 HEAD（`c8d8625`），按 §8.4「patch 级修订不前移示例链 HEAD 绑定」保持原样，不作为当前入口。
 
 **收敛后状态**：九项 shim 全部退役；不再存在 `construction-bootstrap` 与正式「建设」两份可见业务模板（#105 Formal Convergence / shim-map 退役纪律 2）。
-
