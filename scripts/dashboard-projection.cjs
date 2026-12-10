@@ -405,7 +405,7 @@ function sortAttemptsChrono(list) {
 
 function attachReworkDisplay(out) {
   const sp = []
-  if (out.rework_source === 'segment_scan') sp.push(['rdScanRecord'])
+  if (out.rework_source === 'segment_scan') sp.push(['rdSegmentScan'])
   else if (out.rework_count === null) sp.push(['dashReworkUnknown'])
   else if (out.rework_count > 0) sp.push([out.is_supplement ? 'dashSupplementCount' : 'dashReworkCount', { n: out.rework_count }])
   else sp.push(['dashFirstRun'])
@@ -558,6 +558,7 @@ function reworkSummaryOf(lr, getRun, opts) {
       const ordered = sortAttemptsChrono(tracePool)
       const usedTargets = new Set()
       let count = 0
+      let pendingRework = false
       for (let i = 0; i < ordered.length; i++) {
         const a = ordered[i]
         const st = a.status ? String(a.status) : ''
@@ -565,13 +566,28 @@ function reworkSummaryOf(lr, getRun, opts) {
         if (a.outcome === undefined || a.outcome === null) continue
         const targets = crMap.get(String(a.node) + '\0' + String(a.outcome))
         if (!targets) continue
+        // WFM-595 审查 R1-④：退回类 outcome 落地后必须找到真实执行的目标节点。
+        // 退回行之后还有未消费的后续行但目标从未出现 = 证据不足（如实显示未知，不把
+        // 无关节点当已执行返工）；之后没有任何后续行 = 回合在该退回处终止（如
+        // MAX_ROUNDS_REACHED halted），是合法收束，不计次也不算证据不足。
+        let matched = false
         for (let j = i + 1; j < ordered.length; j++) {
           if (!usedTargets.has(j) && targets.has(String(ordered[j].node))) {
             usedTargets.add(j)
             count++
+            matched = true
             break
           }
         }
+        if (matched) continue
+        if (i === ordered.length - 1) continue
+        if (!ordered.some((x, j) => j > i && !usedTargets.has(j))) continue
+        pendingRework = true
+      }
+      if (pendingRework) {
+        out.rework_count = null
+        out.rework_source = 'unknown'
+        return attachReworkDisplay(out)
       }
       out.rework_count = count
       out.rework_source = 'blueprint_trace'

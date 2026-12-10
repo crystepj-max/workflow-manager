@@ -3574,10 +3574,26 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       if (!dsl) return atts.length > 1 ? t('dashReworkUnknown') : t('dashFirstRun')
       const ret = verdictWordsOf(dsl).ret
       if (!ret.size) return t('dashFirstRun')
+      // WFM-595 审查 R1-④：蓝图回放必须核实真实边（源节点 + outcome + 实际后继）。
+      // 只有「产出退回类 outcome 的行之后真的执行了该 outcome 的目标节点」才算一次返工；
+      // 证据不足（目标节点未出现 / 边不存在）时如实显示未知，不把无关节点当成已执行返工。
+      const crEdges = (Array.isArray(dsl.edges) ? dsl.edges : []).filter((e) => e && e.countRound === true && e.from && e.to && e.outcome !== undefined && e.outcome !== null)
+      if (!crEdges.length) return t('dashReworkUnknown')
+      const targetsOf = (node, outcome) => new Set(crEdges.filter((e) => String(e.from) === String(node) && String(e.outcome) === String(outcome)).map((e) => String(e.to)))
       const ord = atts.filter((a) => a && a.node && a.kind !== 'item').map((a, i) => ({ a, i, o: attemptOrd(a) }))
         .sort((x, y) => compareAttemptValues(x.a, y.a) || (x.i - y.i))
+      const done = new Set()
       let n = 0
-      for (let i = 0; i < ord.length; i++) if (ord[i].a.outcome != null && ret.has(String(ord[i].a.outcome)) && i + 1 < ord.length) n++
+      for (let i = 0; i < ord.length; i++) {
+        const a = ord[i].a
+        if (a.outcome == null) continue
+        const targets = targetsOf(a.node, a.outcome)
+        if (!targets.size) continue
+        for (let j = i + 1; j < ord.length; j++) {
+          if (done.has(j)) continue
+          if (targets.has(String(ord[j].a.node))) { done.add(j); n++; break }
+        }
+      }
       return lbl(n)
     }
     const formatIndexSummary = (rw) => rw && rw.index_total > 0 && Array.isArray(rw.index_parts) && rw.index_parts.length
@@ -3752,7 +3768,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             if (r && r.found && r.record) {
               lrMapRef.current = Object.assign({}, lrMapRef.current, { [id]: r.record })
               setLrMap(lrMapRef.current)
-              if (r.rework) { lrRwRef.current = Object.assign({}, lrRwRef.current, { [id]: r.rework }); setLrRwMap(lrRwRef.current) }
+              if (r.record.rework) { lrRwRef.current = Object.assign({}, lrRwRef.current, { [id]: r.record.rework }); setLrRwMap(lrRwRef.current) }
             } else {
               setLrErr((m) => (m[id] ? m : Object.assign({}, m, { [id]: t('rdWsNoRecord') })))
             }
@@ -4048,7 +4064,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const fetchLr = React.useCallback(() => {
         if (!lrId) return
         host.call('vwf.logicalRuns.get', { logical_run_id: lrId }).then((r) => {
-          if (r && r.found && r.record) { setLr(r.record); if (r.rework) setLrRework(r.rework); setLrError('') } else { setLr(null); setLrError(t('rdWsNoRecord')) }
+          if (r && r.found && r.record) { setLr(r.record); if (r.record.rework) setLrRework(r.record.rework); setLrError('') } else { setLr(null); setLrError(t('rdWsNoRecord')) }
         }).catch((e) => { setLr(null); setLrError(String((e && e.message) || e)) })
       }, [lrId, wsTick])
       const fetchRecords = React.useCallback(() => {

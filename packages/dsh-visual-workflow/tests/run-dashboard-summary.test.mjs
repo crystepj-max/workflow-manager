@@ -382,6 +382,57 @@ test('WFM-595 技术重试与业务返工分账：图级 on=technical 与节点�
   ])
 })
 
+test('WFM-595 逐次 Store 按 attempt_id 只读补齐升级前索引缺失的 technical_retry（重启回载同口径）', () => {
+  const lr = lrBase()
+  lr.template_id = 'wf-fix'
+  lr.node_attempts = [
+    // 升级前已持久化的索引：无 retry_kind 字段
+    { attempt_id: 'a1k1', node: 'implement', kind: 'call', segment: 1, status: 'failed' },
+    { attempt_id: 'a1k2', node: 'implement', kind: 'call', segment: 1, status: 'completed' },
+    { attempt_id: 'a1k3', node: 'review', kind: 'call', segment: 1, status: 'completed', outcome: 'APPROVED' },
+  ]
+  const lrNoStore = reworkSummaryOf(lr, () => ({ budgetUsed: 0, history: [] }))
+  assert.equal(lrNoStore.technical_retry_count, 0, '仅索引时无 retry_kind 证据，不猜测')
+
+  // 同一组失败后重试记录在逐次 Store 中带权威 retry_kind
+  const records = [
+    { record_id: 'attempt:a1k1', record_revision: 1, body: { value: { attempt_id: 'a1k1', node: 'implement', kind: 'call', segment: 1, status: 'failed', retry_kind: 'technical_retry' } } },
+    { record_id: 'attempt:a1k2', record_revision: 1, body: { value: { attempt_id: 'a1k2', node: 'implement', kind: 'call', segment: 1, status: 'completed', retry_kind: 'normal' } } },
+    { record_id: 'attempt:a1k3', record_revision: 1, body: { value: { attempt_id: 'a1k3', node: 'review', kind: 'call', segment: 1, status: 'completed', outcome: 'APPROVED', retry_kind: 'normal' } } },
+  ]
+  const rw = reworkSummaryOf(lr, () => ({ budgetUsed: 0, history: [] }), { records })
+  assert.equal(rw.technical_retry_count, 1, 'Store 补齐后按 attempt_id 计 1 次技术重试')
+  assert.equal(rw.rework_count, 0)
+  assert.equal(rw.call_count, 3)
+})
+
+test('WFM-595 蓝图回放必须核实实际后继：退回 outcome 后目标节点未执行 → 次数未知而非误报', () => {
+  const lr = lrBase()
+  lr.template_id = 'wf-review-dev'
+  lr.snapshots = [{
+    revision: 1, active: true,
+    workflow: {
+      dsl: {
+        id: 'wf-review-dev',
+        edges: [
+          { from: 'review', to: 'dev', outcome: 'RETURN_DEV', countRound: true },
+          { from: 'review', to: '$end', outcome: 'APPROVED' },
+          { from: 'dev', to: 'review' },
+        ],
+      },
+    },
+  }]
+  // review 产出 RETURN_DEV，但之后只出现无关节点（未执行 dev）——证据不足
+  lr.node_attempts = [
+    { attempt_id: 'a1k1', node: 'review', kind: 'call', segment: 1, status: 'completed', outcome: 'RETURN_DEV' },
+    { attempt_id: 'a1k2', node: 'audit', kind: 'call', segment: 1, status: 'completed', outcome: 'OK' },
+  ]
+  const rw = reworkSummaryOf(lr, () => null)
+  assert.equal(rw.rework_count, null)
+  assert.equal(rw.rework_source, 'unknown')
+  assert.deepEqual(rw.summary_parts, [['dashReworkUnknown']])
+})
+
 test('WFM-595 旧 segment_scan 保持次数未知，不被 budgetUsed=0 冒充首次处理', () => {
   const lr = lrBase()
   lr.node_attempts = [
@@ -392,7 +443,7 @@ test('WFM-595 旧 segment_scan 保持次数未知，不被 budgetUsed=0 冒充�
   assert.equal(rw.rework_count, null)
   assert.equal(rw.rework_source, 'segment_scan')
   assert.equal(rw.scan_count, 2)
-  assert.deepEqual(rw.summary_parts, [['rdScanRecord']])
+  assert.deepEqual(rw.summary_parts, [['rdSegmentScan']])
   assert.deepEqual(rw.index_parts, [['rdIndexScan', { n: 2 }]])
 })
 

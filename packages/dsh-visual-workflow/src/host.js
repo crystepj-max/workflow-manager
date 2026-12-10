@@ -1791,26 +1791,33 @@ return {
         : () => null
       const rwOf = projKernel && typeof projKernel.reworkSummaryOf === 'function' ? projKernel.reworkSummaryOf : () => null
       const dashCache = new Map()
-      const dashOf = (lrId) => {
+      const dashOf = async (lrId) => {
         if (!dashCache.has(lrId)) {
           const lr = logicalRuns.get(lrId) || null
-          dashCache.set(lrId, [projOf(lr, (rid) => runs.get(String(rid))), rwOf(lr, (rid) => runs.get(String(rid)))])
+          // WFM-595：逐次 Store 是归档证据的权威来源；升级前持久化的索引缺 retry_kind，
+          // 投影按 attempt_id 只读补齐，不回写任何档案。
+          let store = null
+          try {
+            const list = await recordsHostCall('list', { logical_run_id: lrId })
+            if (list && list.ok) store = { records: list.records || list.attempts || [] }
+          } catch (e) { store = null }
+          dashCache.set(lrId, [projOf(lr, (rid) => runs.get(String(rid))), rwOf(lr, (rid) => runs.get(String(rid)), store)])
         }
         return dashCache.get(lrId)
       }
-      const out = Array.from(runs.values()).map((rec) => {
+      const out = await Promise.all(Array.from(runs.values()).map(async (rec) => {
         const row = summary(rec)
         // #79：逻辑运行 join（第 N 段呈现数据源；旧记录无逻辑运行归属时不加字段）
         const lj = logicalJoinForRun(rec.id)
         if (lj) {
           Object.assign(row, lj)
-          // #75 S-4 + WFM-595：只读看板投影与权威返工/索引分类摘要
-          const [d, rw] = dashOf(lj.logical_run_id)
+          // #75 S-4 + WFM-595：只读看板投影与权威返工/索引分类摘要（Store 补齐为异步）
+          const [d, rw] = await dashOf(lj.logical_run_id)
           row.dashboard = d
           row.rework = rw
         }
         return row
-      })
+      }))
       out.push(...(await uiResume()).unstartedRuns(logicalRuns.values()))
       if (projKernel) out.push(...projKernel.unstartedIsolationRuns(logicalRuns.values()))
       out.sort((a, b) => ((b.startedAt || 0) - (a.startedAt || 0)) || byId(b.id, a.id))
@@ -1829,7 +1836,14 @@ return {
       const parked = runs.get((rec.segments[rec.segments.length - 1] || {}).run_id)
       record.recovery = (await uiResume()).recoveryPlan(rec, parked)
       const pk = await proj()
-      record.rework = pk && typeof pk.reworkSummaryOf === 'function' ? pk.reworkSummaryOf(rec, (rid) => runs.get(String(rid))) : null
+      if (pk && typeof pk.reworkSummaryOf === 'function') {
+        let store = null
+        try {
+          const list = await recordsHostCall('list', { logical_run_id: id })
+          if (list && list.ok) store = { records: list.records || list.attempts || [] }
+        } catch (e) { store = null }
+        record.rework = pk.reworkSummaryOf(rec, (rid) => runs.get(String(rid)), store)
+      } else record.rework = null
       return { found: true, record }
     })
     // LOC-008：Formal Records 单一提交/查询通道（commit 同时供 wf_run 收尾与

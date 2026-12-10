@@ -564,7 +564,8 @@ function makeRuntime() {
         const rec = runState.logical[id]
         if (!rec) return { found: false, record: null }
         const rw = runState.rework && runState.rework[id] ? runState.rework[id] : undefined
-        return rw ? { found: true, record: rec, rework: rw } : { found: true, record: rec }
+        // 与宿主一致：rework 在 record 内；列表行无摘要时仅 record（详情不得丢弃权威摘要）
+        return { found: true, record: rw ? { ...rec, rework: rw } : rec }
       }
       case 'vwf.records.list': {
         if (runState.recordsFail) return { ok: false, error: 'records-host.mjs 未找到（LOC-008 运行时集成未部署）' }
@@ -4452,6 +4453,26 @@ test('WFM-595 并行探索真实快照 UI 回放：列表与详情显示 2 次�
     assert.ok(idxSummary, '详情定位卡应显示执行索引分类汇总')
     assert.match(idxSummary.textContent, /执行索引：共 17 条（专家条目 5 · 调用 10 · 逻辑汇总 2）/, '保留 17 条索引的真实分类来源')
     assert.equal(JSON.stringify(runState.logical['lr-wfm595-524']), persisted, 'UI 回放只读，不修改落盘档案')
+    await backToList()
+
+    // 审查 R1-③：列表行无摘要（旧宿主 runs.list 不带 rework）时，详情必须从
+    // vwf.logicalRuns.get 的 record.rework 补齐权威摘要，分类不丢失。
+    runState.runs = [
+      {
+        id: 'run-wfm595-524', logical_run_id: 'lr-wfm595-524',
+        taskId: 'uat-wfm524-handoff-budget-r3-20261024', workflowId: 'wf-explore',
+        name: '并行探索', status: 'DONE', startedAt: 5000, segment: 1, segment_count: 1,
+      },
+      ...origRuns,
+    ]
+    await clickEl(container.querySelector('[data-vwf-nav="templates"]'))
+    await openRunsTab()
+    const rowNoRw = runRowWith('uat-wfm524-handoff-budget-r3-20261024')
+    assert.ok(rowNoRw, '无列表摘要时列表行仍渲染（预取缓存补齐显示，与权威摘要一致）')
+    await openTask('uat-wfm524-handoff-budget-r3-20261024')
+    const strip2 = container.querySelector('.vwf-rd-strip')
+    assert.match(strip2.textContent, /补研 2 次 · 专家条目 5/, '详情从 record.rework 补齐权威摘要')
+    assert.ok(container.querySelector('[data-vwf-index-summary]'), '详情分类行在无列表摘要时仍呈现')
     await backToList()
   } finally {
     runState.runs = origRuns
