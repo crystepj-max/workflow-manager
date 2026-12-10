@@ -656,3 +656,114 @@ test('④ 未签收且实况 target 不可得 → 显式「未评估」，不静
   assert.match(c4.detail, /未评估/)
   assert.doesNotMatch(c4.detail, /^ok$/, '不得呈现为裸 ok')
 })
+
+// ── WFM-80 审查轮（Review R1）：B-1/B-2 缺陷回归 + 变异体覆盖缺口 ──────────────
+test('parseAreaPaths：括号内含分隔符时不得切断真路径（Review B-1）', () => {
+  // 行内说明本身含「+」「、」等分隔符时，必须先剥说明再切分
+  assert.deepEqual(
+    parseAreaPaths('packages/dsh-visual-workflow/src/client.js（合并 + 收敛）'),
+    ['packages/dsh-visual-workflow/src/client.js'],
+  )
+  assert.deepEqual(
+    parseAreaPaths('docs/tasks/registry.json + BOARD.md（第二次同步）'),
+    ['docs/tasks/registry.json', 'docs/tasks/BOARD.md', 'BOARD.md'],
+  )
+  // 真实在盘样本同形（loc-016-r1 的 dev_handoff.a11）
+  assert.deepEqual(
+    parseAreaPaths('packages/dsh-visual-workflow/src/client.js（F1 修复）'),
+    ['packages/dsh-visual-workflow/src/client.js'],
+  )
+})
+
+test('deliveredFilesDeletedByTarget：括号含分隔符时仍能检出被删交付物（Review B-1 端到端）', () => {
+  const root = makeGitRepo()
+  const snap = commitFiles(root, { 'src/client.js': 'c', 'docs/a.md': 'a' }, 'snap')
+  gitIn(root, ['rm', '-q', 'src/client.js'])
+  const target = commitFiles(root, { 'docs/a.md': 'a2' }, 'target deletes client.js')
+  const runDir = join(root, '.agent-runs', 'r1')
+  mkdirSync(runDir, { recursive: true })
+  const declared = { payload: { changes: [{ area: 'src/client.js（合并 + 收敛）' }, { area: 'docs/a.md' }] } }
+  const r = deliveredFilesDeletedByTarget(runDir, snap, target, declared)
+  assert.equal(r.ok, true)
+  assert.deepEqual(r.deleted, ['src/client.js'], '真删除不得因括号说明被漏报')
+})
+
+test('④ 签收后缺 verified_head/verified_branch → 不得判绿（Review B-2）', () => {
+  // 绕过 schema 手改或残缺记录：比对会退化成 undefined === undefined，
+  // 若不拦就会「没核对却报绿」，与 R-4 冲突
+  const r = verifyEvidenceChain(makeRunDir(rs => {
+    const p = rs['acceptance_package.a1.json'].payload
+    Object.assign(p, {
+      status: 'decided', decision: 'accept', decided_by: 'human', decided_at: '2026-09-01T00:00:00Z',
+      // 故意不写 verified_branch / verified_head
+    })
+    // Proof 也缺 verified_*，制造 undefined === undefined
+    delete rs['review_proof.a1.json'].payload.verified_head
+    delete rs['review_proof.a1.json'].payload.verified_branch
+    delete rs['test_proof.a1.json'].payload.verified_head
+    delete rs['test_proof.a1.json'].payload.verified_branch
+  }), { live: { head: HEAD, branch: BRANCH, targetHead: HEAD } })
+  const c4 = r.checks.find(c => c.id === '④')
+  assert.equal(c4.ok, false, '快照缺失不得视为已核对')
+  assert.match(c4.detail, /无法核对 Proof 与签收快照/)
+  assert.equal(r.ok, false)
+})
+
+test('④ 签收后再无 target 前进时不写「checkpoint 过期」（变异体覆盖）', () => {
+  // 覆盖「签收后不再比实时 target」这条语义：即便 target 与 checkpoint 记录不同也不报过期
+  const r = verifyEvidenceChain(makeRunDir(rs => {
+    const p = rs['acceptance_package.a1.json'].payload
+    Object.assign(p, {
+      status: 'decided', decision: 'accept', decided_by: 'human', decided_at: '2026-09-01T00:00:00Z',
+      verified_branch: BRANCH, verified_head: HEAD,
+    })
+  }), { live: { head: HEAD, branch: BRANCH, targetHead: 'a-different-later-head' } })
+  const c4 = r.checks.find(c => c.id === '④')
+  assert.equal(c4.ok, true, '签收后主干前进不判红：' + c4.detail)
+  assert.doesNotMatch(c4.detail, /checkpoint 过期/)
+})
+
+test('④ 签收后工作分支继续推进（run.current_head 落后实况）不判红（变异体覆盖）', () => {
+  const r = verifyEvidenceChain(makeRunDir(rs => {
+    const p = rs['acceptance_package.a1.json'].payload
+    Object.assign(p, {
+      status: 'decided', decision: 'accept', decided_by: 'human', decided_at: '2026-09-01T00:00:00Z',
+      verified_branch: BRANCH, verified_head: HEAD,
+    })
+    // 签收快照仍是 HEAD，但工作分支已前进到 head-later
+    rs['review_proof.a1.json'].payload.verified_head = HEAD
+    rs['test_proof.a1.json'].payload.verified_head = HEAD
+  }), { live: { head: 'head-later', branch: BRANCH, targetHead: HEAD } })
+  const c4 = r.checks.find(c => c.id === '④')
+  assert.equal(c4.ok, true, '签收后分支继续推进不判红：' + c4.detail)
+  assert.doesNotMatch(c4.detail, /落后于实况/)
+})
+
+test('deliveredFilesDeletedByTarget：目录形态声明不贡献交付文件（变异体覆盖）', () => {
+  // 目录表示「涉及这一带」而非交付物本身；展开会把目录内他人改动算作本任务交付
+  const root = makeGitRepo()
+  const snap = commitFiles(root, { 'scripts/test/a.test.mjs': '1', 'scripts/x.mjs': 'x' }, 'snap')
+  gitIn(root, ['rm', '-q', 'scripts/test/a.test.mjs'])
+  const target = commitFiles(root, { 'scripts/x.mjs': 'x2' }, 'target')
+  const runDir = join(root, '.agent-runs', 'r1')
+  mkdirSync(runDir, { recursive: true })
+  const r = deliveredFilesDeletedByTarget(runDir, snap, target, {
+    payload: { changes: [{ area: 'scripts/test' }, { area: 'scripts/x.mjs' }] },
+  })
+  assert.equal(r.ok, true)
+  assert.deepEqual(r.deleted, [], '目录声明不得把目录内的删除算成本任务交付物被删')
+  assert.equal(r.total, 1, '只计入 scripts/x.mjs')
+})
+
+test('④ 签收后 target 不可得 → 显式未评估（变异体覆盖）', () => {
+  const r = verifyEvidenceChain(makeRunDir(rs => {
+    const p = rs['acceptance_package.a1.json'].payload
+    Object.assign(p, {
+      status: 'decided', decision: 'accept', decided_by: 'human', decided_at: '2026-09-01T00:00:00Z',
+      verified_branch: BRANCH, verified_head: HEAD,
+    })
+  }), { live: { head: HEAD, branch: BRANCH, targetHead: null } })
+  const c4 = r.checks.find(c => c.id === '④')
+  assert.equal(c4.ok, true)
+  assert.match(c4.detail, /未评估实质变化/)
+})

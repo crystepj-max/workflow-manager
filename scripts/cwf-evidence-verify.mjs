@@ -80,10 +80,11 @@ const AREA_SEPARATORS = /[、,，;；+＋]|\sand\s/
 
 // 从 area 文本解析候选路径：拆分隔符，去掉行内说明（全角/半角括号尾巴）与反引号
 export function parseAreaPaths(area) {
-  const pieces = String(area ?? '')
-    .split(AREA_SEPARATORS)
+  // 行内说明必须在**切分隔符之前**整体剥掉：说明文字里本身可能含「+」「、」「,」等分隔符
+  // （真实样本：`packages/dsh-visual-workflow/src/client.js（合并 + 收敛）`）。先切后剥会把
+  // 真路径切碎、丢失，进而在删除检测里漏报被删交付物。
+  const pieces = String(area ?? '').replace(/\s*[（(][^（()）]*[)）]/g, ' ').split(AREA_SEPARATORS)
     .map(part => part.trim().replace(/^`+|`+$/g, '').trim())
-    .map(part => part.replace(/\s*[（(][^（()）]*[)）]\s*$/, '').trim())
     .filter(Boolean)
   // 并列写法常把同目录下的文件简写成裸文件名（如 `a/b.mjs、c.mjs`）。
   // 裸名本身在仓库根不存在，若不补前缀就会漏掉真实交付文件——按前一个片段所在目录
@@ -222,15 +223,24 @@ export function verifyEvidenceChain(runDir, { live = null } = {}) {
   const liveNow = live || liveState(runDir, run)
   const signedOff = ap.payload?.status === 'decided'
   // 签收后比签收快照；签收前比实况 HEAD（签收前不放松）
-  const refHead = signedOff ? ap.payload?.verified_head : (liveNow ? liveNow.head : run.current_head)
-  const refBranch = signedOff ? ap.payload?.verified_branch : (liveNow ? liveNow.branch : run.work_branch)
+  const snapHead = ap.payload?.verified_head
+  const snapBranch = ap.payload?.verified_branch
+  const snapUsable = Boolean(String(snapHead ?? '').trim() && String(snapBranch ?? '').trim())
+  const refHead = signedOff ? snapHead : (liveNow ? liveNow.head : run.current_head)
+  const refBranch = signedOff ? snapBranch : (liveNow ? liveNow.branch : run.work_branch)
   const notes = []
   const badHead = []
-  for (const [rt, r] of [['review_proof', review], ['test_proof', test]]) {
-    if (r && (r.payload?.verified_head !== refHead || r.payload?.verified_branch !== refBranch)) {
-      badHead.push(signedOff
-        ? `${rt}(head=${r.payload?.verified_head} ≠ 签收快照 ${refHead})——记录与人工签署的版本不一致`
-        : `${rt}(head=${r.payload?.verified_head} ≠ 实况 ${refHead})`)
+  // 签收后若快照本身缺失（绕过 schema 手改、或记录残缺），比对会退化成 undefined === undefined
+  // 而「通过」——那是没做核对却报绿，与 R-4「不可得不得判绿」直接冲突。此时显式记为未核对项。
+  if (signedOff && !snapUsable) {
+    badHead.push('验收包缺 verified_head/verified_branch，无法核对 Proof 与签收快照是否一致（不得视为已核对）')
+  } else {
+    for (const [rt, r] of [['review_proof', review], ['test_proof', test]]) {
+      if (r && (r.payload?.verified_head !== refHead || r.payload?.verified_branch !== refBranch)) {
+        badHead.push(signedOff
+          ? `${rt}(head=${r.payload?.verified_head} ≠ 签收快照 ${refHead})——记录与人工签署的版本不一致`
+          : `${rt}(head=${r.payload?.verified_head} ≠ 实况 ${refHead})`)
+      }
     }
   }
   // 签收后工作分支可继续推进，不构成证据失效；签收前仍须与实况一致

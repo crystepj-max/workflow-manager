@@ -289,7 +289,7 @@ Controller 的路由动作限定为：`proceed`（前进）/ `rollback(<stage>, 
 - **判定时点（WFM-80）**：checkpoint 与 Proof 绑定的**对比基准按签收时点分流**——
   - **签收前**（`status != decided`）：Proof `verified_head`/`verified_branch` 与 checkpoint `target_head_at_check` 均须对得上**实时**实况；target 前进即须重新执行 checkpoint 并重跑受影响 Proof。此前置不放松。
   - **签收后**（`status = decided`）：人工签收的对象是呈递时的证据快照，**主干后续正常前进不得使已签证据失效**。此时 Proof 绑定与 checkpoint 不变量比对 `payload.verified_head`/`verified_branch` 自身，不再与实时 target 相等比对。
-  - **实质变化安全阀**：签收后仍须检查本任务**声明的交付范围**（`dev_handoff.payload.changes[].area`）是否已被后续 target **删除**。仅「被删除」构成实质变化，须新开 attempt 重跑并重新签收；**内容漂移不算**（主干持续演进下属常态）。交付范围取自声明而非 `git diff`：diff 只说明分支碰过哪些文件，不说明本任务交付了什么。
+  - **实质变化安全阀**：签收后仍须检查本任务**声明的交付范围**（`dev_handoff.payload.changes[].area`）是否已被后续 target **删除**。仅「被删除」构成实质变化，须新开 attempt 重跑并重新签收；**内容漂移不算**（主干持续演进下属常态）。交付范围取自声明而非 `git diff`：diff 只说明分支碰过哪些文件，不说明本任务交付了什么。声明中的**目录**不展开为交付文件（目录表示「涉及这一带」而非交付物）；行内说明（括号）先整体剥离再按并列分隔符切分，避免说明文字中的分隔符切断真路径。
   - **不可得不得判绿**：实况或交付范围不可计算时，结论须显式标注「未评估」，不得静默呈现为通过。
 
 ### 7.4 与 #93 的映射声明
