@@ -65,16 +65,42 @@ function existsAtRevision(cwd, revision, file) {
   }
 }
 
+function isTreeAtRevision(cwd, revision, path) {
+  try {
+    return execFileSync('git', ['cat-file', '-t', `${revision}:${path}`], {
+      cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim() === 'tree'
+  } catch {
+    return false
+  }
+}
+
 // 交付范围的分隔符：dev_handoff.changes[].area 常写成「a.mjs、b.mjs」「x.json + y.json」这类并列形态
 const AREA_SEPARATORS = /[、,，;；+＋]|\sand\s/
 
 // 从 area 文本解析候选路径：拆分隔符，去掉行内说明（全角/半角括号尾巴）与反引号
 export function parseAreaPaths(area) {
-  return String(area ?? '')
+  const pieces = String(area ?? '')
     .split(AREA_SEPARATORS)
     .map(part => part.trim().replace(/^`+|`+$/g, '').trim())
     .map(part => part.replace(/\s*[（(][^（()）]*[)）]\s*$/, '').trim())
     .filter(Boolean)
+  // 并列写法常把同目录下的文件简写成裸文件名（如 `a/b.mjs、c.mjs`）。
+  // 裸名本身在仓库根不存在，若不补前缀就会漏掉真实交付文件——按前一个片段所在目录
+  // 展开为候选，交由「快照上是否存在」这一步去伪（同名文件多处存在时都会成为候选，
+  // 这是刻意的宽进：宁可多认，也不能把真交付物漏掉而不报删除）。
+  const out = []
+  let lastDir = ''
+  for (const piece of pieces) {
+    if (piece.includes('/')) {
+      out.push(piece)
+      lastDir = piece.slice(0, piece.lastIndexOf('/'))
+      continue
+    }
+    if (!lastDir) { out.push(piece); continue }
+    out.push(join(lastDir, piece), piece)
+  }
+  return out
 }
 
 // WFM-80 实质变化判据：本任务**声明的**交付文件在当前 target 上是否已被删除。
@@ -101,8 +127,11 @@ export function deliveredFilesDeletedByTarget(runDir, snapshotHead, targetHead, 
   if (!revExists(snapshotHead)) return { ok: false, reason: '签收快照在本仓不可达（无法比对交付物）' }
   if (!revExists(targetHead)) return { ok: false, reason: '当前 target 在本仓不可达（无法比对交付物）' }
   const declared = [...new Set(changes.flatMap(c => parseAreaPaths(c?.area)))]
-  // 声明文本里含描述性片段（如「修复（审查 R1）」）：只保留签收快照上真实存在的路径
-  const delivered = declared.filter(f => existsAtRevision(cwd, snapshotHead, f))
+  // 声明文本里含描述性片段（如「修复（审查 R1）」）与目录形态（如 `scripts/test`）：
+  // 只保留签收快照上真实存在的**文件**路径。目录不展开——它多表示「本任务涉及这一带」而非
+  // 交付物本身，展开会把目录内他人新增/删除的文件算成本任务交付（实测 chore-110 的
+  // `scripts/test` 会因此多报 1 个删除）。
+  const delivered = declared.filter(f => existsAtRevision(cwd, snapshotHead, f) && !isTreeAtRevision(cwd, snapshotHead, f))
   if (delivered.length === 0) {
     return { ok: false, reason: 'dev_handoff 声明的 changes 未解析出可核对的交付文件' }
   }

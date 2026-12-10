@@ -461,9 +461,21 @@ test('parseAreaPaths：area 的并列写法拆成候选路径，描述性尾巴�
   assert.deepEqual(parseAreaPaths(''), [])
 })
 
+test('parseAreaPaths：并列写法里的裸文件名补上前面片段的目录前缀', () => {
+  // 少写目录前缀是常见写法；不补前缀会漏掉真实交付文件，进而在删除检测里漏报
+  assert.deepEqual(parseAreaPaths('packages/x/src/client.js、host.js'), [
+    'packages/x/src/client.js', 'packages/x/src/host.js', 'host.js',
+  ])
+  assert.deepEqual(parseAreaPaths('dsh/roles/dev.md、test.md、review.md'), [
+    'dsh/roles/dev.md', 'dsh/roles/test.md', 'test.md', 'dsh/roles/review.md', 'review.md',
+  ])
+  // 首个片段无目录前缀时无从推导，保持原样（后续由「快照上是否存在」过滤）
+  assert.deepEqual(parseAreaPaths('a.mjs、b.mjs'), ['a.mjs', 'b.mjs'])
+})
+
 test('deliveredFilesDeletedByTarget：只认声明范围，且只认「被删除」', () => {
   const root = makeGitRepo()
-  const snap = commitFiles(root, { 'a.mjs': '1', 'b.mjs': '1', 'c.mjs': '1' }, 'snap')
+  commitFiles(root, { 'a.mjs': '1', 'b.mjs': '1', 'c.mjs': '1' }, 'snap')
   const snap2 = commitFiles(root, { 'd.mjs': '1' }, 'snap2')
   // target 上 a 被删、b 被改、c 未动；d 未动
   gitIn(root, ['rm', '-q', 'a.mjs'])
