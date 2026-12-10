@@ -352,7 +352,244 @@ function resolveFinalWorkspaceLifecycle(rec, gateOutcome, evidenceFailed, canon,
   )
 }
 
+function attOrderK(id) {
+  const m = /^a\d+k(\d+)$/.exec(String(id || ''))
+  return m ? Number(m[1]) : null
+}
+
+function nonNegInt(v) {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 && Math.trunc(v) === v ? v : null
+}
+
+function latestStoreAttempts(records) {
+  if (!records) return []
+  const list = Array.isArray(records) ? records : (Array.isArray(records.records) ? records.records : [])
+  const byId = new Map()
+  for (const r of list) {
+    if (!r || typeof r !== 'object') continue
+    const rid = String(r.record_id || '')
+    const v = rid.indexOf('attempt:') === 0 ? (r.body && r.body.value) : (r.attempt_id && r.node ? r : null)
+    if (!v || !v.attempt_id) continue
+    const key = String(v.attempt_id)
+    const rev = Number(r.record_revision || 0)
+    const cur = byId.get(key)
+    if (!cur || rev >= cur.rev) byId.set(key, { rev, v })
+  }
+  return Array.from(byId.values(), (x) => x.v)
+}
+
+function attemptTs(a) {
+  if (!a || typeof a !== 'object') return 0
+  const s = a.ended_at || a.started_at
+  if (typeof s === 'string' && s) {
+    const p = Date.parse(s)
+    if (Number.isFinite(p)) return p
+  }
+  return Number.isFinite(Number(a.completed_at)) ? Number(a.completed_at) : 0
+}
+
+function sortAttemptsChrono(list) {
+  return list.map((a, idx) => ({ a, idx })).sort((x, y) => {
+    const sa = Number(x.a && x.a.segment) || 0
+    const sb = Number(y.a && y.a.segment) || 0
+    if (sa !== sb) return sa - sb
+    const ka = attOrderK(x.a && x.a.attempt_id)
+    const kb = attOrderK(y.a && y.a.attempt_id)
+    if (ka !== null && kb !== null && ka !== kb) return ka - kb
+    const ta = attemptTs(x.a)
+    const tb = attemptTs(y.a)
+    if (ta !== tb) return ta - tb
+    return x.idx - y.idx
+  }).map((x) => x.a)
+}
+
+function attachReworkDisplay(out) {
+  const sp = []
+  if (out.rework_source === 'segment_scan') sp.push(['rdScanRecord'])
+  else if (out.rework_count === null) sp.push(['dashReworkUnknown'])
+  else if (out.rework_count > 0) sp.push([out.is_supplement ? 'dashSupplementCount' : 'dashReworkCount', { n: out.rework_count }])
+  else sp.push(['dashFirstRun'])
+  if (out.technical_retry_count > 0) sp.push(['dashTechRetryCount', { n: out.technical_retry_count }])
+  if (out.item_count > 0) sp.push(['dashExpertItemCount', { n: out.item_count }])
+  const ip = []
+  if (out.item_count > 0) ip.push(['rdIndexItem', { n: out.item_count }])
+  if (out.call_count > 0) ip.push(['rdIndexCall', { n: out.call_count }])
+  if (out.logical_count > 0) ip.push(['rdIndexLogical', { n: out.logical_count }])
+  if (out.mechanical_count > 0) ip.push(['rdIndexMechanical', { n: out.mechanical_count }])
+  if (out.scan_count > 0) ip.push(['rdIndexScan', { n: out.scan_count }])
+  if (out.other_count > 0) ip.push(['rdIndexOther', { n: out.other_count }])
+  out.summary_parts = sp
+  out.index_parts = ip
+  return out
+}
+
+// WFM-595：业务回退/补研次数与执行索引分类的权威只读投影（不改写输入与落盘档案）。
+// 口径优先级：segment_scan 保持未知 → 多活跃段歧义保持未知 → 权威引擎控制流 history
+// → 权威预算 budgetUsed / dashboard.budget_used → 冻结蓝图 countRound 已执行边回放
+// → 显式 retry_kind 标记 → 未知（绝不按索引总行数 max-1 或盲滤 kind 猜测）。
+function reworkSummaryOf(lr, getRun, opts) {
+  const empty = {
+    rework_count: null, rework_source: 'unknown', is_supplement: false,
+    technical_retry_count: 0, index_total: 0,
+    call_count: 0, item_count: 0, logical_count: 0, mechanical_count: 0, scan_count: 0, other_count: 0,
+  }
+  if (!lr || typeof lr !== 'object') return attachReworkDisplay({ ...empty })
+  const o = opts && typeof opts === 'object' ? opts : {}
+  const segs = (lr.segments || []).filter((s) => s && s.run_id != null)
+  const actSegs = segs.filter((s) => s.active === true)
+  const ambiguousActive = actSegs.length > 1
+  const seg = actSegs.length === 1 ? actSegs[0] : (actSegs.length === 0 && segs.length ? segs[segs.length - 1] : null)
+  const run = ambiguousActive ? null : (typeof getRun === 'function' ? (seg ? getRun(seg.run_id) : null) : (getRun && typeof getRun === 'object' ? getRun : null))
+
+  const rawAttempts = Array.isArray(lr.node_attempts) ? lr.node_attempts : []
+  const storeAttempts = latestStoreAttempts(o.records)
+  const storeById = new Map()
+  for (const a of storeAttempts) if (a && a.attempt_id) storeById.set(String(a.attempt_id), a)
+  const indexList = rawAttempts.length ? rawAttempts : storeAttempts
+  const out = { ...empty, index_total: indexList.length }
+  for (const a of indexList) {
+    if (!a || typeof a !== 'object') { out.other_count++; continue }
+    if (a.evidence_source === 'segment_scan') { out.scan_count++; continue }
+    const k = a.kind || (a.attempt_id && storeById.get(String(a.attempt_id)) && storeById.get(String(a.attempt_id)).kind) || ''
+    if (k === 'item') out.item_count++
+    else if (k === 'logical') out.logical_count++
+    else if (k === 'call') out.call_count++
+    else if (k === 'mechanical') out.mechanical_count++
+    else out.other_count++
+  }
+
+  const histTech = run && Array.isArray(run.history)
+    ? run.history.filter((h) => h && typeof h === 'object' && h.on === 'technical').length
+    : 0
+  const rkSource = storeAttempts.length ? storeAttempts : rawAttempts
+  const seenAtt = new Set()
+  let attTech = 0
+  for (const a of rkSource) {
+    if (!a || typeof a !== 'object') continue
+    const aid = a.attempt_id ? String(a.attempt_id) : ''
+    if (aid) { if (seenAtt.has(aid)) continue; seenAtt.add(aid) }
+    if (a.retry_kind === 'technical_retry') attTech++
+  }
+  out.technical_retry_count = histTech + attTech
+
+  const snaps = Array.isArray(lr.snapshots) ? lr.snapshots : []
+  const activeSnaps = snaps.filter((s) => s && s.active === true)
+  const snap = activeSnaps.length === 1 ? activeSnaps[0] : (snaps.length ? snaps[snaps.length - 1] : null)
+  const dsl = o.dsl || (snap && snap.workflow && snap.workflow.dsl) || null
+  const edges = dsl && Array.isArray(dsl.edges) ? dsl.edges : null
+  const crEdges = edges
+    ? edges.filter((e) => e && e.countRound === true && e.from && e.to && e.outcome !== undefined && e.outcome !== null)
+    : []
+  const hasFailureEdge = !!(edges && edges.some((e) => e && e.on === 'failure'))
+  out.is_supplement = String(lr.template_id || '') === 'wf-explore'
+    || !!(dsl && String(dsl.id || '') === 'wf-explore')
+    || (crEdges.length > 0 && crEdges.every((e) => String(e.outcome) === 'NEEDS_RESEARCH'))
+
+  if (out.scan_count > 0) {
+    out.rework_count = null
+    out.rework_source = 'segment_scan'
+    return attachReworkDisplay(out)
+  }
+  if (ambiguousActive) {
+    out.rework_count = null
+    out.rework_source = 'unknown'
+    return attachReworkDisplay(out)
+  }
+
+  const runBu = nonNegInt(run && run.budgetUsed)
+  const dashBu = nonNegInt(o.dashboard && o.dashboard.budget_used)
+  const hist = run && Array.isArray(run.history) ? run.history : null
+  const legacyRejects = hist ? hist.filter((h) => h && typeof h === 'object' && h.verdict === 'REJECTED').length : 0
+  if (!crEdges.length && hasFailureEdge && legacyRejects > 0) {
+    out.rework_count = legacyRejects
+    out.rework_source = 'history'
+    return attachReworkDisplay(out)
+  }
+  const hasHistFlow = !!(hist && (
+    hist.some((h) => h && typeof h === 'object' && typeof h.countRound === 'boolean')
+    || (hist.length === 0 && runBu === 0)
+  ))
+  if (hasHistFlow) {
+    const hc = hist.filter((h) => h && typeof h === 'object' && h.countRound === true && h.halted !== true).length
+    out.rework_count = runBu !== null && runBu > hc ? runBu : hc
+    out.rework_source = 'history'
+    return attachReworkDisplay(out)
+  }
+  if (runBu !== null && !(hasFailureEdge && !crEdges.length)) {
+    out.rework_count = runBu
+    out.rework_source = 'budget'
+    return attachReworkDisplay(out)
+  }
+  if (dashBu !== null && !(hasFailureEdge && !crEdges.length)) {
+    out.rework_count = dashBu
+    out.rework_source = 'budget'
+    return attachReworkDisplay(out)
+  }
+  if (edges) {
+    if (!crEdges.length) {
+      if (hasFailureEdge) {
+        const nodeCounts = new Map()
+        let maxN = 0
+        for (const a of indexList) {
+          if (!a || !a.node || a.kind === 'item') continue
+          const c = (nodeCounts.get(a.node) || 0) + 1
+          nodeCounts.set(a.node, c)
+          if (c > maxN) maxN = c
+        }
+        if (maxN <= 1) {
+          out.rework_count = 0
+          out.rework_source = 'blueprint_trace'
+          return attachReworkDisplay(out)
+        }
+      } else {
+        out.rework_count = 0
+        out.rework_source = 'blueprint_trace'
+        return attachReworkDisplay(out)
+      }
+    } else {
+      const crMap = new Map()
+      for (const e of crEdges) {
+        const k = String(e.from) + '\0' + String(e.outcome)
+        let targets = crMap.get(k)
+        if (!targets) { targets = new Set(); crMap.set(k, targets) }
+        targets.add(String(e.to))
+      }
+      const tracePool = (storeAttempts.length ? storeAttempts : rawAttempts).filter((a) => a && typeof a === 'object' && a.node && a.kind !== 'item')
+      const ordered = sortAttemptsChrono(tracePool)
+      const usedTargets = new Set()
+      let count = 0
+      for (let i = 0; i < ordered.length; i++) {
+        const a = ordered[i]
+        const st = a.status ? String(a.status) : ''
+        if (st === 'running' || st === 'failed' || st === 'rejected' || st === 'interrupted') continue
+        if (a.outcome === undefined || a.outcome === null) continue
+        const targets = crMap.get(String(a.node) + '\0' + String(a.outcome))
+        if (!targets) continue
+        for (let j = i + 1; j < ordered.length; j++) {
+          if (!usedTargets.has(j) && targets.has(String(ordered[j].node))) {
+            usedTargets.add(j)
+            count++
+            break
+          }
+        }
+      }
+      out.rework_count = count
+      out.rework_source = 'blueprint_trace'
+      return attachReworkDisplay(out)
+    }
+  }
+  const nonItemRk = rkSource.filter((a) => a && typeof a === 'object' && a.kind !== 'item')
+  if (nonItemRk.some((a) => a.retry_kind === 'normal' || a.retry_kind === 'business_rework' || a.retry_kind === 'technical_retry')) {
+    out.rework_count = nonItemRk.filter((a) => a.retry_kind === 'business_rework').length
+    out.rework_source = 'retry_kind'
+    return attachReworkDisplay(out)
+  }
+  return attachReworkDisplay(out)
+}
+
+
 module.exports = {
+  reworkSummaryOf,
   dashboardProjectionOf, logicalRunPayload, unstartedIsolationRuns, runFromDisk, logicalRunFromDisk,
   mergeWorkspaceSnapshot, refreshWorkspaceContext, markWorkspaceLifecycle, syncWorkspaceLifecycle,
   wsFailSuffix, resolveFinalWorkspaceLifecycle,

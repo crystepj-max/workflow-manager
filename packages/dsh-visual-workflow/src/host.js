@@ -1789,9 +1789,13 @@ return {
       const projOf = projKernel && typeof projKernel.dashboardProjectionOf === 'function'
         ? projKernel.dashboardProjectionOf
         : () => null
+      const rwOf = projKernel && typeof projKernel.reworkSummaryOf === 'function' ? projKernel.reworkSummaryOf : () => null
       const dashCache = new Map()
       const dashOf = (lrId) => {
-        if (!dashCache.has(lrId)) dashCache.set(lrId, projOf(logicalRuns.get(lrId) || null, (rid) => runs.get(String(rid))))
+        if (!dashCache.has(lrId)) {
+          const lr = logicalRuns.get(lrId) || null
+          dashCache.set(lrId, [projOf(lr, (rid) => runs.get(String(rid))), rwOf(lr, (rid) => runs.get(String(rid)))])
+        }
         return dashCache.get(lrId)
       }
       const out = Array.from(runs.values()).map((rec) => {
@@ -1800,8 +1804,10 @@ return {
         const lj = logicalJoinForRun(rec.id)
         if (lj) {
           Object.assign(row, lj)
-          // #75 S-4：只读看板投影（lifecycle 已在 join；此处补预算/快照/最近结果/最近事件）
-          row.dashboard = dashOf(lj.logical_run_id)
+          // #75 S-4 + WFM-595：只读看板投影与权威返工/索引分类摘要
+          const [d, rw] = dashOf(lj.logical_run_id)
+          row.dashboard = d
+          row.rework = rw
         }
         return row
       })
@@ -1822,6 +1828,8 @@ return {
       const record = await logicalRunPayload(rec)
       const parked = runs.get((rec.segments[rec.segments.length - 1] || {}).run_id)
       record.recovery = (await uiResume()).recoveryPlan(rec, parked)
+      const pk = await proj()
+      record.rework = pk && typeof pk.reworkSummaryOf === 'function' ? pk.reworkSummaryOf(rec, (rid) => runs.get(String(rid))) : null
       return { found: true, record }
     })
     // LOC-008：Formal Records 单一提交/查询通道（commit 同时供 wf_run 收尾与

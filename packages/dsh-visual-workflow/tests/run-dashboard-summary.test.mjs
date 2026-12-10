@@ -10,8 +10,9 @@ import { createRequire } from 'node:module'
 const require = createRequire(import.meta.url)
 
 const here = dirname(fileURLToPath(import.meta.url))
-const { dashboardProjectionOf } = require(join(here, '../../../scripts/dashboard-projection.cjs'))
+const { dashboardProjectionOf, reworkSummaryOf } = require(join(here, '../../../scripts/dashboard-projection.cjs'))
 assert.equal(typeof dashboardProjectionOf, 'function', '内核导出 dashboardProjectionOf 纯函数')
+assert.equal(typeof reworkSummaryOf, 'function', '内核导出 reworkSummaryOf 纯函数')
 
 const deep = (x) => JSON.parse(JSON.stringify(x))
 const field = (plan, key) => plan.summary_fields.find(([k]) => k === key)?.[1]
@@ -221,4 +222,224 @@ test('摘要预算格式：缺失 ≠ 0，单边缺失保留另一边', () => {
   assert.equal(field(dashboardProjectionOf(lr, () => ({})), 'dashBudget'), null)
   assert.equal(field(dashboardProjectionOf(lr, () => ({ budgetUsed: 1 })), 'dashBudget'), '1 / —')
   assert.equal(field(dashboardProjectionOf(lr, () => ({ budgetUsed: 0, maxRounds: 3 })), 'dashBudget'), '0 / 3')
+})
+
+// ── WFM-595：并行探索补研次数、技术重试与执行索引分类 ──────────────────────────
+const exploreDslFixture = () => ({
+  id: 'wf-explore',
+  nodes: [
+    { id: 'plan', type: 'agent' },
+    { id: 'research', type: 'fanout' },
+    { id: 'synthesize', type: 'agent' },
+    { id: 'evaluate', type: 'agent' },
+  ],
+  edges: [
+    { from: 'plan', to: 'research' },
+    { from: 'research', to: 'synthesize' },
+    { from: 'synthesize', to: 'evaluate' },
+    { from: 'evaluate', to: 'plan', outcome: 'NEEDS_RESEARCH', countRound: true },
+  ],
+})
+
+// 真实 WFM-524 候选快照（uat-wfm524-handoff-budget-r3-20261024）同形夹具：
+// budgetUsed/maxRounds = 2/2，三阶段原始 NEEDS_RESEARCH，第 3 次 halted MAX_ROUNDS_REACHED；
+// node_attempts 共 17 条：research 8 条（5 item + 1 call + 2 logical），plan/synthesize/evaluate 各 3 call。
+function wfm524RealSnapshotFixture() {
+  const mk = (k, node, kind, round, outcome = null, extra = {}) => ({
+    attempt_id: 'a1k' + k, node, kind, round, segment: 1, status: 'completed',
+    outcome, completed_at: 1000 + k * 10, ...extra,
+  })
+  const node_attempts = [
+    // 第 1 阶段（首轮）
+    mk(1, 'plan', 'call', 1, null),
+    mk(2, 'research', 'item', 1, null),
+    mk(3, 'research', 'item', 1, null),
+    mk(4, 'research', 'call', 1, null),
+    mk(5, 'synthesize', 'call', 1, null),
+    mk(6, 'evaluate', 'call', 1, 'NEEDS_RESEARCH'),
+    // 第 2 阶段（补研 1）
+    mk(7, 'plan', 'call', 2, null),
+    mk(8, 'research', 'item', 2, null),
+    mk(9, 'research', 'item', 2, null),
+    mk(10, 'research', 'logical', 2, null),
+    mk(11, 'synthesize', 'call', 2, null),
+    mk(12, 'evaluate', 'call', 2, 'NEEDS_RESEARCH'),
+    // 第 3 阶段（补研 2，评估仍为 NEEDS_RESEARCH 但被 MAX_ROUNDS_REACHED 拦停，无第 4 阶段）
+    mk(13, 'plan', 'call', 3, null),
+    mk(14, 'research', 'item', 3, null),
+    mk(15, 'research', 'logical', 3, null),
+    mk(16, 'synthesize', 'call', 3, null),
+    mk(17, 'evaluate', 'call', 3, 'NEEDS_RESEARCH'),
+  ]
+  const lr = {
+    logical_run_id: 'f6568c72-9717-42ce-8f00-74aaef115442',
+    task_id: 'uat-wfm524-handoff-budget-r3-20261024',
+    template_id: 'wf-explore',
+    lifecycle: { state: 'COMPLETED', reason: null },
+    terminal: true,
+    completion: { type: 'INSUFFICIENT' },
+    segments: [{ index: 1, run_id: 'run-524', active: false, status: 'DONE' }],
+    snapshots: [{ revision: 1, active: true, workflow: { dsl: exploreDslFixture() } }],
+    node_attempts,
+    business_outcomes: { evaluate: { outcome: 'NEEDS_RESEARCH', at: 1170 } },
+    control_events: [],
+  }
+  const run = {
+    id: 'run-524',
+    status: 'DONE',
+    budgetUsed: 2,
+    maxRounds: 2,
+    history: [
+      { round: 1, stage: 'plan', from: 'plan', to: 'research', countRound: false },
+      { round: 1, stage: 'evaluate', from: 'evaluate', to: 'plan', outcome: 'NEEDS_RESEARCH', countRound: true },
+      { round: 2, stage: 'evaluate', from: 'evaluate', to: 'plan', outcome: 'NEEDS_RESEARCH', countRound: true },
+      { round: 3, stage: 'evaluate', from: 'evaluate', to: 'plan', outcome: 'NEEDS_RESEARCH', countRound: true, halted: true, reason: 'MAX_ROUNDS_REACHED' },
+    ],
+  }
+  return { lr, run }
+}
+
+test('WFM-595 真实 WFM-524 快照回放：显示 2 次补研、保留 17 条索引分类、输入不可变', () => {
+  const { lr, run } = wfm524RealSnapshotFixture()
+  const lrSnap = deep(lr)
+  const runSnap = deep(run)
+  const rw = reworkSummaryOf(lr, (rid) => (rid === 'run-524' ? run : null))
+  assert.equal(rw.rework_count, 2, '不得按 research 8 条索引算 max-1=7，也不得计入 halted 的第 3 次')
+  assert.equal(rw.rework_source, 'history')
+  assert.equal(rw.is_supplement, true)
+  assert.equal(rw.technical_retry_count, 0)
+  assert.equal(rw.index_total, 17, '必须完整保留全部 17 条索引记录')
+  assert.equal(rw.item_count, 5)
+  assert.equal(rw.call_count, 10)
+  assert.equal(rw.logical_count, 2)
+  assert.equal(rw.mechanical_count, 0)
+  assert.equal(rw.scan_count, 0)
+  assert.equal(rw.other_count, 0)
+  assert.deepEqual(rw.summary_parts, [
+    ['dashSupplementCount', { n: 2 }],
+    ['dashExpertItemCount', { n: 5 }],
+  ])
+  assert.deepEqual(rw.index_parts, [
+    ['rdIndexItem', { n: 5 }],
+    ['rdIndexCall', { n: 10 }],
+    ['rdIndexLogical', { n: 2 }],
+  ])
+  assert.deepEqual(lr, lrSnap, '只读投影不得修改原始逻辑运行档案')
+  assert.deepEqual(run, runSnap, '只读投影不得修改原始引擎记录')
+})
+
+test('WFM-595 无引擎 run 降级到冻结蓝图 countRound 边回放：不因第 3 次 halted 误算为 3 或 7', () => {
+  const { lr } = wfm524RealSnapshotFixture()
+  const rw = reworkSummaryOf(lr, () => null)
+  assert.equal(rw.rework_count, 2)
+  assert.equal(rw.rework_source, 'blueprint_trace')
+  assert.equal(rw.is_supplement, true)
+  assert.equal(rw.index_total, 17)
+  assert.equal(rw.item_count, 5)
+})
+
+test('WFM-595 技术重试与业务返工分账：图级 on=technical 与节点内 retry_kind=technical_retry 均不混入返工次数', () => {
+  const lr = lrBase()
+  lr.template_id = 'wf-fix'
+  lr.snapshots = [{
+    revision: 1,
+    active: true,
+    workflow: {
+      dsl: {
+        id: 'wf-fix',
+        edges: [
+          { from: 'implement', to: 'review' },
+          { from: 'review', to: 'implement', outcome: 'REJECTED', countRound: true },
+        ],
+      },
+    },
+  }]
+  lr.node_attempts = [
+    { attempt_id: 'a1k1', node: 'implement', kind: 'call', segment: 1, status: 'failed', retry_kind: 'normal' },
+    { attempt_id: 'a1k2', node: 'implement', kind: 'call', segment: 1, status: 'completed', retry_kind: 'technical_retry' },
+    { attempt_id: 'a1k3', node: 'review', kind: 'call', segment: 1, status: 'completed', outcome: 'REJECTED', retry_kind: 'normal' },
+    { attempt_id: 'a1k4', node: 'implement', kind: 'call', segment: 1, status: 'completed', retry_kind: 'business_rework' },
+    { attempt_id: 'a1k5', node: 'review', kind: 'mechanical', segment: 1, status: 'completed', outcome: 'APPROVED', retry_kind: 'normal' },
+  ]
+  const run = {
+    budgetUsed: 1,
+    maxRounds: 3,
+    history: [
+      { round: 1, stage: 'implement', from: 'implement', to: 'implement', on: 'technical', countRound: false },
+      { round: 1, stage: 'review', from: 'review', to: 'implement', outcome: 'REJECTED', countRound: true },
+    ],
+  }
+  const rw = reworkSummaryOf(lr, () => run)
+  assert.equal(rw.rework_count, 1)
+  assert.equal(rw.is_supplement, false)
+  assert.equal(rw.technical_retry_count, 2, '1 次图级 technical + 1 次节点内 technical_retry')
+  assert.equal(rw.call_count, 4)
+  assert.equal(rw.mechanical_count, 1)
+  assert.equal(rw.item_count, 0)
+  assert.deepEqual(rw.summary_parts, [
+    ['dashReworkCount', { n: 1 }],
+    ['dashTechRetryCount', { n: 2 }],
+  ])
+})
+
+test('WFM-595 旧 segment_scan 保持次数未知，不被 budgetUsed=0 冒充首次处理', () => {
+  const lr = lrBase()
+  lr.node_attempts = [
+    { attempt_id: 'a1s1', node: 'dev', segment: 1, evidence_source: 'segment_scan', status: 'completed' },
+    { attempt_id: 'a1s2', node: 'review', segment: 1, evidence_source: 'segment_scan', status: 'completed' },
+  ]
+  const rw = reworkSummaryOf(lr, () => ({ budgetUsed: 0, history: [] }))
+  assert.equal(rw.rework_count, null)
+  assert.equal(rw.rework_source, 'segment_scan')
+  assert.equal(rw.scan_count, 2)
+  assert.deepEqual(rw.summary_parts, [['rdScanRecord']])
+  assert.deepEqual(rw.index_parts, [['rdIndexScan', { n: 2 }]])
+})
+
+test('WFM-595 非并行模板与边界不回归：首次处理、旧 failure 边、REJECT_RESET 与多活跃段歧义', () => {
+  // 1) 非并行模板首次处理
+  const lrFirst = lrBase()
+  lrFirst.template_id = 'wf-fix'
+  lrFirst.node_attempts = [
+    { attempt_id: 'a1k1', node: 'implement', kind: 'call', segment: 1, status: 'completed' },
+    { attempt_id: 'a1k2', node: 'review', kind: 'call', segment: 1, status: 'completed', outcome: 'APPROVED' },
+  ]
+  const rwFirst = reworkSummaryOf(lrFirst, () => ({ budgetUsed: 0, history: [] }))
+  assert.equal(rwFirst.rework_count, 0)
+  assert.equal(rwFirst.is_supplement, false)
+  assert.deepEqual(rwFirst.summary_parts, [['dashFirstRun']])
+
+  // 2) 旧版 on=failure 模板：从 history verdict=REJECTED 还原，不被 budgetUsed=0 误判为 0
+  const lrLegacy = lrBase()
+  lrLegacy.snapshots = [{
+    revision: 1, active: true,
+    workflow: { dsl: { id: 'legacy-review', edges: [{ from: 'review', to: 'dev', on: 'failure' }] } },
+  }]
+  const rwLegacy = reworkSummaryOf(lrLegacy, () => ({ budgetUsed: 0, history: [{ stage: 'review', verdict: 'REJECTED' }] }))
+  assert.equal(rwLegacy.rework_count, 1)
+  assert.equal(rwLegacy.rework_source, 'history')
+
+  // 3) REJECT_RESET 将 budgetUsed 重置为 0 时，不丢失历史实际返工次数
+  const lrReset = lrBase()
+  const rwReset = reworkSummaryOf(lrReset, () => ({
+    budgetUsed: 0,
+    history: [
+      { round: 1, countRound: true },
+      { round: 2, countRound: true },
+      { round: 2, countRound: false, via: 'REJECT_RESET' },
+    ],
+  }))
+  assert.equal(rwReset.rework_count, 2)
+  assert.equal(rwReset.rework_source, 'history')
+
+  // 4) 多活跃段歧义：保守降级为未知，不猜测
+  const lrAmb = lrBase()
+  lrAmb.segments = [
+    { index: 1, run_id: 'r1', active: true },
+    { index: 2, run_id: 'r2', active: true },
+  ]
+  const rwAmb = reworkSummaryOf(lrAmb, () => ({ budgetUsed: 1, history: [{ countRound: true }] }))
+  assert.equal(rwAmb.rework_count, null)
+  assert.equal(rwAmb.rework_source, 'unknown')
+  assert.deepEqual(rwAmb.summary_parts, [['dashReworkUnknown']])
 })

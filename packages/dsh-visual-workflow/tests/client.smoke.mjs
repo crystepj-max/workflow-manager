@@ -6,7 +6,10 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
+import { createRequire } from 'node:module'
 import { JSDOM } from 'jsdom'
+
+const require = createRequire(import.meta.url)
 
 const here = dirname(fileURLToPath(import.meta.url))
 const src = readFileSync(join(here, '..', 'src', 'client.js'), 'utf8')
@@ -559,7 +562,9 @@ function makeRuntime() {
         if (runState.logicalReject === id) return Promise.reject(new Error('rpc timeout'))
         if (runState.logicalUnavailable === id) return { found: false, record: null }
         const rec = runState.logical[id]
-        return rec ? { found: true, record: rec } : { found: false, record: null }
+        if (!rec) return { found: false, record: null }
+        const rw = runState.rework && runState.rework[id] ? runState.rework[id] : undefined
+        return rw ? { found: true, record: rec, rework: rw } : { found: true, record: rec }
       }
       case 'vwf.records.list': {
         if (runState.recordsFail) return { ok: false, error: 'records-host.mjs 未找到（LOC-008 运行时集成未部署）' }
@@ -4352,6 +4357,108 @@ test('WFM-616 完整经过扇出子任务按批次分组归位（跨段与同段
     delete runState.states['run-g1']
     runState.logical['lr-g'] = original
     runState.records['lr-g'] = records
+  }
+})
+
+test('WFM-595 并行探索真实快照 UI 回放：列表与详情显示 2 次补研、5 条专家条目与 17 条执行索引分类', async () => {
+  const { reworkSummaryOf } = require(join(here, '../../../scripts/dashboard-projection.cjs'))
+  const origRuns = runState.runs
+  const origLogical = { ...runState.logical }
+  const origRecords = { ...runState.records }
+  const origStates = { ...runState.states }
+  const origRework = runState.rework
+  const exploreDsl = {
+    id: 'wf-explore',
+    nodes: [
+      { id: 'plan', type: 'agent', label: '拆解' },
+      { id: 'research', type: 'fanout', label: '并行研究' },
+      { id: 'synthesize', type: 'agent', label: '综合' },
+      { id: 'evaluate', type: 'agent', label: '评估' },
+    ],
+    edges: [
+      { from: 'plan', to: 'research' },
+      { from: 'research', to: 'synthesize' },
+      { from: 'synthesize', to: 'evaluate' },
+      { from: 'evaluate', to: 'plan', outcome: 'NEEDS_RESEARCH', countRound: true },
+    ],
+  }
+  const mk = (k, node, kind, round, outcome = null) => ({
+    attempt_id: 'a1k' + k, node, kind, round, segment: 1, status: 'completed',
+    outcome, completed_at: 5000 + k * 10,
+  })
+  const nodeAttempts17 = [
+    mk(1, 'plan', 'call', 1), mk(2, 'research', 'item', 1), mk(3, 'research', 'item', 1),
+    mk(4, 'research', 'call', 1), mk(5, 'synthesize', 'call', 1), mk(6, 'evaluate', 'call', 1, 'NEEDS_RESEARCH'),
+    mk(7, 'plan', 'call', 2), mk(8, 'research', 'item', 2), mk(9, 'research', 'item', 2),
+    mk(10, 'research', 'logical', 2), mk(11, 'synthesize', 'call', 2), mk(12, 'evaluate', 'call', 2, 'NEEDS_RESEARCH'),
+    mk(13, 'plan', 'call', 3), mk(14, 'research', 'item', 3), mk(15, 'research', 'logical', 3),
+    mk(16, 'synthesize', 'call', 3), mk(17, 'evaluate', 'call', 3, 'NEEDS_RESEARCH'),
+  ]
+  const lr524 = {
+    logical_run_id: 'lr-wfm595-524',
+    task_id: 'uat-wfm524-handoff-budget-r3-20261024',
+    template_id: 'wf-explore',
+    title: 'WFM-524 并行探索快照',
+    lifecycle: { state: 'COMPLETED', reason: null },
+    terminal: true,
+    completion: { type: 'INSUFFICIENT' },
+    workspace: { workspace_id: 'ws-alpha', label: 'Alpha 空间', kind: 'git' },
+    segments: [{ index: 1, run_id: 'run-wfm595-524', active: false, status: 'DONE' }],
+    snapshots: [{ revision: 1, active: true, workflow: { dsl: exploreDsl } }],
+    node_attempts: nodeAttempts17,
+    business_outcomes: { evaluate: { outcome: 'NEEDS_RESEARCH', at: 5170 } },
+    control_events: [],
+    updated_at: 5200,
+  }
+  const run524 = {
+    id: 'run-wfm595-524',
+    status: 'DONE',
+    phase: '评估',
+    budgetUsed: 2,
+    maxRounds: 2,
+    history: [
+      { round: 1, stage: 'evaluate', from: 'evaluate', to: 'plan', outcome: 'NEEDS_RESEARCH', countRound: true },
+      { round: 2, stage: 'evaluate', from: 'evaluate', to: 'plan', outcome: 'NEEDS_RESEARCH', countRound: true },
+      { round: 3, stage: 'evaluate', from: 'evaluate', to: 'plan', outcome: 'NEEDS_RESEARCH', countRound: true, halted: true, reason: 'MAX_ROUNDS_REACHED' },
+    ],
+  }
+  const rw524 = reworkSummaryOf(lr524, () => run524)
+  runState.logical['lr-wfm595-524'] = lr524
+  runState.records['lr-wfm595-524'] = { ok: true, found: true, records: [], attempts: [] }
+  runState.states['run-wfm595-524'] = run524
+  runState.rework = { ...(origRework || {}), 'lr-wfm595-524': rw524 }
+  runState.runs = [
+    {
+      id: 'run-wfm595-524', logical_run_id: 'lr-wfm595-524',
+      taskId: 'uat-wfm524-handoff-budget-r3-20261024', workflowId: 'wf-explore',
+      name: '并行探索', status: 'DONE', startedAt: 5000, segment: 1, segment_count: 1,
+      rework: rw524,
+    },
+    ...origRuns,
+  ]
+  const persisted = JSON.stringify(lr524)
+  try {
+    await clickEl(container.querySelector('[data-vwf-nav="templates"]'))
+    await openRunsTab()
+    const row = runRowWith('uat-wfm524-handoff-budget-r3-20261024')
+    assert.ok(row, '列表应出现 WFM-524 回放运行')
+    assert.match(row.textContent, /补研 2 次 · 专家条目 5/, '列表应显示真实 2 次补研并独立标注 5 条专家条目')
+    assert.doesNotMatch(row.textContent, /返工 7 次/, '列表不得按 research 8 条索引误报返工 7 次')
+
+    await openTask('uat-wfm524-handoff-budget-r3-20261024')
+    const strip = container.querySelector('.vwf-rd-strip')
+    assert.match(strip.textContent, /补研 2 次 · 专家条目 5/, '详情顶部状态条与列表口径一致')
+    const idxSummary = container.querySelector('[data-vwf-index-summary]')
+    assert.ok(idxSummary, '详情定位卡应显示执行索引分类汇总')
+    assert.match(idxSummary.textContent, /执行索引：共 17 条（专家条目 5 · 调用 10 · 逻辑汇总 2）/, '保留 17 条索引的真实分类来源')
+    assert.equal(JSON.stringify(runState.logical['lr-wfm595-524']), persisted, 'UI 回放只读，不修改落盘档案')
+    await backToList()
+  } finally {
+    runState.runs = origRuns
+    runState.logical = origLogical
+    runState.records = origRecords
+    runState.states = origStates
+    runState.rework = origRework
   }
 })
 

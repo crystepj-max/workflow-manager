@@ -480,6 +480,7 @@ export function recordsList(input) {
         ...isolationFieldsOf(v),
         outcome: v.outcome === undefined ? null : v.outcome, completed_at: item.completed_at,
         attempt_id: v.attempt_id, kind: v.kind, status: v.status,
+        ...(v.retry_kind ? { retry_kind: v.retry_kind } : {}),
         record: { record_id: ref.record_id, record_revision: ref.record_revision },
       })
       if (v.status === 'completed' && v.outcome !== undefined && v.outcome !== null && v.kind !== 'item') {

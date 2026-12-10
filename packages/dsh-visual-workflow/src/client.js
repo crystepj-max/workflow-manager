@@ -3559,19 +3559,29 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       : state ? t('rdAttemptOption', { n, state }) : t('rdAttemptOptionNoState', { n })
     const attemptMeta = (v) => t('rdAttemptMeta', { segment: v.segment, revision: v.snapshot_revision, provider: v.provider, model: v.model })
       + (isSegmentScan(v) ? ' · ' + scanText() : (isOrderUnclear(v) ? ' · ' + t('rdOrderUnclear') : ''))
-    // 返工深度只对逐次证据计数；段末快照无法回答本段真实调用次数。
-    function reworkTextOf(record) {
-      const counts = new Map()
-      let max = 0
-      for (const a of (record && record.node_attempts) || []) {
-        if (isSegmentScan(a)) return scanText()
-        if (!a || !a.node) continue
-        const n = (counts.get(a.node) || 0) + 1
-        counts.set(a.node, n)
-        max = Math.max(max, n)
-      }
-      return max > 1 ? t('dashReworkCount', { n: max - 1 }) : t('dashFirstRun')
+    // WFM-595：优先消费宿主 dist 投影（rework.summary_parts / index_parts，不占动态载荷预算）；
+    // 旧宿主/无投影时按段末扫描 → 预算 → 蓝图 countRound 边回退兜底，不按节点总行数 max-1 猜测。
+    const fmtParts = (parts) => parts.map(([k, v]) => t(k, v)).join(' · ')
+    function formatReworkText(rw, record, dash, state, dsl) {
+      if (rw && Array.isArray(rw.summary_parts)) return fmtParts(rw.summary_parts)
+      const atts = (record && record.node_attempts) || []
+      if (atts.some(isSegmentScan)) return scanText()
+      const sup = (record && record.template_id === 'wf-explore') || (dsl && dsl.id === 'wf-explore')
+      const lbl = (n) => n > 0 ? t(sup ? 'dashSupplementCount' : 'dashReworkCount', { n }) : t('dashFirstRun')
+      const bu = (state && Number.isInteger(state.budgetUsed) && state.budgetUsed >= 0) ? state.budgetUsed
+        : (dash && Number.isInteger(dash.budget_used) && dash.budget_used >= 0 ? dash.budget_used : null)
+      if (bu !== null) return lbl(bu)
+      if (!dsl) return atts.length > 1 ? t('dashReworkUnknown') : t('dashFirstRun')
+      const ret = verdictWordsOf(dsl).ret
+      if (!ret.size) return t('dashFirstRun')
+      const ord = atts.filter((a) => a && a.node && a.kind !== 'item').map((a, i) => ({ a, i, o: attemptOrd(a) }))
+        .sort((x, y) => compareAttemptValues(x.a, y.a) || (x.i - y.i))
+      let n = 0
+      for (let i = 0; i < ord.length; i++) if (ord[i].a.outcome != null && ret.has(String(ord[i].a.outcome)) && i + 1 < ord.length) n++
+      return lbl(n)
     }
+    const formatIndexSummary = (rw) => rw && rw.index_total > 0 && Array.isArray(rw.index_parts) && rw.index_parts.length
+      ? t('rdIndexSummary', { total: rw.index_total, parts: fmtParts(rw.index_parts) }) : ''
     function outcomeValuesOf(record) {
       const bo = (record && record.business_outcomes) || {}
       const set = new Set()
@@ -3690,10 +3700,12 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const [resultFilter, setResultFilter] = React.useState('all')
       const [completionFilter, setCompletionFilter] = React.useState('all')
       const [lrMap, setLrMap] = React.useState({})
+      const [lrRwMap, setLrRwMap] = React.useState({})
       const [lrErr, setLrErr] = React.useState({})
       const [listErr, setListErr] = React.useState('')
       const [tick, setTick] = React.useState(0)
       const lrMapRef = React.useRef({})
+      const lrRwRef = React.useRef({})
       const inFlightRef = React.useRef(new Set())
       const listScrollRef = React.useRef(null)
       const savedScrollRef = React.useRef(0)
@@ -3740,6 +3752,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             if (r && r.found && r.record) {
               lrMapRef.current = Object.assign({}, lrMapRef.current, { [id]: r.record })
               setLrMap(lrMapRef.current)
+              if (r.rework) { lrRwRef.current = Object.assign({}, lrRwRef.current, { [id]: r.rework }); setLrRwMap(lrRwRef.current) }
             } else {
               setLrErr((m) => (m[id] ? m : Object.assign({}, m, { [id]: t('rdWsNoRecord') })))
             }
@@ -3753,10 +3766,14 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         const head = task.head || {}
         const lr = task.logicalRunId ? lrMap[task.logicalRunId] : null
         const ws = lr && lr.workspace ? lr.workspace : null
+        const dsl0 = (lr && lr.snapshots && lr.snapshots.length ? (lr.snapshots[lr.snapshots.length - 1].workflow || {}).dsl : null) || tplMap[head.workflowId] || null
+        const rework = head.rework || (task.logicalRunId && lrRwMap[task.logicalRunId]) || null
         return {
           task,
           head,
           lr,
+          dsl: dsl0,
+          rework,
           ws,
           wsId: ws ? String(ws.workspace_id || '') : '',
           wsLabel: workspaceLabelOf(ws),
@@ -3770,7 +3787,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           dashboard: head.dashboard || null,
           bucket: runBucketOf(head.status),
         }
-      }, [lrMap, lrErr])
+      }, [lrMap, lrRwMap, lrErr, tplMap])
       const models = React.useMemo(() => tasks.map(modelOf), [tasks, modelOf])
       // 空间筛选项：来自已补齐的工作空间（含未归属与未知两类显式项）
       const wsOptions = React.useMemo(() => {
@@ -3987,7 +4004,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           h('p', { className: 'vwf-run-row-note' }, m.lr && m.lr.title ? String(m.lr.title) : (m.head.name || m.head.workflowId || '—')),
           dashInfo ? h('small', { className: mutedSmClass }, dashInfo) : null,
           h('div', { className: rowClass, style: { justifyContent: 'space-between' } },
-            h('small', null, (m.head.name || m.head.workflowId || '—') + ' · ' + (m.lr ? reworkTextOf(m.lr) : t('dashRuntimeLabel'))),
+            h('small', null, (m.head.name || m.head.workflowId || '—') + ' · ' + ((m.rework || m.lr) ? formatReworkText(m.rework, m.lr, m.dashboard, null, m.dsl) : t('dashRuntimeLabel'))),
             h('small', null, m.task.segmentCount > 1 ? t('dashSegment', { n: (m.head.segment || m.task.segmentCount), total: m.task.segmentCount }) + ' · ' : '')
           ),
           h('div', { className: rowClass, style: { justifyContent: 'space-between' } },
@@ -4008,6 +4025,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const head = task.head || {}
       const lrId = task.logicalRunId
       const [lr, setLr] = React.useState(props.lrInitial || null)
+      const [lrRework, setLrRework] = React.useState(null)
       const [lrError, setLrError] = React.useState(props.lrError || '')
       const [recs, setRecs] = React.useState(null)
       const [recErr, setRecErr] = React.useState('')
@@ -4030,7 +4048,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const fetchLr = React.useCallback(() => {
         if (!lrId) return
         host.call('vwf.logicalRuns.get', { logical_run_id: lrId }).then((r) => {
-          if (r && r.found && r.record) { setLr(r.record); setLrError('') } else { setLr(null); setLrError(t('rdWsNoRecord')) }
+          if (r && r.found && r.record) { setLr(r.record); if (r.rework) setLrRework(r.rework); setLrError('') } else { setLr(null); setLrError(t('rdWsNoRecord')) }
         }).catch((e) => { setLr(null); setLrError(String((e && e.message) || e)) })
       }, [lrId, wsTick])
       const fetchRecords = React.useCallback(() => {
@@ -4295,7 +4313,9 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       )
       // 返工深度与生命周期状态：页头操作与状态条共用同一口径
       const lstate = lr && lr.lifecycle ? String(lr.lifecycle.state) : ''
-      const reworkText = reworkTextOf(lr)
+      const rwSummary = lrRework || head.rework || null
+      const reworkText = formatReworkText(rwSummary, lr, head.dashboard, snapState, dsl)
+      const indexText = formatIndexSummary(rwSummary)
       const reload = () => { setWsTick((n) => n + 1) }
       // 详情域工作区层（原型 workspace-shell）：页头 + 状态条 + 三栏工作台（步骤 / 画布 / 详情），
       // 运行级记录留在工作台下方。能力出口不变：唯一选中节点、三页签、决策卡、恢复卡、attempt 切换。
@@ -4354,6 +4374,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               h('div', { className: 'vwf-rd-kv vwf-row', style: { gap: 6 } }, mutedSpan(t('rdLifecycleLabel')), tierBadgeOf(lr && lr.lifecycle ? lr.lifecycle.state : '')),
               h('div', { className: kvClass }, mutedSpan(t('rdCompletionLabel') + '：' + (lr && lr.completion && lr.completion.type ? displayWord(lr.completion.type) : t('dashCompletionNone')))),
               h('div', { className: kvClass }, mutedSpan(t('rdReworkLabel') + '：' + (lr ? reworkText : '—'))),
+              indexText ? h('div', { className: kvClass, 'data-vwf-index-summary': '' }, mutedSpan(indexText)) : null,
               // 读取失败不藏进「详细」：定位本身已不可信，必须默认可见并给出重试
               lrError ? h('div', { key: 'wse' },
                 warnNote(t('rdWsReadFailed', { err: lrError })),
