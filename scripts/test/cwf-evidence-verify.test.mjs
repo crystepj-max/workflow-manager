@@ -767,3 +767,55 @@ test('④ 签收后 target 不可得 → 显式未评估（变异体覆盖）', 
   assert.equal(c4.ok, true)
   assert.match(c4.detail, /未评估实质变化/)
 })
+
+// ── WFM-80 审查轮 R2：剥括号改为行尾锚定 + 残留声明可数 ───────────────────────
+test('parseAreaPaths：路径自带的括号不得被当作说明剥掉（R2 回归）', () => {
+  // 上一版「剥掉一切括号内容」会把真实文件名切坏——真实仓库目前无此类文件，
+  // 但这属于把「真实路径形态」从支持改为不支持，必须锁住
+  assert.deepEqual(parseAreaPaths('scripts/foo(bar).mjs'), ['scripts/foo(bar).mjs'])
+  assert.deepEqual(parseAreaPaths('scripts/foo（bar）.mjs'), ['scripts/foo（bar）.mjs'])
+  assert.deepEqual(parseAreaPaths('a/b(c)/d.mjs、e.mjs'), ['a/b(c)/d.mjs', 'a/b(c)/e.mjs', 'e.mjs'])
+})
+
+test('parseAreaPaths：行尾说明才剥，句中括号保留（R2 定位口径）', () => {
+  // 说明紧跟分隔符/串尾 → 剥
+  assert.deepEqual(parseAreaPaths('scripts/a.mjs (guard)'), ['scripts/a.mjs'])
+  assert.deepEqual(parseAreaPaths('a.mjs（x）、b.mjs'), ['a.mjs', 'b.mjs'])
+  assert.deepEqual(parseAreaPaths('a.mjs（x）（y）'), ['a.mjs'])
+  // 括号在路径中间/未闭合 → 无法确认是说明，保持原样（后续按存在性过滤）
+  assert.deepEqual(parseAreaPaths('src/client.js（未闭合'), ['src/client.js（未闭合'])
+  assert.deepEqual(parseAreaPaths('src/client.js（含 (默认) 处理）'), ['src/client.js（含 (默认) 处理）'])
+})
+
+test('deliveredFilesDeletedByTarget：未解析出的声明条数须可数，不得静默吞掉', () => {
+  const root = makeGitRepo()
+  const snap = commitFiles(root, { 'src/client.js': 'c', 'docs/a.md': 'a' }, 'snap')
+  const target = commitFiles(root, { 'docs/a.md': 'a2' }, 'target')
+  const runDir = join(root, '.agent-runs', 'r1')
+  mkdirSync(runDir, { recursive: true })
+  // 4 条声明：2 条能解析到真实文件，2 条是描述性/未闭合括号
+  const r = deliveredFilesDeletedByTarget(runDir, snap, target, {
+    payload: { changes: [{ area: 'src/client.js' }, { area: 'docs/a.md' }, { area: '修复（审查 R1）' }, { area: '未知（未闭合' }] },
+  })
+  assert.equal(r.ok, true)
+  assert.equal(r.total, 2, '只有 2 条解析到真实文件')
+  assert.equal(r.unresolved, 2, '未解析出的条数必须如实报出')
+  assert.deepEqual(r.deleted, [])
+})
+
+test('④ 签收后：detail 披露未解析出的声明条数（防读者误以为全覆盖）', () => {
+  const r = verifyEvidenceChain(makeRunDir(rs => {
+    const p = rs['acceptance_package.a1.json'].payload
+    Object.assign(p, {
+      status: 'decided', decision: 'accept', decided_by: 'human', decided_at: '2026-09-01T00:00:00Z',
+      verified_branch: BRANCH, verified_head: HEAD,
+    })
+    // 夹具里没有真实 git 仓库，快照不可达 → 落到未评估；此处只验未评估措辞不冒进
+    rs['dev_handoff.json'].payload.changes = [{ area: '修复（审查 R1）' }]
+  }), { live: { head: HEAD, branch: BRANCH, targetHead: HEAD } })
+  const c4 = r.checks.find(c => c.id === '④')
+  // 无真实仓库：交付集不可计算，必须显式未评估而非裸 ok
+  assert.equal(c4.ok, true)
+  assert.match(c4.detail, /未评估|未解析出/)
+  assert.notEqual(c4.detail, 'ok')
+})

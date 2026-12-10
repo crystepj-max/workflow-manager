@@ -78,12 +78,26 @@ function isTreeAtRevision(cwd, revision, path) {
 // 交付范围的分隔符：dev_handoff.changes[].area 常写成「a.mjs、b.mjs」「x.json + y.json」这类并列形态
 const AREA_SEPARATORS = /[、,，;；+＋]|\sand\s/
 
-// 从 area 文本解析候选路径：拆分隔符，去掉行内说明（全角/半角括号尾巴）与反引号
+// 行内说明的括号：**只认紧跟分隔符/串尾的那一段**（行尾说明），不碰路径自带的括号。
+// 必须在切分隔符**之前**剥：说明文字里本身可能含「+」「、」「,」等分隔符
+// （真实样本：`client.js（合并 + 收敛）`）。先切后剥会把真路径切碎。
+function stripTrailingNote(text) {
+  // 用带 lookahead 的循环逐步剥「行尾说明」，允许一句里跟多条（如 `a.mjs（x）（y）`）
+  const sepTail = String.raw`[、,，;；+＋]|\sand\s`
+  const re = new RegExp(String.raw`[（(][^（()）]*[)）]\s*(?=$|${sepTail})`, 'g')
+  let out = text
+  for (let i = 0; i < 8; i++) {
+    const next = out.replace(re, ' ')
+    if (next === out) break
+    out = next
+  }
+  return out
+}
+
+// 从 area 文本解析候选路径：剥行尾说明 → 拆并列分隔符 → 去反引号与空白
 export function parseAreaPaths(area) {
-  // 行内说明必须在**切分隔符之前**整体剥掉：说明文字里本身可能含「+」「、」「,」等分隔符
-  // （真实样本：`packages/dsh-visual-workflow/src/client.js（合并 + 收敛）`）。先切后剥会把
-  // 真路径切碎、丢失，进而在删除检测里漏报被删交付物。
-  const pieces = String(area ?? '').replace(/\s*[（(][^（()）]*[)）]/g, ' ').split(AREA_SEPARATORS)
+  const pieces = stripTrailingNote(String(area ?? ''))
+    .split(AREA_SEPARATORS)
     .map(part => part.trim().replace(/^`+|`+$/g, '').trim())
     .filter(Boolean)
   // 并列写法常把同目录下的文件简写成裸文件名（如 `a/b.mjs、c.mjs`）。
@@ -137,7 +151,9 @@ export function deliveredFilesDeletedByTarget(runDir, snapshotHead, targetHead, 
     return { ok: false, reason: 'dev_handoff 声明的 changes 未解析出可核对的交付文件' }
   }
   const deleted = delivered.filter(f => !existsAtRevision(cwd, targetHead, f))
-  return { ok: true, deleted, total: delivered.length }
+  // 解析不出真实文件的声明必须可数：否则「声明了 6 条、实际只核对 3 条」看不出来，
+  // 未闭合/嵌套括号这类残留会被静默丢弃，读者误以为范围已全覆盖。
+  return { ok: true, deleted, total: delivered.length, unresolved: declared.length - delivered.length }
 }
 
 function commitDateOf(runDir, sha) {
@@ -268,7 +284,10 @@ export function verifyEvidenceChain(runDir, { live = null } = {}) {
         } else if (drift.deleted.length > 0) {
           badHead.push(`交付物已被目标分支删除（${drift.deleted.join('、')}）——须新开 attempt 重跑并重新签收；若不补证，如实勾选并移入独立任务跟进`)
         } else {
-          notes.push(`按签收时点快照判定（声明的 ${drift.total} 个交付文件仍在目标分支）`)
+          const unresolvedNote = drift.unresolved > 0
+            ? `，另有 ${drift.unresolved} 条声明未解析出快照文件（未参与核对）`
+            : ''
+          notes.push(`按签收时点快照判定（声明的 ${drift.total} 个交付文件仍在目标分支${unresolvedNote}）`)
         }
       }
     } else if (liveT) {
