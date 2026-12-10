@@ -803,6 +803,87 @@ test('deliveredFilesDeletedByTarget：未解析出的声明条数须可数，不
   assert.deepEqual(r.deleted, [])
 })
 
+test('deliveredFilesDeletedByTarget：unresolved 按声明条目计，不被裸名派生候选虚增（Review R3）', () => {
+  const root = makeGitRepo()
+  const snap = commitFiles(root, {
+    'pkg/locales/zh.json': 'z', 'pkg/locales/en.json': 'e', 'pkg/a.mjs': 'a',
+  }, 'snap')
+  const target = commitFiles(root, { 'pkg/a.mjs': 'a2' }, 'target')
+  const runDir = join(root, '.agent-runs', 'r1')
+  mkdirSync(runDir, { recursive: true })
+  // 5 条声明：3 条能解析到真实文件，2 条不能（描述性文字 + 目录）
+  const r = deliveredFilesDeletedByTarget(runDir, snap, target, {
+    payload: {
+      changes: [
+        { area: 'pkg/a.mjs' },
+        { area: 'pkg/locales/zh.json + en.json' }, // 裸名派生 en.json，但本条目已能被解析
+        { area: '修复（审查 R1）' },                 // 解析不出
+        { area: 'pkg/locales' },                      // 目录，不贡献
+      ],
+    },
+  })
+  assert.equal(r.ok, true)
+  assert.equal(r.declaredEntries, 4)
+  assert.equal(r.unresolved, 2, '只有「描述性文字」与「目录」两条算未解析，裸名派生噪声不得虚增')
+  // 裸名 en.json 补前缀后成为 pkg/locales/en.json，是真实交付文件，应计入
+  assert.equal(r.total, 3, 'a.mjs、zh.json、en.json 三个真实文件计入')
+})
+
+test('④ 签收后：detail 的披露数字必须精确（数字变化要被发现）', () => {
+  const root = makeGitRepo()
+  const base = commitFiles(root, { 'a.mjs': '1' }, 'base')
+  const head = commitFiles(root, { 'a.mjs': '2', 'b.mjs': '1' }, 'dev')
+  const target = commitFiles(root, { 'c.mjs': '1' }, 'target')
+  const runDir = join(root, '.agent-runs', 'r1')
+  mkdirSync(runDir, { recursive: true })
+  const run = {
+    run_id: 'r1', issue_or_task_identity: '#1', workspace_id: 'w', repository: 'r',
+    base_ref: 'main', base_commit: base, work_branch: 'dev-r1', current_head: head,
+    stage: 'human_acceptance', attempt: 1,
+  }
+  const env = (t, stage, payload) => ({ record_type: t, record_version: 'v0.1.8', created_at: '2026-08-31T00:00:00Z', produced_by: 'x', run: { ...run, stage }, payload })
+  const records = {
+    'requirements_baseline.json': env('requirements_baseline', 'requirements', {
+      goal: 'g', scope: { include: [], exclude: [] }, acceptance: ['A'], gaps: [], status: 'confirmed',
+      outcome: 'baseline_ready', baseline_revision: 'v1', human_confirmation: { confirmed_by: 'h', confirmed_at: '2026-08-31T00:00:00Z' },
+    }),
+    'design_package.json': env('design_package', 'design', { summary: 's', outcome: 'package_ready', decision_required: false }),
+    'dev_handoff.json': env('dev_handoff', 'dev', {
+      summary: 's', outcome: 'handoff_ready',
+      // 3 条声明：2 条有效、1 条是描述性文字
+      changes: [{ area: 'a.mjs' }, { area: 'b.mjs' }, { area: '修复（审查 R1）' }],
+      self_check: [{ check: 'c', result: 'pass' }],
+    }),
+    'review_proof.a1.json': env('review_proof', 'review', { verdict: 'approve', findings: [], verified_branch: 'dev-r1', verified_head: head, independent_session: true }),
+    'test_proof.a1.json': env('test_proof', 'test', {
+      verdict: 'pass', acceptance_mapping: [{ acceptance_item: 'A', result: 'pass' }],
+      findings: [], verified_branch: 'dev-r1', verified_head: head, independent_session: true,
+    }),
+  }
+  records['acceptance_package.a1.json'] = env('acceptance_package', 'human_acceptance', {
+    status: 'decided', decision: 'accept', decided_by: 'human', decided_at: '2026-09-01T00:00:00Z',
+    verified_branch: 'dev-r1', verified_head: head,
+    assembled: {
+      requirements_baseline_ref: 'requirements_baseline.json',
+      design_package_ref: 'design_package.json',
+      dev_handoff_ref: 'dev_handoff.json',
+      review_proof_ref: 'review_proof.a1.json',
+      test_proof_ref: 'test_proof.a1.json',
+      integration_checkpoint: { target_ref: 'main', target_head_at_check: base, target_advanced: true, proofs_state: 'rerun_completed' },
+    },
+  })
+  writeFileSync(join(runDir, 'run.json'), JSON.stringify(run, null, 2))
+  writeFileSync(join(runDir, 'index.json'), JSON.stringify({ acceptance_package: 'acceptance_package.a1.json' }, null, 2))
+  for (const [f, rec] of Object.entries(records)) writeFileSync(join(runDir, f), JSON.stringify(rec, null, 2))
+
+  const r = verifyEvidenceChain(runDir, { live: { head, branch: 'dev-r1', targetHead: target } })
+  const c4 = r.checks.find(c => c.id === '④')
+  assert.equal(c4.ok, true, c4.detail)
+  // 精确断言：2 个交付文件 + 1 条未解析（共 3 条）——数字被改就会失败
+  assert.match(c4.detail, /声明的 2 个交付文件仍在目标分支/)
+  assert.match(c4.detail, /另有 1 条声明未解析出快照文件（共 3 条，未参与核对）/)
+})
+
 test('④ 签收后：detail 披露未解析出的声明条数（防读者误以为全覆盖）', () => {
   const r = verifyEvidenceChain(makeRunDir(rs => {
     const p = rs['acceptance_package.a1.json'].payload

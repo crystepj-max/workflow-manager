@@ -151,9 +151,13 @@ export function deliveredFilesDeletedByTarget(runDir, snapshotHead, targetHead, 
     return { ok: false, reason: 'dev_handoff 声明的 changes 未解析出可核对的交付文件' }
   }
   const deleted = delivered.filter(f => !existsAtRevision(cwd, targetHead, f))
-  // 解析不出真实文件的声明必须可数：否则「声明了 6 条、实际只核对 3 条」看不出来，
-  // 未闭合/嵌套括号这类残留会被静默丢弃，读者误以为范围已全覆盖。
-  return { ok: true, deleted, total: delivered.length, unresolved: declared.length - delivered.length }
+  // 解析不出真实文件的**声明条目**必须可数：否则「声明了 6 条、实际只核对 3 条」看不出来。
+  // 计的是 changes 条目而非候选路径——裸名前缀补全会产生派生候选（`zh.json + en.json` 会多出
+  // 裸名 `en.json`），按候选计会把噪声算成「未解析的声明」，数字既会虚高也会与文案单位不符。
+  const resolvedPerEntry = (c) => parseAreaPaths(c?.area)
+    .some(f => existsAtRevision(cwd, snapshotHead, f) && !isTreeAtRevision(cwd, snapshotHead, f))
+  const unresolvedEntries = changes.filter(c => !resolvedPerEntry(c)).length
+  return { ok: true, deleted, total: delivered.length, unresolved: unresolvedEntries, declaredEntries: changes.length }
 }
 
 function commitDateOf(runDir, sha) {
@@ -285,7 +289,7 @@ export function verifyEvidenceChain(runDir, { live = null } = {}) {
           badHead.push(`交付物已被目标分支删除（${drift.deleted.join('、')}）——须新开 attempt 重跑并重新签收；若不补证，如实勾选并移入独立任务跟进`)
         } else {
           const unresolvedNote = drift.unresolved > 0
-            ? `，另有 ${drift.unresolved} 条声明未解析出快照文件（未参与核对）`
+            ? `，另有 ${drift.unresolved} 条声明未解析出快照文件（共 ${drift.declaredEntries} 条，未参与核对）`
             : ''
           notes.push(`按签收时点快照判定（声明的 ${drift.total} 个交付文件仍在目标分支${unresolvedNote}）`)
         }
