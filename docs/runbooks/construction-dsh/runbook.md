@@ -110,6 +110,8 @@ node scripts/cwf-evidence-verify.mjs .agent-runs/<run_id>
 
 **裁决前重跑** `cwf-checkpoint.mjs` + `cwf-evidence-verify.mjs`（§7.3 要求 Proof 绑定当前 HEAD，target 前进则重跑受影响的 Proof）。回填 `status=decided` + `decision` + `decided_by/at` + `verified_branch/head`。
 
+**签收后复核口径（WFM-80）**：签收完成后再复核同一份证据链，第 ④ 项按**签收时点快照**判定，主干后续正常前进不再使已签证据失效；只有当本任务声明交付范围（`dev_handoff.changes[].area`）中的文件已被 target **删除**时才判需新开 attempt 重跑重签。判定不可得时输出「未评估」，不当通过。
+
 三态语义与流转以 `single-task-delivery-m2.md` §6 为准：`accept` 收口 / `reject` 人工回退（不耗额度，**基线不变**）/ `conditional_pass` 必须 `feedback` 写优化意见后收口，意见进遗留与下一轮定义输入，**不改基线**。**禁止**用历史 `user_accepted` 表达有条件通过。
 
 ---

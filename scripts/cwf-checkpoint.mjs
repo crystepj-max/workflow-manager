@@ -6,6 +6,10 @@
 // target 未前进 → proofs_state=still_valid（exit 0）
 // target 已前进且未声明重跑 → 输出 needs_rerun 提示并 exit 1（按契约 §7.3 先重跑 Proof）
 // target 已前进且已声明重跑 → proofs_state=rerun_completed（exit 0）
+//
+// 判定时点（WFM-80）：本脚本只负责**产生**checkpoint，不负责裁决签收后是否仍有效。
+// 「签收后按签收时点快照判定」由 cwf-evidence-verify 第 ④ 项执行——已签收的验收包
+// 不与实时 target 比对，仅当声明交付范围被 target 删除时才要求新开 attempt。行为未变。
 
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'

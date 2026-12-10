@@ -54,6 +54,62 @@ function liveTarget(runDir, run) {
   }
 }
 
+const isRevisionLike = (sha) => typeof sha === 'string' && /^[0-9a-fA-F]{4,40}$/.test(sha)
+
+function existsAtRevision(cwd, revision, file) {
+  try {
+    execFileSync('git', ['cat-file', '-e', `${revision}:${file}`], { cwd, stdio: 'ignore' })
+    return true
+  } catch {
+    return false
+  }
+}
+
+// 交付范围的分隔符：dev_handoff.changes[].area 常写成「a.mjs、b.mjs」「x.json + y.json」这类并列形态
+const AREA_SEPARATORS = /[、,，;；+＋]|\sand\s/
+
+// 从 area 文本解析候选路径：拆分隔符，去掉行内说明（全角/半角括号尾巴）与反引号
+export function parseAreaPaths(area) {
+  return String(area ?? '')
+    .split(AREA_SEPARATORS)
+    .map(part => part.trim().replace(/^`+|`+$/g, '').trim())
+    .map(part => part.replace(/\s*[（(][^（()）]*[)）]\s*$/, '').trim())
+    .filter(Boolean)
+}
+
+// WFM-80 实质变化判据：本任务**声明的**交付文件在当前 target 上是否已被删除。
+// 交付范围取自 dev_handoff.payload.changes[].area 声明，不用 git diff 推导——
+// diff 只回答「这条分支碰过哪些文件」，「谁碰过算谁交付」会把历史提交顺手扫到的无关文件
+// 当成交付物（实测会误伤 cwf-74-r1 / loc-023-r1）。声明里解析出、且在签收快照上真实存在的
+// 路径才算交付物；只有「被删除」算实质变化，内容漂移不算（本仓主干持续演进，那属常态）。
+export function deliveredFilesDeletedByTarget(runDir, snapshotHead, targetHead, devHandoff) {
+  if (!isRevisionLike(snapshotHead)) return { ok: false, reason: '签收快照 verified_head 不可用' }
+  if (!isRevisionLike(targetHead)) return { ok: false, reason: '当前 target 不可得' }
+  const changes = devHandoff?.payload?.changes
+  if (!Array.isArray(changes) || changes.length === 0) {
+    return { ok: false, reason: 'dev_handoff 未声明 changes（无法确定交付范围）' }
+  }
+  const cwd = join(runDir, '..', '..')
+  // 先确认两个 revision 在本仓可达：否则每个路径都会判「不存在」，
+  // 把「快照/目标不可达」误报成「交付范围解析不出文件」，误导排障方向。
+  const revExists = (rev) => {
+    try {
+      execFileSync('git', ['cat-file', '-e', `${rev}^{commit}`], { cwd, stdio: 'ignore' })
+      return true
+    } catch { return false }
+  }
+  if (!revExists(snapshotHead)) return { ok: false, reason: '签收快照在本仓不可达（无法比对交付物）' }
+  if (!revExists(targetHead)) return { ok: false, reason: '当前 target 在本仓不可达（无法比对交付物）' }
+  const declared = [...new Set(changes.flatMap(c => parseAreaPaths(c?.area)))]
+  // 声明文本里含描述性片段（如「修复（审查 R1）」）：只保留签收快照上真实存在的路径
+  const delivered = declared.filter(f => existsAtRevision(cwd, snapshotHead, f))
+  if (delivered.length === 0) {
+    return { ok: false, reason: 'dev_handoff 声明的 changes 未解析出可核对的交付文件' }
+  }
+  const deleted = delivered.filter(f => !existsAtRevision(cwd, targetHead, f))
+  return { ok: true, deleted, total: delivered.length }
+}
+
 function commitDateOf(runDir, sha) {
   // 取 git 自证的 author 日期（rebase/amend 只改 committer，author 更抗改写）。
   // 非十六进制直接拒查：避免把记录里的字符串当 revision 表达式传给 git。取不到返回 NaN，由 ⑩ 显式报「未评估」
@@ -132,20 +188,27 @@ export function verifyEvidenceChain(runDir, { live = null } = {}) {
     && [...workspaces][0] === run.workspace_id
   check('③', '同 Run/workspace lineage', okLineage, okLineage ? 'ok' : `run_id=${[...runIds]} ws=${[...workspaces]} br=${[...branches]}`)
 
-  // ④ Proof HEAD/branch 与实况一致（§7.3）：不信任 run.json 缓存
+  // ④ Proof 绑定与 Integration Checkpoint（§7.3）。WFM-80：按**签收时点**分流判定——
+  // 签收后已签证据就是裁决对象，主干后续正常前进不得使一份已完成签收凭空失效（契约 §3.6）。
   const liveNow = live || liveState(runDir, run)
-  const refHead = liveNow ? liveNow.head : run.current_head
-  const refBranch = liveNow ? liveNow.branch : run.work_branch
+  const signedOff = ap.payload?.status === 'decided'
+  // 签收后比签收快照；签收前比实况 HEAD（签收前不放松）
+  const refHead = signedOff ? ap.payload?.verified_head : (liveNow ? liveNow.head : run.current_head)
+  const refBranch = signedOff ? ap.payload?.verified_branch : (liveNow ? liveNow.branch : run.work_branch)
+  const notes = []
   const badHead = []
   for (const [rt, r] of [['review_proof', review], ['test_proof', test]]) {
     if (r && (r.payload?.verified_head !== refHead || r.payload?.verified_branch !== refBranch)) {
-      badHead.push(`${rt}(head=${r.payload?.verified_head} ≠ 实况 ${refHead})`)
+      badHead.push(signedOff
+        ? `${rt}(head=${r.payload?.verified_head} ≠ 签收快照 ${refHead})——记录与人工签署的版本不一致`
+        : `${rt}(head=${r.payload?.verified_head} ≠ 实况 ${refHead})`)
     }
   }
-  if (liveNow && run.current_head !== liveNow.head) {
+  // 签收后工作分支可继续推进，不构成证据失效；签收前仍须与实况一致
+  if (!signedOff && liveNow && run.current_head !== liveNow.head) {
     badHead.push(`run.json current_head(${run.current_head}) 落后于实况——先 reverify`)
   }
-  // 同项附带 Integration Checkpoint 条件不变量与实况复核（§7.3）：引擎不经 schema，此处直验
+  // Integration Checkpoint 条件不变量恒验；实况复核按签收时点分流
   const ckpt = refs.integration_checkpoint
   if (!ckpt || typeof ckpt !== 'object') {
     badHead.push('integration_checkpoint 缺失')
@@ -153,17 +216,38 @@ export function verifyEvidenceChain(runDir, { live = null } = {}) {
     if (ckpt.target_advanced === true && ckpt.proofs_state !== 'rerun_completed') {
       badHead.push('checkpoint target 已前进但 proofs_state≠rerun_completed（受影响 Proof 未重跑）')
     }
-    // checkpoint 实况复核：自记录后 target 再前进 / 声称未前进但实况已前进 → 拒绝
     const liveT = live && 'targetHead' in live ? live.targetHead : liveTarget(runDir, run)
-    if (liveT) {
+    if (signedOff) {
+      // 签收后：不再要求 checkpoint 与实时 target 相等（那是死锁来源），
+      // 改判「交付物是否已被后续 target 删除」——实质变化才要求新 attempt 重签。
+      if (!liveT) {
+        notes.push('未评估实质变化：当前 target 不可得（签收结论按签收时点快照成立）')
+      } else {
+        const drift = deliveredFilesDeletedByTarget(runDir, ap.payload?.verified_head, liveT, dev)
+        if (!drift.ok) {
+          notes.push(`未评估实质变化：${drift.reason}（签收结论按签收时点快照成立）`)
+        } else if (drift.deleted.length > 0) {
+          badHead.push(`交付物已被目标分支删除（${drift.deleted.join('、')}）——须新开 attempt 重跑并重新签收；若不补证，如实勾选并移入独立任务跟进`)
+        } else {
+          notes.push(`按签收时点快照判定（声明的 ${drift.total} 个交付文件仍在目标分支）`)
+        }
+      }
+    } else if (liveT) {
       if (ckpt.target_head_at_check !== liveT) {
         badHead.push(`checkpoint 过期：target 自记录（${ckpt.target_head_at_check}）后又前进（现 ${liveT}）——重新执行 checkpoint`)
       } else if (ckpt.target_advanced === false && liveT !== run.base_commit) {
         badHead.push('checkpoint 称未前进但实况 target 已前进')
       }
+    } else {
+      // 时点判定不可得时不得静默当通过（WFM-80）：沿用 ⑬ 项「未评估」先例，只报出不阻断
+      notes.push(`未评估：实况 target 不可得（base_ref=${run.base_ref}）——本次未做实时比对`)
     }
   }
-  check('④', 'Proof 绑定实况 HEAD/branch 且 checkpoint 条件不变量成立', badHead.length === 0, badHead.join('; ') || 'ok')
+  const detail4 = [...badHead, ...notes].filter(Boolean).join('; ')
+  check('④', signedOff
+    ? 'Proof 绑定签收快照且 checkpoint 不变量成立（签收后按快照判定）'
+    : 'Proof 绑定实况 HEAD/branch 且 checkpoint 条件不变量成立',
+  badHead.length === 0, detail4 || 'ok')
 
   // ⑤ baseline confirmed 且无残留 gaps（已声明缺失 ⇒ N/A）
   {
