@@ -3,7 +3,7 @@
 | 元数据 | 值 |
 |---|---|
 | 任务标识 | `WFM-80`（Multica Task UUID `01a0e618-6eae-78b9-8b98-c1fcafbf2b82`） |
-| 需求基线版本 | **V2** |
+| 需求基线版本 | V2 |
 | 需求来源 | GitHub [crystepj-max/workflow-manager#258](https://github.com/crystepj-max/workflow-manager/issues/258)；方案裁定见 Multica WFM-80 评论（2026-12-10） |
 | 分类 | bug |
 | 体量 | S |
