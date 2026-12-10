@@ -191,4 +191,4 @@ detail 是否让人看出「绿是因为快照自洽，不是因为主干没动�
 
 | UAT 项 | 执行者 | 执行时间 | 命令 | 实际结果 | 结论 |
 |---|---|---|---|---|---|
-| UAT-07 合并后主干复核（重跑 UAT-01~03 命令） | 执行体（AI） | 待收口后 | `node scripts/cwf-evidence-verify.mjs <runDir>`（新 head） | 待填 | 待填 |
+| UAT-07 合并后主干复核（重跑 UAT-01~03 命令） | 执行体（AI） | 合并完成后立即执行 | `node scripts/cwf-evidence-verify.mjs .agent-runs/wfm-80-r1` 及 UAT-01~03 所列 Run | 尚未执行：代码尚未合并入 main，合并后状态不存在，禁止以合并前结果代填 | 环境不具备（待合并触发）；合并后必须回填真实结果，不得静默跳过 |
