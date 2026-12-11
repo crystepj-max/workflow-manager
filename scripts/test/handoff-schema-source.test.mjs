@@ -8,7 +8,7 @@
 //   - 全部来源不可用 fail closed
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawnSync, execFileSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, cpSync, rmSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -16,7 +16,8 @@ import { fileURLToPath } from 'node:url'
 import { createHash } from 'node:crypto'
 
 import {
-  resolveSchemaForRun, provisionRunSchemaCopy, runSchemaCopyPath, SOURCE,
+  resolveSchemaForRun, provisionRunSchemaCopy, runSchemaCopyPath,
+  runSchemaProvenancePath, locatePluginSchema, SOURCE,
 } from '../handoff-schema-source.mjs'
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
@@ -72,8 +73,11 @@ test('副本冻结：仓库真源改动后，已建副本不变（不中途换�
   assert.equal(sha256Of(runSchemaCopyPath(runDir)), provision.sha256)
 
   const resolution = resolveSchemaForRun(runDir, { repoRoot: root })
-  assert.equal(resolution.source, SOURCE.RUN_COPY)
+  // 来源如实报「当初从哪级建立的」，而不是笼统的 run_copy；
+  // 关键是 frozen=true：校验走的是冻结副本，不再与真源比对。
+  assert.equal(resolution.source, SOURCE.REPO_SOURCE)
   assert.equal(resolution.frozen, true)
+  assert.equal(resolution.path, runSchemaCopyPath(runDir), '使用的必须是 run 私有副本')
 })
 
 test('并发隔离：Run B 初始化不改变 Run A 的副本与溯源', () => {
@@ -194,11 +198,30 @@ test('非冻结来源被标记：历史 Run 无私有副本时 frozen=false', ()
 
 // ── 端到端：真实 cwf-record check 的输出标注 ──────────────────────────────
 
-function runRecord(args, cwd) {
+function runRecord(args, { cwd, env } = {}) {
   const script = join(repo, 'scripts/cwf-record.mjs')
   // 成功路径的提示走 stderr，必须一并收集——只取 stdout 会漏掉「非冻结校验」标注
-  const r = spawnSync('node', [script, ...args], { encoding: 'utf-8', cwd })
+  const r = spawnSync('node', [script, ...args], { encoding: 'utf-8', cwd: cwd || repo, env: env || process.env })
   return { code: r.status ?? 1, out: `${r.stdout || ''}${r.stderr || ''}` }
+}
+
+/**
+ * 构造一个「插件资产确实不可得」的隔离环境。
+ *
+ * 子进程默认继承真实 DSH 配置，本机装了插件时它仍能走成功分支——那样断言就随
+ * 机器而变（审查建议项）。这里把插件搜索根全部指向空目录，并用 CWF_PLUGIN_SCHEMA
+ * 之外的方式保证 fail closed 路径确定可达。
+ */
+function isolatedNoPluginEnv() {
+  const emptyHome = mkdtempSync(join(tmpdir(), 'no-plugin-home-'))
+  return {
+    ...process.env,
+    DSH_HOME: emptyHome,
+    HOME: emptyHome,
+    USERPROFILE: emptyHome,
+    // 显式指向不存在的资产：确保即便本机有插件也不会被选中
+    CWF_PLUGIN_SCHEMA: join(emptyHome, 'definitely-not-here', 'handoff.schema.json'),
+  }
 }
 
 test('check：历史 Run 无私有副本时输出「非冻结校验」标注', () => {
@@ -233,19 +256,137 @@ test('check：真源缺失且无副本时 fail closed（不静默放行）', () 
   writeFileSync(join(runDir, 'run.json'), JSON.stringify({ run_id: 'wfm-79-x', work_branch: 'dev-wfm-79-x' }))
   const recordFile = join(repo, 'docs/design/construction-workflow/examples/01-requirements-baseline.json')
 
-  // 用不存在的 DSH_HOME 与空 HOME 隔离本机已装插件的影响
-  const r = runRecord(['check', runDir, recordFile], root)
+  // 隔离插件搜索根，使「资产不可得」成为确定前提，而不是取决于本机是否装了插件
+  const r = runRecord(['check', runDir, recordFile], { cwd: root, env: isolatedNoPluginEnv() })
 
-  // 本机若装了插件，插件资产可用则属于合法回落；此时至少必须能从输出看到来源。
-  // 关键契约：要么成功并声明来源，要么 fail closed——不得无提示通过。
-  if (r.code !== 0) {
-    assert.match(r.out, /无法定位 handoff schema 真源|fail closed|不可用/)
-  } else {
-    assert.match(r.out, /非冻结校验/)
-  }
+  assert.equal(r.code, 1, `必须拒绝而不是静默通过：${r.out}`)
+  assert.match(r.out, /无法定位 handoff schema 真源/, '诊断须指明真源不可用')
+  assert.match(r.out, /插件已正确安装/, '诊断须给出可操作的排查方向')
+  assert.doesNotMatch(r.out, /valid/, '不得输出 valid 结论')
 })
 
 function sha256Of(file) {
   // 与模块内实现同源：这里只用于测试断言
   return createHash('sha256').update(readFileSync(file)).digest('hex')
 }
+
+// ── 审查阻断项 1：版本必须与「实际选中的资产」同源 ─────────────────────────
+
+/** 造一个只含指定 profile 的插件安装根；profile 名可控以便固定扫描顺序。 */
+function makePluginHome(entries) {
+  const home = mkdtempSync(join(tmpdir(), 'plugin-home-'))
+  const schema = readFileSync(schemaSrc)
+  for (const { profile, version, withSchema } of entries) {
+    const pkg = join(home, 'profiles', profile, 'node_modules', 'dsh-visual-workflow')
+    mkdirSync(join(pkg, 'dist'), { recursive: true })
+    writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: 'dsh-visual-workflow', version }))
+    if (withSchema) writeFileSync(join(pkg, 'dist', 'handoff.schema.json'), schema)
+  }
+  return home
+}
+
+test('阻断项1：资产与版本同源——旧包无资产时不把版本归给别的包', () => {
+  // 旧包 0.1.0 无 schema 且目录序在前；新包 0.2.0 才提供资产
+  const home = makePluginHome([
+    { profile: 'aaa-old', version: '0.1.0', withSchema: false },
+    { profile: 'zzz-new', version: '0.2.0', withSchema: true },
+  ])
+  const runDir = makeRunDir(mkdtempSync(join(tmpdir(), 'repo-')))
+
+  const provision = provisionRunSchemaCopy(runDir, {
+    repoRoot: join(tmpdir(), 'no-such-repo'),
+    pluginLocator: () => locatePluginSchema({ repoRoot: join(tmpdir(), 'no-such-repo'), env: { DSH_HOME: home } }),
+    now: () => new Date('2026-12-11T00:00:00Z'),
+  })
+
+  assert.equal(provision.source, SOURCE.PLUGIN_ASSET)
+  assert.equal(provision.plugin_version, '0.2.0', '版本必须来自实际提供资产的包，而不是第一个有版本的包')
+})
+
+test('阻断项1：locatePluginSchema 的版本与所选资产路径属同一包', () => {
+  const home = makePluginHome([
+    { profile: 'aaa-old', version: '9.9.9', withSchema: false },
+    { profile: 'zzz-new', version: '0.2.0', withSchema: true },
+  ])
+  const found = locatePluginSchema({ repoRoot: join(tmpdir(), 'no-such-repo'), env: { DSH_HOME: home } })
+  assert.ok(found, '应找到资产')
+  assert.match(found.path, /zzz-new/, '资产应来自提供 schema 的那个 profile')
+  assert.equal(found.plugin_version, '0.2.0', '版本应来自同一包，而不是 aaa-old 的 9.9.9')
+})
+
+// ── 审查阻断项 2：孤立副本不得丢失/失真溯源 ────────────────────────────────
+
+test('阻断项2：副本与溯源同步落盘，重试时如实复用当时来源', () => {
+  const root = makeRepo()
+  const runDir = makeRunDir(root)
+
+  const first = provisionRunSchemaCopy(runDir, { repoRoot: root, now: () => new Date('2026-12-11T00:00:00Z') })
+  assert.equal(first.created, true)
+  assert.equal(first.frozen_at, '2026-12-11T00:00:00.000Z')
+
+  // 期间规范升级，再走一次（幂等复用）：来源与时间必须保持首次记录，不重算
+  const repoPath = join(root, 'docs/design/construction-workflow/handoff.schema.json')
+  writeFileSync(repoPath, JSON.stringify({ upgraded: true }))
+  const second = provisionRunSchemaCopy(runDir, { repoRoot: root })
+
+  assert.equal(second.created, false)
+  assert.equal(second.source, SOURCE.REPO_SOURCE, '复用时来源不得退化成 run_copy')
+  assert.equal(second.plugin_version, first.plugin_version)
+  assert.equal(second.frozen_at, first.frozen_at, '冻结时间不得被重试清空')
+  assert.equal(second.sha256, first.sha256, '副本字节保持不变')
+})
+
+test('阻断项2：孤立副本（有副本无溯源）报可恢复错误，不静默产出失真记录', () => {
+  const root = makeRepo()
+  const runDir = makeRunDir(root)
+  provisionRunSchemaCopy(runDir, { repoRoot: root })
+  // 模拟「写完副本、写溯源前中断」：删除旁车溯源
+  rmSync(runSchemaProvenancePath(runDir))
+
+  assert.throws(
+    () => provisionRunSchemaCopy(runDir, { repoRoot: root }),
+    (e) => /孤立的 schema 副本/.test(e.message)
+      && /adopt-orphan-schema/.test(e.message)
+      && /重新执行 cwf-run-init/.test(e.message),
+    '须给出可恢复路径而非静默接受',
+  )
+})
+
+test('阻断项2：显式领养保留副本字节并如实标出真源层级', () => {
+  const root = makeRepo()
+  const runDir = makeRunDir(root)
+  const first = provisionRunSchemaCopy(runDir, { repoRoot: root })
+  rmSync(runSchemaProvenancePath(runDir))
+
+  const adopted = provisionRunSchemaCopy(runDir, { repoRoot: root, adoptOrphan: true })
+
+  assert.equal(adopted.created, false)
+  assert.equal(adopted.sha256, first.sha256, '副本字节沿用中断前内容，不得被改写')
+  assert.equal(adopted.source, SOURCE.REPO_SOURCE, '领养记录须标出重建时依据的真源层级')
+  assert.equal(adopted.warnings.length, 1)
+  assert.match(adopted.warnings[0], /领养/)
+})
+
+test('阻断项2：run-init 遇孤立副本时以非零退出并指名恢复参数', () => {
+  const root = makeRepo()
+  // 造 git 仓库供 run-init 走完前置步骤
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: root })
+  execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: root })
+  execFileSync('git', ['remote', 'add', 'origin', 'https://example.com/org/proj.git'], { cwd: root })
+
+  const runId = 'wfm-79-orphan'
+  const runDir = join(root, '.agent-runs', runId)
+  mkdirSync(runDir, { recursive: true })
+  cpSync(schemaSrc, join(runDir, 'handoff.schema.json')) // 只有副本，没有溯源
+
+  const r = spawnSync('node', [join(repo, 'scripts/cwf-run-init.mjs'), 'T-1', runId, '--local-base'], {
+    cwd: root, encoding: 'utf-8',
+  })
+  const out = `${r.stdout || ''}${r.stderr || ''}`
+
+  assert.notEqual(r.status, 0, '孤立副本必须阻断初始化')
+  assert.match(out, /孤立的 schema 副本/)
+  assert.match(out, /--adopt-orphan-schema/)
+  // 不得留下半成品：run.json 不应被写入
+  assert.equal(existsSync(join(runDir, 'run.json')), false)
+})

@@ -146,17 +146,19 @@ function git(args, cwd) {
 function parseArgs(argv) {
   const [issue, runId, ...rest] = argv
   if (!issue || !runId) {
-    console.error('用法: node scripts/cwf-run-init.mjs <issue_id|任务标识> <run_id> [--base <ref>] [--budget <n>] [--local-base] [--no-claim]')
+    console.error('用法: node scripts/cwf-run-init.mjs <issue_id|任务标识> <run_id> [--base <ref>] [--budget <n>] [--local-base] [--no-claim] [--adopt-orphan-schema]')
     process.exit(2)
   }
   assertRunIdSafe(runId)
-  const opts = { base: 'main', budget: DEFAULT_BUDGET, localBase: false, claim: true }
+  const opts = { base: 'main', budget: DEFAULT_BUDGET, localBase: false, claim: true, adoptOrphanSchema: false }
   for (let i = 0; i < rest.length; i++) {
     try {
       if (rest[i] === '--base') opts.base = rest[++i]
       else if (rest[i] === '--budget') opts.budget = parseBudget(rest[++i])
       else if (rest[i] === '--local-base' || rest[i] === '--no-fetch') opts.localBase = true
       else if (rest[i] === '--no-claim') opts.claim = false
+      // 显式领养「有副本、无溯源」的孤立副本（上一次初始化中途中断的恢复通道）
+      else if (rest[i] === '--adopt-orphan-schema') opts.adoptOrphanSchema = true
       else {
         console.error(`未知参数: ${rest[i]}`)
         process.exit(2)
@@ -170,7 +172,7 @@ function parseArgs(argv) {
 }
 
 function main() {
-  const { issue, runId, base, budget, localBase, claim: claimEnabled } = parseArgs(process.argv.slice(2))
+  const { issue, runId, base, budget, localBase, claim: claimEnabled, adoptOrphanSchema } = parseArgs(process.argv.slice(2))
   // 路径一律由**主检出**派生（§1.6 锚定机制）：在任意工作树内执行结果都一致，
   // 且工作树建在仓库之外，嵌套在结构上不可能发生。
   const main = mainCheckout(process.cwd())
@@ -246,7 +248,14 @@ function main() {
   // 不留下「分支/工作树已建、run.json 却没写成」的半成品现场（WFM-79）。
   // 产物锚定主检出（§1.6）：工作树只用于干活，不作为产物落点。
   mkdirSync(runDir, { recursive: true })
-  const schemaProvision = provisionRunSchemaCopy(runDir, { repoRoot: main })
+  let schemaProvision
+  try {
+    schemaProvision = provisionRunSchemaCopy(runDir, { repoRoot: main, adoptOrphan: adoptOrphanSchema })
+  } catch (e) {
+    // 孤立副本等可恢复问题：给出原因与恢复路径，不静默产出溯源失真的 run
+    console.error(e.message)
+    process.exit(1)
+  }
   for (const warning of schemaProvision.warnings) console.error(`[warn] ${warning}`)
 
   git(['branch', branch, baseRef], main)
