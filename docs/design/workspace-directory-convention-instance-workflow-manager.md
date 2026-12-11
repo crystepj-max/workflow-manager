@@ -25,7 +25,7 @@ purposes: 把通用模板填入本项目实际取值；并登记存量任务与�
 | **工作区根（目标）** | `/Users/chris/workspace/workflow-manager-worktrees/` |
 | `<主检出>/.task-runs/` | `/Users/chris/workspace/workflow-manager/.task-runs/` |
 | `<归档根>` | `docs/tasks/archive/<TASK_ID>/` |
-| `<任务标识体系>` | 双轨道：本地 `LOC-<序号>`；GitHub `CWF-<issue 号>` |
+| `<任务标识体系>` | 多轨道：Multica `WFM-<序号>`（当前主用）；CNB 远端发号 `FEAT-`/`FIX-`/`CHORE-`；历史兼容 `LOC-`/`CWF-` |
 | 证据明细保留期 | 7 天 |
 | 过程产物目录（现行，待退役） | `.agent-runs/`（运行产物）、`.scratch/`（脚手架） |
 | 校验命令 | `npm run validate`（另有 `npm run generate`、`npm test`、`npm run release:verify`） |
@@ -38,7 +38,7 @@ purposes: 把通用模板填入本项目实际取值；并登记存量任务与�
 | `RUN_ID` | `<TASK_ID 小写>-r<n>` | `wfm-1330-r1`、`fix-72-r1`、`loc-018-r1` |
 | 分支 | `dev-<task-id 小写>-r<n>` | `dev-wfm-120-r1`、`dev-loc-018-r1` |
 | 工作区目录 | = 分支名 | `dev-loc-018-r1` |
-| 过程产物目录 | `.task-runs/<TASK_ID>/<RUN_ID>/` | `.task-runs/LOC-018/LOC-018-r1/` |
+| 过程产物目录 | `.task-runs/<TASK_ID>/<RUN_ID>/` | `.task-runs/LOC-018/loc-018-r1/` |
 
 > `WFM` 前缀对应 Multica Task 标识（仓库 `AGENTS.md` 以 `WFM-120` 作为交付 Task 的可路由 key 示例）。机器校验实现见 `scripts/workspace-convention-core.cjs` 的 `TASK_ID_RE` / `RUN_ID_RE`。
 
@@ -301,8 +301,8 @@ purposes: 把通用模板填入本项目实际取值；并登记存量任务与�
 
 | 位置 | 现名 | 修正为 |
 |---|---|---|
-| `.agent-runs/` | `cwf-74-01`、`cwf-80-01`、`cwf-163-01`、`cwf-185-01`、`cwf-79-01` | `.task-runs/CWF-<n>/CWF-<n>-r1/` |
-| `.agent-runs/` | `loc-008-r1`、`loc-009-r1`、`loc-010-r1` | `.task-runs/LOC-00<n>/LOC-00<n>-r1/` |
+| `.agent-runs/` | `cwf-74-01`、`cwf-80-01`、`cwf-163-01`、`cwf-185-01`、`cwf-79-01` | `.task-runs/CWF-<n>/cwf-<n>-r1/` |
+| `.agent-runs/` | `loc-008-r1`、`loc-009-r1`、`loc-010-r1` | `.task-runs/LOC-00<n>/loc-00<n>-r1/` |
 | `.agent-runs/` | `uat-budget-01`、`uat-budget-02`、`uat-80-03/04/05`、`uat-lr-04` | 无任务归属 → 归入对应任务，或标记为运行时非任务产物 |
 | `.agent-runs/` | `task`、`env-store` | **删除**（非运行标识） |
 | `.agent-runs/` | `schema` | 迁至 `docs/design/` |
