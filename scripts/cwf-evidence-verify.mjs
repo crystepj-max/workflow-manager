@@ -6,7 +6,7 @@
 
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, posix } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const STAGE_MAP = {
@@ -113,7 +113,9 @@ export function parseAreaPaths(area) {
       continue
     }
     if (!lastDir) { out.push(piece); continue }
-    out.push(join(lastDir, piece), piece)
+    // Git 对象树路径恒用正斜杠；Windows 上 path.join 会产生反斜杠，git cat-file 找不到，
+    // 导致同目录简写的第二个文件在删除检测里被漏报（PR #399 审查 B-1）。
+    out.push(posix.join(lastDir, piece), piece)
   }
   return out
 }
@@ -150,7 +152,9 @@ export function deliveredFilesDeletedByTarget(runDir, snapshotHead, targetHead, 
   if (delivered.length === 0) {
     return { ok: false, reason: 'dev_handoff 声明的 changes 未解析出可核对的交付文件' }
   }
-  const deleted = delivered.filter(f => !existsAtRevision(cwd, targetHead, f))
+  // 原交付文件被同名目录替换时，git cat-file -e 对目录也返回成功，若只看「存在」会漏报删除
+  // （PR #399 审查 B-2）。target 侧同样排除 tree，才算真正的文件删除。
+  const deleted = delivered.filter(f => !existsAtRevision(cwd, targetHead, f) || isTreeAtRevision(cwd, targetHead, f))
   // 解析不出真实文件的**声明条目**必须可数：否则「声明了 6 条、实际只核对 3 条」看不出来。
   // 计的是 changes 条目而非候选路径——裸名前缀补全会产生派生候选（`zh.json + en.json` 会多出
   // 裸名 `en.json`），按候选计会把噪声算成「未解析的声明」，数字既会虚高也会与文案单位不符。

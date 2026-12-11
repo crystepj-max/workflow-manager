@@ -1,8 +1,8 @@
 // cwf-evidence-verify.mjs 测试：§8.3 九项校验，合成证据链正例 + 九项各一负例
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs'
+import { join, win32 } from 'node:path'
 import { tmpdir } from 'node:os'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -900,3 +900,75 @@ test('④ 签收后：detail 披露未解析出的声明条数（防读者误以
   assert.match(c4.detail, /未评估|未解析出/)
   assert.notEqual(c4.detail, 'ok')
 })
+
+// ── PR #399 审查：Windows 路径分隔符 + 同名目录掩盖删除 ──────────────────────
+test('parseAreaPaths：裸名补前缀恒用 Git 正斜杠，Windows 下也不产生反斜杠（PR #399 B-1）', () => {
+  // Git 对象树路径恒为 `/`；Windows 上 path.join 会生成 `scripts\\b.mjs`，
+  // git cat-file 找不到，导致同目录简写的第二个文件被漏报删除。
+  // Unix 上 join 与 posix.join 行为相同，需额外做源码级守护，防止有人改回平台相关的 join。
+  const wrong = win32.join('scripts', 'b.mjs')
+  assert.match(wrong, /\\/, '反证：Windows join 确实产生反斜杠')
+  const srcPath = fileURLToPath(new URL('../cwf-evidence-verify.mjs', import.meta.url))
+  const src = readFileSync(srcPath, 'utf-8')
+  assert.match(src, /import\s*\{[^}]*posix[^}]*\}\s*from\s*['"]node:path['"]/, '必须导入 posix')
+  assert.match(src, /out\.push\(posix\.join\(lastDir, piece\)/, '裸名补前缀必须用 posix.join')
+
+  const parsed = parseAreaPaths('scripts/a.mjs、b.mjs')
+  assert.ok(parsed.includes('scripts/b.mjs'), '补前缀必须是正斜杠 Git 路径')
+  assert.ok(!parsed.some(p => p.includes('\\')), '不得出现任何反斜杠路径')
+  assert.deepEqual(parsed, ['scripts/a.mjs', 'scripts/b.mjs', 'b.mjs'])
+})
+
+test('deliveredFilesDeletedByTarget：Windows 风格路径不得漏报同目录简写文件删除（PR #399 B-1 端到端）', () => {
+  const root = makeGitRepo()
+  const snap = commitFiles(root, { 'scripts/a.mjs': 'a', 'scripts/b.mjs': 'b' }, 'snap')
+  // target 保留 a.mjs、删除 b.mjs
+  gitIn(root, ['rm', '-q', 'scripts/b.mjs'])
+  const target = commitFiles(root, { 'scripts/a.mjs': 'a2' }, 'target deletes b.mjs')
+  const runDir = join(root, '.agent-runs', 'r1')
+  mkdirSync(runDir, { recursive: true })
+
+  // 声明用同目录简写；补前缀必须产出 Git 可用的正斜杠路径，才能抓到 b.mjs 被删
+  const r = deliveredFilesDeletedByTarget(runDir, snap, target, {
+    payload: { changes: [{ area: 'scripts/a.mjs、b.mjs' }] },
+  })
+  assert.equal(r.ok, true)
+  assert.ok(r.deleted.includes('scripts/b.mjs'), '同目录简写的 b.mjs 被删必须被检出')
+})
+
+test('deliveredFilesDeletedByTarget：交付文件被同名目录替换 → 判为删除（PR #399 B-2）', () => {
+  const root = makeGitRepo()
+  // 签收快照：docs/guide 是一个文件
+  const snap = commitFiles(root, { 'docs/guide': 'file content' }, 'snap: guide is a file')
+  // target：删掉该文件，新增同名目录 docs/guide/index.md
+  gitIn(root, ['rm', '-q', 'docs/guide'])
+  const target = (() => {
+    const abs = join(root, 'docs', 'guide', 'index.md')
+    mkdirSync(dirname(abs), { recursive: true })
+    writeFileSync(abs, 'now a directory')
+    gitIn(root, ['add', '-A'])
+    gitIn(root, ['commit', '-q', '-m', 'target: guide becomes directory'])
+    return gitIn(root, ['rev-parse', 'HEAD'])
+  })()
+  const runDir = join(root, '.agent-runs', 'r1')
+  mkdirSync(runDir, { recursive: true })
+
+  //  sanity: git cat-file -e 对目录也返回成功，这正是 B-2 的根因
+  assert.equal(existsAtRevisionForTest(root, target, 'docs/guide'), true)
+  assert.equal(isTreeAtRevisionForTest(root, target, 'docs/guide'), true)
+
+  const r = deliveredFilesDeletedByTarget(runDir, snap, target, {
+    payload: { changes: [{ area: 'docs/guide' }] },
+  })
+  assert.equal(r.ok, true)
+  assert.deepEqual(r.deleted, ['docs/guide'], '文件被同名目录替换必须判为删除')
+})
+
+function existsAtRevisionForTest(cwd, rev, file) {
+  try { execFileSync('git', ['cat-file', '-e', `${rev}:${file}`], { cwd, stdio: 'ignore' }); return true } catch { return false }
+}
+function isTreeAtRevisionForTest(cwd, rev, path) {
+  try {
+    return execFileSync('git', ['cat-file', '-t', `${rev}:${path}`], { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() === 'tree'
+  } catch { return false }
+}
