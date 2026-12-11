@@ -569,7 +569,16 @@ function makeRuntime() {
       }
       case 'vwf.records.list': {
         if (runState.recordsFail) return { ok: false, error: 'records-host.mjs 未找到（LOC-008 运行时集成未部署）' }
-        return runState.records[String((args && args.logical_run_id) || '')] || { ok: true, found: true, logical_run_id: String((args && args.logical_run_id) || ''), records: [], attempts: [] }
+        const recs = runState.records[String((args && args.logical_run_id) || '')] || { ok: true, found: true, logical_run_id: String((args && args.logical_run_id) || ''), records: [], attempts: [] }
+        // 与真宿主一致：attempts_only 只返回精简逐次摘要（扁平 attemptEntryOf 形态）
+        if (recs && recs.ok && args && args.attempts_only === true) {
+          const flat = (recs.records || []).map((r) => {
+            const v = r && r.record_id && String(r.record_id).indexOf('attempt:') === 0 ? (r.body && r.body.value) : r
+            return v && v.attempt_id ? { attempt_id: v.attempt_id, node: v.node, kind: v.kind, status: v.status, outcome: v.outcome, segment: v.segment, retry_kind: v.retry_kind, ended_at: v.ended_at, started_at: v.started_at } : null
+          }).filter(Boolean)
+          return { ok: true, found: true, logical_run_id: recs.logical_run_id || String((args && args.logical_run_id) || ''), record_count: flat.length, records: [], attempts: flat, entries: [], bos: {}, coverage: [] }
+        }
+        return recs
       }
       case 'vwf.run.control':
         runState.controlCalls.push({ ...args })

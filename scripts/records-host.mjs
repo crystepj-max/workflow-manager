@@ -444,7 +444,11 @@ export function recordsList(input) {
     return { ok: true, found: false, logical_run_id: String(logical_run_id), record_count: 0, records: [], attempts: [], entries: [], bos: {}, coverage: [] }
   }
   const { store, meta } = loadStore(records_dir, logical_run_id)
-  const records = allRecords(store).map((rec) => recordView(store, rec))
+  // WFM-595 审查 R2-②：attempts_only 模式只返回精简逐次摘要（attemptEntryOf 含
+  // retry_kind / kind / outcome），跳过全量正文与 coverage 计算，避免大归档超出
+  // 1 MiB 输出上限导致补齐失败；只读，不影响其它调用方的完整响应。
+  const attemptsOnly = input && input.attempts_only === true
+  const records = attemptsOnly ? [] : allRecords(store).map((rec) => recordView(store, rec))
   // 逐次 attempt 视图（LOC-029 稳定查询接口）：按 Run 全量，支持 node / attempt_id 过滤；
   // 同一 attempt 多 Revision 时取最新（如 running → completed / interrupted）。
   // segment 过滤（段收尾回填专用）：entries = 可直接入档 node_attempts 的条目，
@@ -512,7 +516,7 @@ export function recordsList(input) {
     found: true,
     logical_run_id: String(logical_run_id),
     logical_run_ref: meta.logical_run_ref,
-    record_count: records.length,
+    record_count: attemptsOnly ? attempts.length : records.length,
     records,
     attempts,
     entries,

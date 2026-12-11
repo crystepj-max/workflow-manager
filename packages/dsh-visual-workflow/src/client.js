@@ -3572,11 +3572,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         : (dash && Number.isInteger(dash.budget_used) && dash.budget_used >= 0 ? dash.budget_used : null)
       if (bu !== null) return lbl(bu)
       if (!dsl) return atts.length > 1 ? t('dashReworkUnknown') : t('dashFirstRun')
-      const ret = verdictWordsOf(dsl).ret
-      if (!ret.size) return t('dashFirstRun')
-      // WFM-595 审查 R1-④：蓝图回放必须核实真实边（源节点 + outcome + 实际后继）。
-      // 只有「产出退回类 outcome 的行之后真的执行了该 outcome 的目标节点」才算一次返工；
-      // 证据不足（目标节点未出现 / 边不存在）时如实显示未知，不把无关节点当成已执行返工。
+      // WFM-595 R1-④：回放核实真实边；目标未执行（证据不足）时如实显示未知。
       const crEdges = (Array.isArray(dsl.edges) ? dsl.edges : []).filter((e) => e && e.countRound === true && e.from && e.to && e.outcome !== undefined && e.outcome !== null)
       if (!crEdges.length) return t('dashReworkUnknown')
       const targetsOf = (node, outcome) => new Set(crEdges.filter((e) => String(e.from) === String(node) && String(e.outcome) === String(outcome)).map((e) => String(e.to)))
@@ -3589,10 +3585,14 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         if (a.outcome == null) continue
         const targets = targetsOf(a.node, a.outcome)
         if (!targets.size) continue
+        // WFM-595 R2-①：与宿主投影同口径（有未消费行但目标未出现 → 未知）。
+        let matched = false
         for (let j = i + 1; j < ord.length; j++) {
           if (done.has(j)) continue
-          if (targets.has(String(ord[j].a.node))) { done.add(j); n++; break }
+          if (targets.has(String(ord[j].a.node))) { done.add(j); n++; matched = true; break }
         }
+        if (matched || i === ord.length - 1 || !ord.some((x, j) => j > i && !done.has(j))) continue
+        return t('dashReworkUnknown')
       }
       return lbl(n)
     }

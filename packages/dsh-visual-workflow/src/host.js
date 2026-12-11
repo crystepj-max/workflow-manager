@@ -1791,17 +1791,22 @@ return {
         : () => null
       const rwOf = projKernel && typeof projKernel.reworkSummaryOf === 'function' ? projKernel.reworkSummaryOf : () => null
       const dashCache = new Map()
-      const dashOf = async (lrId) => {
+      // WFM-595 R2-③：开始读取即缓存 Promise（同 lrId 并发去重）；只有索引缺
+      // retry_kind 时才按 attempts_only 精简查询 Store（R2-②：避免大归档超 1MiB）。
+      const dashOf = (lrId) => {
         if (!dashCache.has(lrId)) {
-          const lr = logicalRuns.get(lrId) || null
-          // WFM-595：逐次 Store 是归档证据的权威来源；升级前持久化的索引缺 retry_kind，
-          // 投影按 attempt_id 只读补齐，不回写任何档案。
-          let store = null
-          try {
-            const list = await recordsHostCall('list', { logical_run_id: lrId })
-            if (list && list.ok) store = { records: list.records || list.attempts || [] }
-          } catch (e) { store = null }
-          dashCache.set(lrId, [projOf(lr, (rid) => runs.get(String(rid))), rwOf(lr, (rid) => runs.get(String(rid)), store)])
+          dashCache.set(lrId, (async () => {
+            const lr = logicalRuns.get(lrId) || null
+            const getRun = (rid) => runs.get(String(rid))
+            let store = null
+            if (lr && Array.isArray(lr.node_attempts) && lr.node_attempts.some((a) => a && !a.retry_kind)) {
+              try {
+                const list = await storeListSemaphore(() => recordsHostCall('list', { logical_run_id: lrId, attempts_only: true }))
+                if (list && list.ok) store = { records: list.attempts || [] }
+              } catch (e) { store = null }
+            }
+            return [projOf(lr, getRun), rwOf(lr, getRun, store)]
+          })())
         }
         return dashCache.get(lrId)
       }
@@ -1838,10 +1843,13 @@ return {
       const pk = await proj()
       if (pk && typeof pk.reworkSummaryOf === 'function') {
         let store = null
-        try {
-          const list = await recordsHostCall('list', { logical_run_id: id })
-          if (list && list.ok) store = { records: list.records || list.attempts || [] }
-        } catch (e) { store = null }
+        // WFM-595 R2-②：attempts_only 精简读取，大归档不超 1MiB 输出上限。
+        if ((rec.node_attempts || []).some((a) => a && !a.retry_kind)) {
+          try {
+            const list = await recordsHostCall('list', { logical_run_id: id, attempts_only: true })
+            if (list && list.ok) store = { records: list.attempts || [] }
+          } catch (e) { store = null }
+        }
         record.rework = pk.reworkSummaryOf(rec, (rid) => runs.get(String(rid)), store)
       } else record.rework = null
       return { found: true, record }
@@ -2507,6 +2515,21 @@ return {
       dir: 'records_dir', dirField: 'recordsDir', noHome: '无法解析 DSH Home：records 目录不可用',
       graceMs: 30000, maxBytes: 1024 * 1024,
     })
+    // WFM-595 R2-③：Store 补齐查询限流（≤2 并发 records 子进程）。
+    const storeListSemaphore = (() => {
+      let active = 0
+      const queue = []
+      const release = () => {
+        active--
+        const next = queue.shift()
+        if (next) next()
+      }
+      return (fn) => new Promise((resolve, reject) => {
+        const run = () => { active++; Promise.resolve(fn()).then(resolve, reject).finally(release) }
+        if (active < 2) run()
+        else queue.push(run)
+      })
+    })()
     // LOC-032：操作账本进程边界（与 recordsHostCall 同模式）。外部交付动作可能慢，
     // graceMs 放宽到 120s；业务受阻（NEEDS_RECONCILIATION 等）透传 code。
     const operationsHostCall = makeHostCall({
