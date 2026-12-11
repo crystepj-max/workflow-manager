@@ -284,6 +284,11 @@ function main() {
       sha256: schemaProvision.sha256,
       plugin_version: schemaProvision.plugin_version,
       frozen_at: schemaProvision.frozen_at,
+      // 领养是只发生一次的事实，必须持久留在 run.json：
+      // 否则事后无法分辨「这份副本是正常建立的」还是「中断后人工领养的」，
+      // 而两者对审计的意义完全不同（审查第 2 轮阻断项 1）。
+      ...(schemaProvision.adopted_orphan ? { adopted_orphan: true } : {}),
+      ...(schemaProvision.source === 'unknown' ? { source_verified: false } : {}),
     },
     // 施工认领留痕：旧 GitHub claim 已停用，run.json 如实记录停用状态；
     // 互斥以 Multica 人工单写者为准，此处不写远端标签/assignee/评论。

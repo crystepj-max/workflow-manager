@@ -390,3 +390,123 @@ test('阻断项2：run-init 遇孤立副本时以非零退出并指名恢复参�
   // 不得留下半成品：run.json 不应被写入
   assert.equal(existsSync(join(runDir, 'run.json')), false)
 })
+
+// ── 第 2 轮阻断项 1：领养不得把旧副本归到当前插件版本 ──────────────────────
+
+test('第2轮阻断项1：领养时字节与当前真源不一致 → 来源记 unknown，不冒充当前版本', () => {
+  const home = makePluginHome([{ profile: 'web', version: '0.2.0', withSchema: true }])
+  const root = makeRepo()
+  const runDir = makeRunDir(root)
+
+  // 造一份「旧世代」副本：只有字节，没有溯源
+  const staleBytes = readFileSync(staleSchemaSrc)
+  writeFileSync(join(runDir, 'handoff.schema.json'), staleBytes)
+
+  const adopted = provisionRunSchemaCopy(runDir, {
+    repoRoot: root,
+    adoptOrphan: true,
+    pluginLocator: () => locatePluginSchema({ repoRoot: root, env: { DSH_HOME: home } }),
+  })
+
+  assert.equal(adopted.source, SOURCE.UNKNOWN, '字节与当前真源不同时不得归到当前来源层级')
+  assert.equal(adopted.plugin_version, null, '不得把旧内容标记成当前插件版本')
+  assert.equal(adopted.adopted_orphan, true)
+  assert.equal(adopted.sha256, sha256Of(join(runDir, 'handoff.schema.json')), '副本字节必须保持原样')
+  assert.deepEqual(readFileSync(join(runDir, 'handoff.schema.json')), staleBytes, '领养不得改写副本内容')
+})
+
+test('第2轮阻断项1：领养时字节与当前真源一致 → 如实归到当前来源层级', () => {
+  const root = makeRepo()
+  const runDir = makeRunDir(root)
+  // 副本字节恰好等于当前仓库真源
+  cpSync(schemaSrc, join(runDir, 'handoff.schema.json'))
+
+  const adopted = provisionRunSchemaCopy(runDir, { repoRoot: root, adoptOrphan: true })
+
+  assert.equal(adopted.source, SOURCE.REPO_SOURCE, '字节一致时可以如实归属')
+  assert.equal(adopted.adopted_orphan, true)
+})
+
+test('第2轮阻断项1：run.json 持久保留领养标记与来源不可核实状态', () => {
+  const root = makeRepo()
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: root })
+  execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: root })
+  execFileSync('git', ['remote', 'add', 'origin', 'https://example.com/org/proj.git'], { cwd: root })
+
+  const runId = 'wfm-79-adopt'
+  const runDir = join(root, '.agent-runs', runId)
+  mkdirSync(runDir, { recursive: true })
+  writeFileSync(join(runDir, 'handoff.schema.json'), readFileSync(staleSchemaSrc)) // 孤立且字节不同
+
+  const r = spawnSync('node', [join(repo, 'scripts/cwf-run-init.mjs'), 'T-1', runId, '--local-base', '--adopt-orphan-schema'], {
+    cwd: root, encoding: 'utf-8',
+  })
+  assert.equal(r.status, 0, `领养应成功：${r.stderr}`)
+
+  const run = JSON.parse(readFileSync(join(runDir, 'run.json'), 'utf-8'))
+  assert.equal(run.handoff_schema.adopted_orphan, true, '领养事实必须持久化到 run.json')
+  assert.equal(run.handoff_schema.source, SOURCE.UNKNOWN)
+  assert.equal(run.handoff_schema.source_verified, false, '来源不可核实须显式记录')
+})
+
+// ── 第 2 轮阻断项 2：复用前必须校验旁车有效性与哈希一致性 ──────────────────
+
+test('第2轮阻断项2：空对象旁车不被当成有效溯源（绕过保护回归）', () => {
+  const root = makeRepo()
+  const runDir = makeRunDir(root)
+  writeFileSync(join(runDir, 'handoff.schema.json'), readFileSync(schemaSrc))
+  writeFileSync(runSchemaProvenancePath(runDir), '{}')
+
+  assert.throws(
+    () => provisionRunSchemaCopy(runDir, { repoRoot: root }),
+    (e) => /来源记录不可采信/.test(e.message) && /缺少必需字段/.test(e.message),
+    '空对象必须被识别为不可采信，而不是当成 run_copy 放行',
+  )
+})
+
+test('第2轮阻断项2：缺字段的旁车同样被拒绝', () => {
+  const root = makeRepo()
+  const runDir = makeRunDir(root)
+  writeFileSync(join(runDir, 'handoff.schema.json'), readFileSync(schemaSrc))
+  writeFileSync(runSchemaProvenancePath(runDir), JSON.stringify({ source: 'repo_source' }))
+
+  assert.throws(
+    () => provisionRunSchemaCopy(runDir, { repoRoot: root }),
+    /来源记录不可采信.*frozen_at/s,
+  )
+})
+
+test('第2轮阻断项2：旁车哈希与副本不一致时报可恢复错误，不沿用旧版本', () => {
+  const root = makeRepo()
+  const runDir = makeRunDir(root)
+  writeFileSync(join(runDir, 'handoff.schema.json'), JSON.stringify({ tampered: true }))
+  writeFileSync(runSchemaProvenancePath(runDir), JSON.stringify({
+    source: SOURCE.REPO_SOURCE, plugin_version: null,
+    frozen_at: '2026-01-01T00:00:00.000Z',
+    sha256: 'deadbeef'.repeat(8),
+  }))
+
+  assert.throws(
+    () => provisionRunSchemaCopy(runDir, { repoRoot: root }),
+    (e) => /哈希不一致/.test(e.message)
+      && /副本当前 sha256/.test(e.message)
+      && /记录里 sha256/.test(e.message),
+  )
+})
+
+test('第2轮阻断项2：解析链对哈希不一致的副本降级为来源不可核实并告警', () => {
+  const root = makeRepo()
+  const runDir = makeRunDir(root)
+  writeFileSync(join(runDir, 'handoff.schema.json'), readFileSync(schemaSrc))
+  writeFileSync(runSchemaProvenancePath(runDir), JSON.stringify({
+    source: SOURCE.PLUGIN_ASSET, plugin_version: '0.2.0',
+    frozen_at: '2026-01-01T00:00:00.000Z',
+    sha256: 'deadbeef'.repeat(8),
+  }))
+
+  const r = resolveSchemaForRun(runDir, { repoRoot: root })
+  assert.equal(r.source, SOURCE.UNKNOWN, '哈希不符时不得沿用旧来源归属')
+  assert.equal(r.plugin_version, null)
+  assert.equal(r.frozen, true, '仍按该副本内容校验，但明确不带来源归属')
+  assert.ok(r.warnings.some((w) => /哈希不一致/.test(w)))
+})
