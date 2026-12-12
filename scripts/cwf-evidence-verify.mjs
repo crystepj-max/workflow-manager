@@ -1,6 +1,11 @@
 #!/usr/bin/env node
 // 证据链机器校验引擎（契约 §8.3 九项呈递/签收前校验 + ⑩ 时间序 + ⑪ feedback 磁盘复核；M2 验收三态）
 // 用法：node scripts/cwf-evidence-verify.mjs <runDir>
+//   编程调用：verifyEvidenceChain(runDir, { live, timepoint, acceptancePackage, runState })
+//     timepoint        —— 强制 ④ 的判定时点：'live'（签收前，比实况）| 'snapshot'（签收后，比签收快照）
+//                         缺省按验收包自身 status 自动判定（既有行为）
+//     acceptancePackage—— 注入本轮待写的验收包（尚未落盘）
+//     runState         —— 注入本轮待写的 run（内存已刷新，尚未落盘）
 //   accept / conditional_pass 均要求 review approve + test pass（有条件通过 ≠ 知情接受未达标）
 // 输出逐项 JSON 判定；exit 0 全部通过，exit 1 任一失败
 
@@ -182,19 +187,45 @@ function loadJson(p) {
   return JSON.parse(readFileSync(p, 'utf-8'))
 }
 
-export function verifyEvidenceChain(runDir, { live = null } = {}) {
+// TIME_POINTS：④ 的判定时点。null/undefined = 按验收包自身 status 自动判定（既有行为）。
+//   live     —— 强制按「签收前」判：Proof 必须绑定**实况** HEAD/target。签收动作本身要用这一档。
+//   snapshot —— 强制按「签收后」判：Proof 必须绑定**签收快照**，并做交付物删除检测（收口用）。
+// 由调用方显式指定的理由：WFM-73 的写入路径要把「本轮待写 payload」注入引擎（否则 ⑫⑬⑭ 以
+// decided 为前提的判定会退化成 N/A），但注入 decided 会让自动分流误判为「已签收」，
+// 使签收那一刻失去实况校验（WFM-73 §17）。故时点必须能被调用方显式覆盖。
+export const TIME_POINTS = ['live', 'snapshot']
+
+export function verifyEvidenceChain(runDir, {
+  live = null,
+  timepoint = null,
+  acceptancePackage = null,
+  runState = null,
+} = {}) {
   // live：实况 HEAD/branch 注入（测试）或缺省从 git 读取——Proof 绑定比对以实况为准，不信任 run.json 缓存
+  // timepoint：强制 ④ 的判定时点（见 TIME_POINTS）；缺省按验收包 status 自动判定
+  // acceptancePackage：注入本轮待写的验收包（尚未落盘）；缺省读 index.json 指向的盘上记录
+  // runState：注入本轮待写的 run 状态（内存已刷新 current_head/stage/attempt，尚未落盘）
   const checks = []
   const check = (id, name, ok, detail) => checks.push({ id, name, ok, detail })
 
-  const run = loadJson(join(runDir, 'run.json'))
-  const index = loadJson(join(runDir, 'index.json'))
-  const apFile = index.acceptance_package
-  if (!apFile || !existsSync(join(runDir, apFile))) {
-    check('chain', '验收包存在', false, 'index.json 无 acceptance_package 指向')
+  if (timepoint !== null && !TIME_POINTS.includes(timepoint)) {
+    check('chain', '时点参数合法', false, `未知 timepoint=${JSON.stringify(timepoint)}（合法值：${TIME_POINTS.join(' / ')}）`)
     return { ok: false, checks }
   }
-  const ap = loadJson(join(runDir, apFile))
+
+  const run = runState || loadJson(join(runDir, 'run.json'))
+  let ap
+  if (acceptancePackage) {
+    ap = acceptancePackage
+  } else {
+    const index = loadJson(join(runDir, 'index.json'))
+    const apFile = index.acceptance_package
+    if (!apFile || !existsSync(join(runDir, apFile))) {
+      check('chain', '验收包存在', false, 'index.json 无 acceptance_package 指向')
+      return { ok: false, checks }
+    }
+    ap = loadJson(join(runDir, apFile))
+  }
   const refs = ap.payload?.assembled || {}
   const records = {}
   for (const [field, ref] of Object.entries(refs)) {
@@ -245,7 +276,12 @@ export function verifyEvidenceChain(runDir, { live = null } = {}) {
   // ④ Proof 绑定与 Integration Checkpoint（§7.3）。WFM-80：按**签收时点**分流判定——
   // 签收后已签证据就是裁决对象，主干后续正常前进不得使一份已完成签收凭空失效（契约 §3.6）。
   const liveNow = live || liveState(runDir, run)
-  const signedOff = ap.payload?.status === 'decided'
+  // 时点：调用方显式指定时以其为准；否则沿用「按验收包自身 status」的自动分流。
+  const signedOff = timepoint === 'live'
+    ? false
+    : timepoint === 'snapshot'
+      ? true
+      : ap.payload?.status === 'decided'
   // 签收后比签收快照；签收前比实况 HEAD（签收前不放松）
   const snapHead = ap.payload?.verified_head
   const snapBranch = ap.payload?.verified_branch

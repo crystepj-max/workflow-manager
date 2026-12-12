@@ -106,7 +106,8 @@ node scripts/cwf-checkpoint.mjs .agent-runs/<run_id>
 node scripts/cwf-evidence-verify.mjs .agent-runs/<run_id>
 ```
 
-3. 交接包 schema 校验由 `cwf-record` / `formal-records` 写入时自动调用（内核 `scripts/cwf-validate.mjs`，无独立 CLI）。证据链校验（§8.3 ①–⑫，含 CHORE-110 的存在性分层 ⑩–⑫）**任一不满足即不得呈递或签收**。
+3. 交接包 schema 校验由 `cwf-record` / `formal-records` 写入时自动调用（内核 `scripts/cwf-validate.mjs`，无独立 CLI）。证据链校验（§8.3 ①–⑭，含 CHORE-110 的存在性分层 ⑩–⑫ 与 WFM-80 的时点分流）**任一不满足即不得呈递或签收**。
+   **自 WFM-73 起，签收（写 `acceptance_package` 且 `status=decided`）与收口（写 `closeout_summary`）会在落盘前自动跑整链，不通过即拒写且不落盘**。上面手动执行的 `cwf-evidence-verify.mjs` 降为**兜底复核**：呈递时刻（`awaiting_decision`）写入不触发自动校验，故呈递前仍建议手动跑一次。
 4. Multica Task 按项目流程进入 `in_review`；Run → `WAITING_HUMAN`；呈递 UAT 卡与验收包，**AI 不代签**。不得在 `registry.json`、`BOARD.md` 或本地任务卡维护一份状态。
 
 5. 无人工操作 → 保持等待；跨日从**原 Run** 恢复，禁止另起丢失上下文的新 Run。
@@ -115,7 +116,9 @@ node scripts/cwf-evidence-verify.mjs .agent-runs/<run_id>
 
 ## 5. 人工验收（严格三态）
 
-**裁决前重跑** `cwf-checkpoint.mjs` + `cwf-evidence-verify.mjs`（§7.3 要求 Proof 绑定当前 HEAD，target 前进则重跑受影响的 Proof）。回填 `status=decided` + `decision` + `decided_by/at` + `verified_branch/head`。
+**裁决前重跑** `cwf-checkpoint.mjs`（§7.3 要求 Proof 绑定当前 HEAD，target 前进则重跑受影响的 Proof——这条仍是**必做**）。`cwf-evidence-verify.mjs` 改为**可选的手动预检**：签收写入已自动执行同一整链校验，结论不比它宽松，手动跑只是为了提前看到问题。回填 `status=decided` + `decision` + `decided_by/at` + `verified_branch/head`。
+
+**签收写入的自动校验（WFM-73）**：回填 `status=decided` 的那次写入会按**实况**口径自动跑整链——Proof 必须绑定当前 HEAD、checkpoint 不得过期，不满足即拒写。故「忘记跑命令」不再等于跳过校验；手动命令用于提前发现问题，不是放行依据。签收时刻**不**检查交付文件是否已被 target 删除（该检测归收口与事后复核，规格 WFM-73 R-9）。
 
 **签收后复核口径（WFM-80）**：签收完成后再复核同一份证据链，第 ④ 项按**签收时点快照**判定，主干后续正常前进不再使已签证据失效；只有当本任务声明交付范围（`dev_handoff.changes[].area`）中的文件已被 target **删除**时才判需新开 attempt 重跑重签。判定不可得时输出「未评估」，不当通过。
 
