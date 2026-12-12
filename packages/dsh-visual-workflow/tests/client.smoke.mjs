@@ -4531,6 +4531,40 @@ test('WFM-595 R4-③：纯前向图节点内技术重试仍判首次处理，不
   }
 })
 
+test('WFM-595 R5-③：旧 failure 边回放不把专家条目当重复节点，同节点两条 item 仍判首次处理', async () => {
+  const original = runState.logical['lr-a']
+  const records = runState.records['lr-a']
+  const origRework = runState.rework
+  const legacyDsl = {
+    id: 'wf-legacy', name: '旧失败边', nodes: [{ id: 'review' }, { id: 'dev' }],
+    edges: [{ from: 'review', to: 'dev', on: 'failure' }, { from: 'dev', to: 'review' }],
+  }
+  runState.logical['lr-a'] = {
+    ...original, template_id: 'wf-legacy',
+    node_attempts: [
+      // 同一节点的两条专家条目（item）：不是重复执行，不得计入回退次数
+      { attempt_id: 'a1i1', node: 'review', kind: 'item', segment: 1, status: 'completed' },
+      { attempt_id: 'a1i2', node: 'review', kind: 'item', segment: 1, status: 'completed' },
+      { attempt_id: 'a1k1', node: 'review', kind: 'call', segment: 1, status: 'completed', outcome: 'PASS' },
+    ],
+    snapshots: [{ ...original.snapshots[0], workflow: { ...original.snapshots[0].workflow, id: 'wf-legacy', name: '旧失败边', dsl: legacyDsl } }],
+  }
+  runState.records['lr-a'] = { ok: true, found: true, records: [], attempts: [] }
+  runState.rework = {}
+  try {
+    await clickEl(container.querySelector('[data-vwf-nav="templates"]'))
+    await openRunsTab()
+    const row = runRowWith('T-A1')
+    assert.ok(row, '列表出现 T-A1')
+    assert.match(row.textContent, /首次处理/, 'item 条目不是重复执行，旧 failure 边图仍判首次处理')
+    assert.doesNotMatch(row.textContent, /回退次数未知/, '不得因专家条目重名显示未知')
+  } finally {
+    runState.logical['lr-a'] = original
+    runState.records['lr-a'] = records
+    runState.rework = origRework
+  }
+})
+
 test('清理：卸载冒烟测试根节点', async () => {
   await act(async () => {
     root.unmount()

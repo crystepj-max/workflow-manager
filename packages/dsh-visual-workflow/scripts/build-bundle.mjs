@@ -8,7 +8,7 @@
 //   也用于源码未变时跳过重建（#179）
 // 单一事实源仍是 src/*.js；本脚本只做形态包装与压缩，不做逻辑转换。
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync, statSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { transformSync } from 'esbuild'
@@ -389,6 +389,7 @@ const dirStamp = (dir, ext) =>
       .join('|'),
   )
 const stamp = {
+  repoRoot: sha256(repoRoot),
   host: sha256(hostBody),
   client: sha256(clientBody),
   roleLibrary: sha256(roleLibraryBody),
@@ -530,7 +531,8 @@ writeFileSync(
   `} });\n`
 )
 
-writeFileSync(join(dist, '.src-stamp.json'), JSON.stringify(stamp, null, 2) + '\n')
+// 体积闸门必须在写 stamp 之前：否则超限构建留下的 stamp 会让下一次构建「源码未变，跳过」
+// 从而绕过闸门（审查 R5-①）。stamp 在体积校验通过后统一写入。
 copyFileSync(formalArtifactsSrc, join(dist, 'formal-artifacts.cjs'))
 // LOC-029 逐次 attempt 提交内核：段收尾固定顺序推进的宿主侧编排（不占 dynamic 载荷预算）
 copyFileSync(attemptLedgerSrc, join(dist, 'attempt-ledger.cjs'))
@@ -632,8 +634,10 @@ const clientBytes = Buffer.byteLength(dynClient)
 const PAYLOAD_LIMIT = 284 * 1024
 if (hostBytes + clientBytes > PAYLOAD_LIMIT) {
   console.error(`dynamic 载荷超限：host ${hostBytes} + client ${clientBytes} = ${hostBytes + clientBytes}/${PAYLOAD_LIMIT}`)
+  try { rmSync(join(dist, '.src-stamp.json'), { force: true }) } catch (e) { /* 无 stamp 可删 */ }
   process.exit(1)
 }
+writeFileSync(join(dist, '.src-stamp.json'), JSON.stringify(stamp, null, 2) + '\n')
 
 console.log('built:', join(dist, 'host-entry.mjs'))
 console.log('built:', join(dist, 'client.js'))

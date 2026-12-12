@@ -604,7 +604,22 @@ function reworkSummaryOf(lr, getRun, opts) {
 }
 
 
+
+// WFM-595 审查 R4/R5：逐次 Store 证据按页读取，末页成功才返回；任一分页失败即整体
+// 放弃（返回 null），宿主保留原索引证据，不把已读前缀当作完整归档。
+async function collectAttemptEvidence(fetchPage, runId) {
+  const rows = []
+  for (let off = 0; ;) {
+    const r = await fetchPage({ logical_run_id: runId, attempts_only: true, offset: off })
+    if (!r || !r.ok) return null
+    rows.push(...(r.attempts || []))
+    if (r.next_offset == null) return { records: rows }
+    off = r.next_offset
+  }
+}
+
 module.exports = {
+  collectAttemptEvidence,
   reworkSummaryOf,
   dashboardProjectionOf, logicalRunPayload, unstartedIsolationRuns, runFromDisk, logicalRunFromDisk,
   mergeWorkspaceSnapshot, refreshWorkspaceContext, markWorkspaceLifecycle, syncWorkspaceLifecycle,

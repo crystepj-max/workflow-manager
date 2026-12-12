@@ -3578,15 +3578,14 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       if (!crEdges.length) {
         if (!(dsl.edges || []).some((e) => e && e.on === 'failure')) return lbl(0)
         const seen = new Set()
-        return atts.some((a) => a && a.node && (seen.has(a.node) || !seen.add(a.node))) ? unk() : lbl(0)
+        return atts.some((a) => a && a.node && a.kind !== 'item' && (seen.has(a.node) || !seen.add(a.node))) ? unk() : lbl(0)
       }
       const targetsOf = (node, outcome) => new Set(crEdges.filter((e) => String(e.from) === String(node) && String(e.outcome) === String(outcome)).map((e) => String(e.to)))
-      const ord = atts.filter((a) => a && a.node && a.kind !== 'item').map((a, i) => ({ a, i }))
-        .sort((x, y) => compareAttemptValues(x.a, y.a) || (x.i - y.i))
+      const ord = atts.filter((a) => a && a.node && a.kind !== 'item').sort(compareAttemptValues)
       const done = new Set()
       let n = 0
       for (let i = 0; i < ord.length; i++) {
-        const a = ord[i].a
+        const a = ord[i]
         if (a.outcome == null) continue
         const targets = targetsOf(a.node, a.outcome)
         if (!targets.size) continue
@@ -3595,7 +3594,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         let pending
         for (let j = i + 1; j < ord.length; j++) {
           if (done.has(j)) continue
-          if (targets.has(String(ord[j].a.node))) { done.add(j); n++; matched = true; break }
+          if (targets.has(String(ord[j].node))) { done.add(j); n++; matched = true; break }
           pending = true
         }
         if (matched || !pending) continue

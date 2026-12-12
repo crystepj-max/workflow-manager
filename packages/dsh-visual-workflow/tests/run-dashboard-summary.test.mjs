@@ -495,6 +495,24 @@ test('WFM-595 非并行模板与边界不回归：首次处理、旧 failure 边
   assert.deepEqual(rwAmb.summary_parts, [['dashReworkUnknown']])
 })
 
+test('WFM-595 R5-②：分页证据读全才采用，任一分页失败整体放弃（保留原索引口径）', async () => {
+  const { collectAttemptEvidence } = require(join(here, '../../../scripts/dashboard-projection.cjs'))
+  const pages = [
+    { ok: true, attempts: [{ attempt_id: 'a1k1', retry_kind: 'normal' }], next_offset: 1000 },
+    { ok: true, attempts: [{ attempt_id: 'a9k9', retry_kind: 'technical_retry' }], next_offset: null },
+  ]
+  const seen = []
+  const ok = await collectAttemptEvidence(async (q) => { seen.push(q.offset); return pages[seen.length - 1] }, 'lr-x')
+  assert.deepEqual(seen, [0, 1000], '按 next_offset 逐页推进')
+  assert.deepEqual(ok, { records: [{ attempt_id: 'a1k1', retry_kind: 'normal' }, { attempt_id: 'a9k9', retry_kind: 'technical_retry' }] })
+
+  const failed = await collectAttemptEvidence(async (q) => (q.offset === 0 ? pages[0] : { ok: false, error: 'boom' }), 'lr-x')
+  assert.equal(failed, null, '后续页失败不得把已读前缀当作完整证据')
+
+  const noKernelPage = await collectAttemptEvidence(async () => ({ ok: true, attempts: [], next_offset: null }), 'lr-x')
+  assert.deepEqual(noKernelPage, { records: [] }, '空归档读全返回空证据而非 null')
+})
+
 test('WFM-595 R3：纯前向图确定零次；扇出 item 条目天然无 retry_kind 不触发补齐口径', () => {
   // 1) 纯前向图（review → finish 前向边，无 countRound 回边）：无投影无预算 → 0 次首次处理
   const lrFwd = lrBase()

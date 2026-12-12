@@ -2505,16 +2505,11 @@ return {
     // WFM-595 审查 R4-②：补齐只针对缺标记的调用记录（含无法分类的旧索引）；
     // item / logical 汇总 / 机械步骤在生成器中本就没有 retry_kind，不触发查询。
     const needStore = (lr) => !!(lr && (lr.node_attempts || []).some((a) => a && !a.evidence_source && !a.retry_kind && (a.kind === 'call' || !a.kind)))
-    // WFM-595 审查 R4-①：按页读取逐次摘要（每页 ≤1000 条），多段大归档恒低于 1 MiB。
+    // WFM-595 R4/R5：分页证据读取委托投影内核（末页成功才采用；失败保留原索引）。
     const readStore = async (id) => {
-      const rows = []
-      for (let off = 0; ;) {
-        const r = await storeListSemaphore(() => recordsHostCall('list', { logical_run_id: id, attempts_only: true, offset: off }))
-        if (!r || !r.ok) return rows.length ? { records: rows } : null
-        rows.push(...(r.attempts || []))
-        if (r.next_offset == null) return { records: rows }
-        off = r.next_offset
-      }
+      const k = await proj()
+      if (!k || typeof k.collectAttemptEvidence !== 'function') return null
+      return storeListSemaphore(() => k.collectAttemptEvidence((page) => recordsHostCall('list', page), id))
     }
     // WFM-595 R2：Store 补齐查询限流（≤2 并发）。
     const storeListSemaphore = (() => {
