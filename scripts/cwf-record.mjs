@@ -16,6 +16,7 @@ import { parseBudget } from './cwf-run-init.mjs'
 import { generateEvidenceSummary } from './workspace-evidence-summary.mjs'
 import { mainCheckout, worktreePathFor } from './workspace-paths.mjs'
 import { resolveSchemaForRun } from './handoff-schema-source.mjs'
+import { verifyEvidenceChain } from './cwf-evidence-verify.mjs'
 
 const RECORD_TYPES = [
   'requirements_baseline',
@@ -55,6 +56,17 @@ function loadRun(runDir) {
 
 function saveRun(runDir, run) {
   writeFileSync(join(runDir, 'run.json'), JSON.stringify(run, null, 2) + '\n')
+}
+
+// 整链校验的调用封装（WFM-73）。引擎抛错 = 无法评估，按失败关闭处理：
+// 不得把「校验跑不起来」当成「校验通过」（规格 V3 E-6）。
+function runEvidenceChain(runDir, run, { acceptancePackage, timepoint }) {
+  try {
+    return verifyEvidenceChain(runDir, { acceptancePackage, runState: run, timepoint })
+  } catch (e) {
+    console.error(`证据链校验无法执行（${e.message}）——按失败关闭处理，拒绝写入`)
+    process.exit(1)
+  }
 }
 
 function cmdWrite(runDir, recordType, payloadPath, flags) {
@@ -179,6 +191,10 @@ function cmdWrite(runDir, recordType, payloadPath, flags) {
     }
   }
 
+  // 写入前整链校验（WFM-73 / 契约 §8.3）：签收与收口这两个「必须校验」的时刻不再依赖人工跑 CLI。
+  // 触发面严格限定为 acceptance_package(decided) 与 closeout_summary；awaiting_decision 不触发
+  // （呈递时刻 proof 未必齐，跑了只会产生必然失败的噪声，裁定见规格 V3 §6）。
+  let evidenceChain = null
   // closeout 收口双重校验（契约 §8.3）：所引验收包必须已 decided、非 reject、
   // 且 decision 与 acceptance_outcome 一致——不得归档无效或错配的完结
   if (recordType === 'closeout_summary') {
@@ -202,6 +218,26 @@ function cmdWrite(runDir, recordType, payloadPath, flags) {
       for (const p2 of problems) console.error(`  ${p2}`)
       process.exit(1)
     }
+    // 收口引用的是盘上已签记录：按签收时点快照口径判，并把被引用包作为评估对象（E-4）
+    evidenceChain = { acceptancePackage: ap, timepoint: 'snapshot' }
+  } else if (recordType === 'acceptance_package' && record.payload?.status === 'decided') {
+    // 签收动作：评估对象是本轮待写 payload（尚未落盘），且必须按实况判——
+    // 注入 decided 会被引擎的自动分流当成「已签收」而转快照口径，那样签收会比实况校验更宽松
+    // （规格 V3 §17）。故这里显式指定 timepoint=live。
+    evidenceChain = { acceptancePackage: record, timepoint: 'live' }
+  }
+
+  if (evidenceChain) {
+    const result = runEvidenceChain(runDir, run, evidenceChain)
+    const failed = result.checks.filter((c) => !c.ok)
+    if (!result.ok) {
+      console.error(`${recordType} 写入前整链校验未通过，拒绝写入（契约 §8.3）：`)
+      for (const c of failed) console.error(`  [${c.id}] ${c.name}：${c.detail}`)
+      // 与独立 CLI 同构的机器可解析输出（V-7）
+      console.log(JSON.stringify(result, null, 2))
+      process.exit(1)
+    }
+    console.log(`整链校验通过（${result.checks.length} 项）`)
   }
 
   // attempt 戳文件名 + index 索引：回退重跑的旧记录不得被覆盖（契约 §8.5）

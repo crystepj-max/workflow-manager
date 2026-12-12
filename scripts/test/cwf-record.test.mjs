@@ -47,6 +47,78 @@ function run(args, opts = {}) {
   }
 }
 
+// WFM-73：签收/收口写入前会跑整链，故这两类写入的夹具必须是**真实证据链**。
+// 本 helper 用正式 CLI 逐类写入前置记录，产出的引用名与 attempt 戳都是真实的。
+function seedFullChain(root, runDir) {
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf-8' }).trim()
+  const branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: root, encoding: 'utf-8' }).trim()
+  const write = (type, payload, producedBy, stage) => {
+    const f = join(runDir, `seed-${type}.json`)
+    writeFileSync(f, JSON.stringify(payload))
+    const r = run(['write', runDir, type, f, '--produced-by', producedBy, '--stage', stage])
+    assert.equal(r.code, 0, `${type} 夹具写入失败：${r.out}`)
+  }
+  write('requirements_baseline', {
+    goal: 'g', scope: { include: ['a'], exclude: ['b'] }, acceptance: ['A'], gaps: [],
+    status: 'confirmed', outcome: 'baseline_ready', baseline_revision: 'v1',
+    human_confirmation: { confirmed_by: 'human:song', confirmed_at: '2026-08-30T00:00:00Z' },
+  }, 'test-suite', 'requirements')
+  write('design_package', { summary: 's', outcome: 'package_ready', decision_required: false }, 'test-suite', 'design')
+  write('dev_handoff', {
+    summary: 's', outcome: 'handoff_ready', changes: [{ area: 'x.mjs', description: 'd' }], self_check: [{ check: 'c', result: 'pass' }],
+  }, 'test-suite', 'dev')
+  write('review_proof', {
+    verdict: 'approve', findings: [], verified_branch: branch, verified_head: head, independent_session: true,
+  }, 'test-reviewer', 'review')
+  write('test_proof', {
+    verdict: 'pass', acceptance_mapping: [{ acceptance_item: 'A', result: 'pass' }],
+    findings: [], verified_branch: branch, verified_head: head, independent_session: true,
+  }, 'test-tester', 'test')
+  return {
+    head,
+    branch,
+    assembled: {
+      requirements_baseline_ref: 'requirements_baseline.a1.json',
+      design_package_ref: 'design_package.a1.json',
+      dev_handoff_ref: 'dev_handoff.a1.json',
+      review_proof_ref: 'review_proof.a1.json',
+      test_proof_ref: 'test_proof.a1.json',
+      integration_checkpoint: {
+        target_ref: 'main', target_head_at_check: head, target_advanced: false, proofs_state: 'still_valid',
+      },
+    },
+  }
+}
+
+// 合法轻量档（CHORE-110 存在性分层）：只有 dev_handoff 在盘上，其余四类以 evidence_gaps 声明缺失。
+function seedLightweightChain(root, runDir) {
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf-8' }).trim()
+  const branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: root, encoding: 'utf-8' }).trim()
+  const f = join(runDir, 'seed-dev_handoff.json')
+  writeFileSync(f, JSON.stringify({
+    summary: 's', outcome: 'handoff_ready', changes: [{ area: 'x.mjs', description: 'd' }], self_check: [{ check: 'c', result: 'pass' }],
+  }))
+  const r = run(['write', runDir, 'dev_handoff', f, '--produced-by', 'test-suite', '--stage', 'dev'])
+  assert.equal(r.code, 0, `dev_handoff 夹具写入失败：${r.out}`)
+  const gap = (reason) => ({ reason, acknowledged_by: 'human:song', acknowledged_at: '2026-09-19T00:00:00Z' })
+  return {
+    head,
+    branch,
+    assembled: {
+      dev_handoff_ref: 'dev_handoff.a1.json',
+      integration_checkpoint: {
+        target_ref: 'main', target_head_at_check: head, target_advanced: false, proofs_state: 'still_valid',
+      },
+      evidence_gaps: {
+        requirements_baseline: gap('轻量路线未设独立基线记录'),
+        design_package: gap('轻量路线未设独立设计包'),
+        review_proof: gap('轻量路线未设独立评审节点'),
+        test_proof: gap('轻量路线未设独立测试节点'),
+      },
+    },
+  }
+}
+
 test('write：组装信封、校验并落盘，回写 run.json stage/attempt', () => {
   const { runDir } = makeRunDir()
   const payload = join(runDir, 'payload.json')
@@ -425,13 +497,8 @@ test('archive：--separate-git-dir 布局下主检出经 worktree list 推导，
 
 test('write：awaiting→decided 成熟刷新禁止改写 assembled（签收对呈递版本）', () => {
   const { root, runDir } = makeRunDir()
-  const realHead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf-8' }).trim()
-  const realBranch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: root, encoding: 'utf-8' }).trim()
-  const assembled = {
-    requirements_baseline_ref: 'r', design_package_ref: 'd', dev_handoff_ref: 'v',
-    review_proof_ref: 'rp', test_proof_ref: 'tp',
-    integration_checkpoint: { target_ref: 'main', target_head_at_check: realHead, target_advanced: false, proofs_state: 'still_valid' },
-  }
+  // 签收写入前会跑整链 → 必须先建一条真实证据链（WFM-73）
+  const { head: realHead, branch: realBranch, assembled } = seedFullChain(root, runDir)
   const mk = (name, status, extra = {}) => {
     const f = join(runDir, name)
     writeFileSync(f, JSON.stringify({ status, assembled, ...extra }))
@@ -440,7 +507,7 @@ test('write：awaiting→decided 成熟刷新禁止改写 assembled（签收对�
   // awaiting 写入
   assert.equal(run(['write', runDir, 'acceptance_package', mk('a1.json', 'awaiting_decision'), '--produced-by', 'test-suite', '--stage', 'human_acceptance']).code, 0)
   // decided 且 assembled 不变 → 允许成熟刷新
-  assert.equal(run(['write', runDir, 'acceptance_package', mk('a2.json', 'decided', { decision: 'accept', decided_by: 'x', decided_at: '2026-08-30T08:00:00Z', verified_branch: realBranch, verified_head: realHead }), '--produced-by', 'test-suite', '--stage', 'human_acceptance']).code, 0)
+  assert.equal(run(['write', runDir, 'acceptance_package', mk('a2.json', 'decided', { decision: 'accept', decided_by: 'x', decided_at: '2099-01-01T00:00:00Z', verified_branch: realBranch, verified_head: realHead }), '--produced-by', 'test-suite', '--stage', 'human_acceptance']).code, 0)
 })
 
 test('write：awaiting→decided 改写 assembled 拒绝', () => {
@@ -459,7 +526,7 @@ test('write：awaiting→decided 改写 assembled 拒绝', () => {
   }
   run(['write', runDir, 'acceptance_package', mk('a1.json', 'awaiting_decision'), '--produced-by', 'test-suite', '--stage', 'human_acceptance'])
   // decided 且 assembled 被改 → 拒绝
-  const r = run(['write', runDir, 'acceptance_package', mk('a2.json', 'decided', { assembled: { ...assembled, review_proof_ref: 'tampered' }, decision: 'accept', decided_by: 'x', decided_at: '2026-08-30T08:00:00Z', verified_branch: realBranch, verified_head: realHead }), '--produced-by', 'test-suite', '--stage', 'human_acceptance'])
+  const r = run(['write', runDir, 'acceptance_package', mk('a2.json', 'decided', { assembled: { ...assembled, review_proof_ref: 'tampered' }, decision: 'accept', decided_by: 'x', decided_at: '2099-01-01T00:00:00Z', verified_branch: realBranch, verified_head: realHead }), '--produced-by', 'test-suite', '--stage', 'human_acceptance'])
   assert.equal(r.code, 1)
   assert.match(r.out, /不得改写已呈递的 assembled/)
 })
@@ -552,7 +619,18 @@ test('closeout：引用验收包交叉校验（未决/reject/错配/跨 Run 全�
   const rMismatch = writeCloseout('accept')
   assert.equal(rMismatch.code, 1)
   assert.match(rMismatch.out, /acceptance_outcome/)
-  // 一致 → 放行
+  // 一致 → 放行（WFM-73 起收口也会跑整链，故此处必须是真实证据链 + 合法已签包）
+  const chain = seedFullChain(root, runDir)
+  const seededRun = JSON.parse(readFileSync(join(runDir, 'dev_handoff.a1.json'), 'utf-8')).run
+  writeFileSync(ap, JSON.stringify({
+    record_type: 'acceptance_package', record_version: 'v0.1.8', created_at: '2026-12-12T00:00:00Z',
+    produced_by: 'human:song', run: seededRun,
+    payload: {
+      status: 'decided', assembled: chain.assembled, decision: 'conditional_pass',
+      decided_by: 'human:song', decided_at: '2099-01-01T00:00:00Z', feedback: 'f',
+      verified_branch: chain.branch, verified_head: chain.head,
+    },
+  }))
   const rOk = run(['write', runDir, 'closeout_summary', (() => { const f = join(runDir, 'co-ok.json'); writeFileSync(f, JSON.stringify({ deliverables: ['x'], integration: { pr: '#1', checkpoint: 'c' }, acceptance_package_ref: 'acceptance_package.a1.json', acceptance_outcome: 'conditional_pass', records_retained: true, leftovers: ['下次定义：优化意见'] })); return f })(), '--produced-by', 'test-suite', '--stage', 'closeout'])
   assert.equal(rOk.code, 0, rOk.out)
 })
@@ -681,13 +759,14 @@ const GAPS = {
 
 test('write：轻量档验收包（缺 review/test + evidence_gaps）可登记并落盘', () => {
   const { root, runDir } = makeRunDir()
-  const realHead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf-8' }).trim()
+  // 合法轻量档：dev_handoff 必须在盘上，其余四类以 evidence_gaps 声明缺失（CHORE-110）
+  const chain = seedLightweightChain(root, runDir)
   const payload = join(runDir, 'ap-light.json')
   writeFileSync(payload, JSON.stringify({
     status: 'decided',
-    assembled: { requirements_baseline_ref: 'requirements_baseline.a1.json', dev_handoff_ref: 'dev_handoff.a1.json', integration_checkpoint: CKPT, evidence_gaps: GAPS },
-    decision: 'accept', decided_by: 'human:song', decided_at: '2026-09-19T01:00:00Z',
-    decided_by_evidence: 'closeout.md §验收', verified_branch: 'dev-cwf-test-01', verified_head: realHead,
+    assembled: chain.assembled,
+    decision: 'accept', decided_by: 'human:song', decided_at: '2099-01-01T00:00:00Z',
+    decided_by_evidence: 'closeout.md §验收', verified_branch: chain.branch, verified_head: chain.head,
   }))
   const r = run(['write', runDir, 'acceptance_package', payload, '--produced-by', 'test-suite', '--stage', 'human_acceptance'])
   assert.equal(r.code, 0, r.out)
@@ -712,7 +791,7 @@ test('write：轻量档缺 evidence_gaps 声明时被 schema 拒绝（不许静�
 
 test('write：签收 decided 时刷新已归档摘要，让签署人进永久层（CHORE-36 类回归）', () => {
   const { root, runDir } = makeRunDir()
-  const realHead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf-8' }).trim()
+  const chain = seedLightweightChain(root, runDir)
   const archDir = join(root, 'docs/tasks/archive/999')
   mkdirSync(archDir, { recursive: true })
   // 收口时生成的旧快照：签收发生在后，摘要停在 null——本次 write 必须把它刷回来
@@ -722,9 +801,9 @@ test('write：签收 decided 时刷新已归档摘要，让签署人进永久层
   const payload = join(runDir, 'ap.json')
   writeFileSync(payload, JSON.stringify({
     status: 'decided',
-    assembled: { dev_handoff_ref: 'dev_handoff.a1.json', integration_checkpoint: CKPT, evidence_gaps: GAPS },
-    decision: 'accept', decided_by: 'human:song', decided_at: '2026-09-19T01:00:00Z',
-    decided_by_evidence: 'closeout.md §验收', verified_branch: 'dev-cwf-test-01', verified_head: realHead,
+    assembled: chain.assembled,
+    decision: 'accept', decided_by: 'human:song', decided_at: '2099-01-01T00:00:00Z',
+    decided_by_evidence: 'closeout.md §验收', verified_branch: chain.branch, verified_head: chain.head,
   }))
   const r = run(['write', runDir, 'acceptance_package', payload, '--produced-by', 'test-suite', '--stage', 'human_acceptance'])
   assert.equal(r.code, 0, r.out)
@@ -776,4 +855,158 @@ test('摘要：无验收包时显式标 no_record 并给成因，不再静默 nu
   assert.equal(summaryJson.decided_by, null)
   assert.equal(summaryJson.acceptance_state, 'no_record')
   assert.match(summaryJson.acceptance_note, /evidence_gaps/)
+})
+
+// ── WFM-73：签收/收口写入前整链校验 ──────────────────────────────────────
+function makeDivergentOrigin(root) {
+  // 造一个 origin/main 指向「与 checkpoint 记录不同的提交」：用于区分「实况口径」与「快照口径」。
+  // 实况口径会判 checkpoint 过期；快照口径根本不看实时 target。
+  const bare = mkdtempSync(join(tmpdir(), 'cwf-origin-'))
+  execFileSync('git', ['init', '-q', '--bare', bare])
+  const seed = mkdtempSync(join(tmpdir(), 'cwf-origin-seed-'))
+  execFileSync('git', ['init', '-q', '-b', 'main', seed])
+  execFileSync('git', ['config', 'user.email', 't@t'], { cwd: seed })
+  execFileSync('git', ['config', 'user.name', 't'], { cwd: seed })
+  writeFileSync(join(seed, 'seed.txt'), 's')
+  execFileSync('git', ['add', '-A'], { cwd: seed })
+  execFileSync('git', ['commit', '-q', '-m', 'seed'], { cwd: seed })
+  execFileSync('git', ['remote', 'add', 'origin', bare], { cwd: seed })
+  execFileSync('git', ['push', '-q', 'origin', 'main'], { cwd: seed })
+  execFileSync('git', ['remote', 'add', 'origin', bare], { cwd: root })
+  execFileSync('git', ['fetch', '-q', 'origin', 'main'], { cwd: root })
+}
+
+test('WFM-73：awaiting_decision 写入不触发整链（缺链也照旧落盘）', () => {
+  const { runDir } = makeRunDir()
+  const f = join(runDir, 'a-await.json')
+  writeFileSync(f, JSON.stringify({
+    status: 'awaiting_decision',
+    assembled: {
+      requirements_baseline_ref: '不存在.json', design_package_ref: '也不存在.json', dev_handoff_ref: '同样不存在.json',
+      review_proof_ref: 'nope.json', test_proof_ref: 'nope2.json',
+      integration_checkpoint: { target_ref: 'main', target_head_at_check: 'abc', target_advanced: false, proofs_state: 'still_valid' },
+    },
+  }))
+  const r = run(['write', runDir, 'acceptance_package', f, '--produced-by', 'test-suite', '--stage', 'human_acceptance'])
+  assert.equal(r.code, 0, r.out)
+  assert.ok(existsSync(join(runDir, 'acceptance_package.a1.json')))
+})
+
+test('WFM-73：签收按实况判——checkpoint 过期时拒写，且不落盘、index 不变', () => {
+  const { root, runDir } = makeRunDir()
+  const chain = seedFullChain(root, runDir)
+  makeDivergentOrigin(root)
+  const indexPath = join(runDir, 'index.json')
+  const before = readFileSync(indexPath, 'utf-8')
+  const f = join(runDir, 'ap-decided.json')
+  writeFileSync(f, JSON.stringify({
+    status: 'decided', assembled: chain.assembled, decision: 'accept',
+    decided_by: 'human:song', decided_at: '2099-01-01T00:00:00Z',
+    verified_branch: chain.branch, verified_head: chain.head,
+  }))
+  const r = run(['write', runDir, 'acceptance_package', f, '--produced-by', 'test-suite', '--stage', 'human_acceptance'])
+  assert.equal(r.code, 1, r.out)
+  assert.match(r.out, /写入前整链校验未通过/)
+  assert.match(r.out, /checkpoint 过期/)
+  // 不落盘、index 不变
+  assert.equal(existsSync(join(runDir, 'acceptance_package.a1.json')), false)
+  assert.equal(readFileSync(indexPath, 'utf-8'), before)
+})
+
+test('WFM-73：签收校验的是本轮待写 payload（decided_at 倒挂被⑬拦住）', () => {
+  const { root, runDir } = makeRunDir()
+  const chain = seedFullChain(root, runDir)
+  const f = join(runDir, 'ap-backdate.json')
+  writeFileSync(f, JSON.stringify({
+    status: 'decided', assembled: chain.assembled, decision: 'accept',
+    decided_by: 'human:song',
+    // 早于所验提交：只有「本轮待写的 decided payload」参与校验才会被发现；
+    // 若误读盘上 awaiting_decision，⑬ 会报「未评估」而静默放行
+    decided_at: '2020-01-01T00:00:00Z',
+    verified_branch: chain.branch, verified_head: chain.head,
+  }))
+  const r = run(['write', runDir, 'acceptance_package', f, '--produced-by', 'test-suite', '--stage', 'human_acceptance'])
+  assert.equal(r.code, 1, r.out)
+  assert.match(r.out, /时间序/)
+})
+
+test('WFM-73：收口引用已签包按签收时点快照判——target 前进不拒写', () => {
+  const { root, runDir } = makeRunDir()
+  const chain = seedFullChain(root, runDir)
+  makeDivergentOrigin(root)
+  const apPath = join(runDir, 'acceptance_package.a1.json')
+  const seededRun = JSON.parse(readFileSync(join(runDir, 'dev_handoff.a1.json'), 'utf-8')).run
+  writeFileSync(apPath, JSON.stringify({
+    record_type: 'acceptance_package', record_version: 'v0.1.8', created_at: '2026-12-12T00:00:00Z',
+    produced_by: 'human:song', run: seededRun,
+    payload: {
+      status: 'decided', assembled: chain.assembled, decision: 'accept',
+      decided_by: 'human:song', decided_at: '2099-01-01T00:00:00Z',
+      verified_branch: chain.branch, verified_head: chain.head,
+    },
+  }))
+  writeFileSync(join(runDir, 'index.json'), JSON.stringify({ acceptance_package: 'acceptance_package.a1.json' }, null, 2))
+  const f = join(runDir, 'co.json')
+  writeFileSync(f, JSON.stringify({
+    deliverables: ['x'], integration: { pr: '#1', checkpoint: 'c' },
+    acceptance_package_ref: 'acceptance_package.a1.json', acceptance_outcome: 'accept', records_retained: true,
+  }))
+  const r = run(['write', runDir, 'closeout_summary', f, '--produced-by', 'test-suite', '--stage', 'closeout'])
+  assert.equal(r.code, 0, r.out)
+  assert.match(r.out, /整链校验通过/)
+})
+
+test('WFM-73：引擎无法评估时失败关闭（缺 index.json 也不得放行）', () => {
+  const { runDir } = makeRunDir()
+  // 不 seed 任何前置记录：引擎读 index.json 会失败 → 必须 fail closed 而不是当作通过
+  const f = join(runDir, 'ap-x.json')
+  writeFileSync(f, JSON.stringify({
+    status: 'decided',
+    assembled: {
+      dev_handoff_ref: 'dev_handoff.a1.json',
+      integration_checkpoint: { target_ref: 'main', target_head_at_check: 'abc', target_advanced: false, proofs_state: 'still_valid' },
+      evidence_gaps: {
+        requirements_baseline: { reason: 'r', acknowledged_by: 'human:song', acknowledged_at: '2026-09-19T00:00:00Z' },
+        design_package: { reason: 'r', acknowledged_by: 'human:song', acknowledged_at: '2026-09-19T00:00:00Z' },
+        review_proof: { reason: 'r', acknowledged_by: 'human:song', acknowledged_at: '2026-09-19T00:00:00Z' },
+        test_proof: { reason: 'r', acknowledged_by: 'human:song', acknowledged_at: '2026-09-19T00:00:00Z' },
+      },
+    },
+    decision: 'accept', decided_by: 'human:song', decided_at: '2099-01-01T00:00:00Z',
+    decided_by_evidence: 'e', verified_branch: 'dev-cwf-test-01',
+    verified_head: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: runDir, encoding: 'utf-8' }).trim(),
+  }))
+  const r = run(['write', runDir, 'acceptance_package', f, '--produced-by', 'test-suite', '--stage', 'human_acceptance'])
+  assert.equal(r.code, 1, r.out)
+  assert.match(r.out, /校验无法执行|写入前整链校验未通过/)
+})
+
+test('WFM-73：收口时交付物已被 target 删除 → 拒写（R-9 的另一半）', () => {
+  const { root, runDir } = makeRunDir()
+  // 交付文件在签收快照上存在，但目标分支上没有 → 收口按快照口径判「交付物已被删除」
+  writeFileSync(join(root, 'x.mjs'), 'x')
+  execFileSync('git', ['add', '-A'], { cwd: root })
+  execFileSync('git', ['commit', '-q', '-m', 'deliver x'], { cwd: root })
+  const chain = seedFullChain(root, runDir)
+  makeDivergentOrigin(root)
+  const seededRun = JSON.parse(readFileSync(join(runDir, 'dev_handoff.a1.json'), 'utf-8')).run
+  writeFileSync(join(runDir, 'acceptance_package.a1.json'), JSON.stringify({
+    record_type: 'acceptance_package', record_version: 'v0.1.8', created_at: '2026-12-12T00:00:00Z',
+    produced_by: 'human:song', run: seededRun,
+    payload: {
+      status: 'decided', assembled: chain.assembled, decision: 'accept',
+      decided_by: 'human:song', decided_at: '2099-01-01T00:00:00Z',
+      verified_branch: chain.branch, verified_head: chain.head,
+    },
+  }))
+  writeFileSync(join(runDir, 'index.json'), JSON.stringify({ acceptance_package: 'acceptance_package.a1.json' }, null, 2))
+  const f = join(runDir, 'co-del.json')
+  writeFileSync(f, JSON.stringify({
+    deliverables: ['x'], integration: { pr: '#1', checkpoint: 'c' },
+    acceptance_package_ref: 'acceptance_package.a1.json', acceptance_outcome: 'accept', records_retained: true,
+  }))
+  const r = run(['write', runDir, 'closeout_summary', f, '--produced-by', 'test-suite', '--stage', 'closeout'])
+  assert.equal(r.code, 1, r.out)
+  assert.match(r.out, /交付物已被目标分支删除/)
+  assert.equal(existsSync(join(runDir, 'closeout_summary.a1.json')), false)
 })
