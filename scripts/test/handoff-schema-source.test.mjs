@@ -510,3 +510,120 @@ test('第2轮阻断项2：解析链对哈希不一致的副本降级为来源不
   assert.equal(r.frozen, true, '仍按该副本内容校验，但明确不带来源归属')
   assert.ok(r.warnings.some((w) => /哈希不一致/.test(w)))
 })
+
+// ── 第 3 轮阻断项：哈希不符时提示的恢复指令必须真的能走通 ─────────────────
+
+/** 造一个「旁车完整但哈希与副本不符」的现场。 */
+function makeHashMismatchRun(root, runId = 'wfm-79-x') {
+  const runDir = makeRunDir(root, runId)
+  writeFileSync(join(runDir, 'handoff.schema.json'), JSON.stringify({ preserved: 'content' }))
+  writeFileSync(runSchemaProvenancePath(runDir), JSON.stringify({
+    source: SOURCE.REPO_SOURCE,
+    plugin_version: null,
+    frozen_at: '2026-01-01T00:00:00.000Z',
+    sha256: 'deadbeef'.repeat(8),
+  }))
+  return runDir
+}
+
+test('第3轮阻断项：哈希不符时按提示加领养开关可以真正恢复', () => {
+  const root = makeRepo()
+  const runDir = makeHashMismatchRun(root)
+  const before = readFileSync(join(runDir, 'handoff.schema.json'))
+
+  // 1) 不带领养：报错，且诊断里给出的正是 --adopt-orphan-schema
+  let message = ''
+  assert.throws(
+    () => provisionRunSchemaCopy(runDir, { repoRoot: root }),
+    (e) => { message = e.message; return /哈希不一致/.test(e.message) },
+  )
+  assert.match(message, /--adopt-orphan-schema/, '诊断必须指向实际可用的恢复参数')
+
+  // 2) 按提示加开关重试：必须成功，而不是再报同一个错
+  const adopted = provisionRunSchemaCopy(runDir, { repoRoot: root, adoptOrphan: true })
+
+  assert.equal(adopted.created, false)
+  assert.equal(adopted.adopted_orphan, true)
+  assert.deepEqual(readFileSync(join(runDir, 'handoff.schema.json')), before, '领养不得改写副本字节')
+
+  // 3) 恢复后再次复用应当顺畅通过（不再是不可采信状态）
+  const reused = provisionRunSchemaCopy(runDir, { repoRoot: root })
+  assert.equal(reused.created, false)
+  assert.equal(reused.sha256, adopted.sha256)
+})
+
+test('第3轮阻断项：哈希不符领养后来源按字节比对决定，并作废旧记录', () => {
+  const root = makeRepo()
+  const runDir = makeHashMismatchRun(root)
+
+  const adopted = provisionRunSchemaCopy(runDir, { repoRoot: root, adoptOrphan: true })
+  // 副本是伪造内容，与当前仓库真源不同 → 来源不可核实
+  assert.equal(adopted.source, SOURCE.UNKNOWN)
+  assert.equal(adopted.plugin_version, null)
+
+  const prov = JSON.parse(readFileSync(runSchemaProvenancePath(runDir), 'utf-8'))
+  assert.equal(prov.adopted_orphan, true)
+  assert.match(prov.note, /记录已作废/, '须说明旧的失真记录已作废')
+  assert.equal(prov.source, SOURCE.UNKNOWN)
+})
+
+test('第3轮阻断项：CLI 按提示加 --adopt-orphan-schema 能完成初始化', () => {
+  const root = makeRepo()
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: root })
+  execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: root })
+  execFileSync('git', ['remote', 'add', 'origin', 'https://example.com/org/proj.git'], { cwd: root })
+
+  const runId = 'wfm-79-hm'
+  makeHashMismatchRun(root, runId)
+
+  // 第一次：报错并提示恢复参数
+  const first = spawnSync('node', [join(repo, 'scripts/cwf-run-init.mjs'), 'T-1', runId, '--local-base'], {
+    cwd: root, encoding: 'utf-8',
+  })
+  const firstOut = `${first.stdout || ''}${first.stderr || ''}`
+  assert.notEqual(first.status, 0)
+  assert.match(firstOut, /哈希不一致/)
+  assert.match(firstOut, /--adopt-orphan-schema/)
+
+  // 第二次：照做就能完成（正是审查指出的失效点）
+  const second = spawnSync('node', [join(repo, 'scripts/cwf-run-init.mjs'), 'T-1', runId, '--local-base', '--adopt-orphan-schema'], {
+    cwd: root, encoding: 'utf-8',
+  })
+  assert.equal(second.status, 0, `按提示重试应成功：${second.stderr}`)
+
+  const run = JSON.parse(readFileSync(join(root, '.agent-runs', runId, 'run.json'), 'utf-8'))
+  assert.equal(run.handoff_schema.adopted_orphan, true)
+  assert.equal(run.handoff_schema.source_verified, false)
+})
+
+// ── 第 3 轮建议项：解析链区分「旁车缺失」与「旁车无效」 ────────────────────
+
+test('第3轮建议项：无效旁车不被折叠成无旁车，须显式告警', () => {
+  const root = makeRepo()
+  const runDir = makeRunDir(root)
+  writeFileSync(join(runDir, 'handoff.schema.json'), readFileSync(schemaSrc))
+  writeFileSync(runSchemaProvenancePath(runDir), '{}') // 存在但无效
+
+  const r = resolveSchemaForRun(runDir, { repoRoot: root })
+
+  assert.equal(r.source, SOURCE.UNKNOWN, '无效旁车不得退化成 run_copy')
+  assert.equal(r.plugin_version, null)
+  assert.ok(
+    r.warnings.some((w) => /不可采信/.test(w)),
+    '必须告警说明来源记录坏了，而不是静默当作无旁车',
+  )
+  // 仍按副本内容校验（日常校验不阻断），但结论不附带来源归属
+  assert.equal(r.frozen, true)
+  assert.ok(r.buffer)
+})
+
+test('第3轮建议项：旁车缺失（历史形态）不产生「不可采信」告警', () => {
+  const root = makeRepo()
+  const runDir = makeRunDir(root)
+  writeFileSync(join(runDir, 'handoff.schema.json'), readFileSync(schemaSrc))
+  // 没有旁车：建副本机制之前的历史 Run 形态
+
+  const r = resolveSchemaForRun(runDir, { repoRoot: root })
+  assert.equal(r.frozen, true)
+  assert.equal(r.warnings.filter((w) => /不可采信/.test(w)).length, 0)
+})

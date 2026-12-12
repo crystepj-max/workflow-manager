@@ -196,10 +196,20 @@ export function resolveSchemaForRun(runDir, opts = {}) {
   const runCopy = runSchemaCopyPath(runDir)
   const runCopyBuf = readIfExists(runCopy)
   if (runCopyBuf) {
-    // 副本的溯源以旁车记录为准（冻结态，不重算）
-    const prior = readRunSchemaProvenance(runDir)
+    // 副本的溯源以旁车记录为准（冻结态，不重算）。
+    // 区分「旁车缺失」与「旁车存在但无效」：前者只是历史形态（建副本机制之前建立），
+    // 后者意味着记录坏了或被改过，必须告警而不是悄悄折叠成无旁车（审查第 3 轮建议项）。
+    const inspected = inspectRunSchemaProvenance(runDir)
+    const prior = inspected.status === 'ok' ? inspected.record : null
     let source = prior?.source || SOURCE.RUN_COPY
     const sha256 = sha256Of(runCopyBuf)
+    if (inspected.status === 'invalid') {
+      warnings.push(
+        `${RUN_SCHEMA_PROVENANCE_FILENAME} 不可采信（${inspected.reason}）：`
+        + '来源与插件版本不再可核对，已按「来源不可核实」处理。请确认该副本是否在冻结后被改动过。',
+      )
+      source = SOURCE.UNKNOWN
+    }
     // 旁车记录的哈希与副本不一致 ⇒ 记录不再代表这份副本，来源按不可核实处理并告警，
     // 不沿用旧版本号（否则会把当前内容冒充成旧版规则）。
     if (prior && prior.sha256 !== sha256) {
@@ -361,15 +371,28 @@ export function provisionRunSchemaCopy(runDir, opts = {}) {
     // 只校验「文件存在」会让空对象或篡改后的副本沿用旧版本与冻结时间（审查第 2 轮阻断项 2）。
     if (inspected.status === 'ok') {
       if (actualSha && inspected.record.sha256 !== actualSha) {
-        throw new Error(
-          `schema 副本与来源记录的哈希不一致（${dest}）。\n`
-          + `  副本当前 sha256：${actualSha}\n`
-          + `  记录里 sha256：   ${inspected.record.sha256}\n`
-          + '副本在冻结后被动过，来源记录不再能代表它的内容。\n'
-          + '恢复方式（二选一）：\n'
-          + '  1) 确认以当前副本为准并重建：删除该 run 目录后重新执行 cwf-run-init；\n'
-          + '  2) 确认保留这份副本：加 --adopt-orphan-schema 重新执行（会保留字节并把来源标为未知或当前真源，见提示）。',
-        )
+        // 哈希不符 = 记录不再代表这份副本。此时同样是「来源不可核实」，
+        // 必须与孤立副本走同一条恢复通道：否则提示让人加 --adopt-orphan-schema，
+        // 加了却在读到该开关之前就抛错，操作员按指令无法恢复（审查第 3 轮阻断项）。
+        if (!opts.adoptOrphan) {
+          throw new Error(
+            `schema 副本与来源记录的哈希不一致（${dest}）。\n`
+            + `  副本当前 sha256：${actualSha}\n`
+            + `  记录里 sha256：   ${inspected.record.sha256}\n`
+            + '副本在冻结后被动过（或来源记录写错了），该记录不再能代表它的内容。\n'
+            + '恢复方式（二选一）：\n'
+            + '  1) 确认以当前副本为准并重建：删除该 run 目录后重新执行 cwf-run-init；\n'
+            + '  2) 确认保留这份副本：加 --adopt-orphan-schema 重新执行（副本字节不变，'
+            + '来源按能否核实分别标注，领养事实会写入 run.json）。',
+          )
+        }
+        // 落到下方统一的领养逻辑：保留字节，按与当前真源的字节比对决定归属
+        return adoptExistingCopy(runDir, dest, existing, {
+          ...opts,
+          adoptReason: 'hash_mismatch',
+          supersededSha256: inspected.record.sha256,
+          supersededSource: inspected.record.source,
+        })
       }
       return {
         created: false,
@@ -396,46 +419,8 @@ export function provisionRunSchemaCopy(runDir, opts = {}) {
       )
     }
 
-    // 显式领养：保留副本字节不变。归属规则的关键是**只有字节确实等于当前真源时**，
-    // 才能把来源归到当前插件版本/仓库真源；否则那只是「旧内容套上新标签」（审查第 2 轮阻断项 1）。
-    const now = opts.now ? opts.now() : new Date()
-    const origin = pickSourceForProvision(runDir, opts)
-    const bytesMatchCurrent = actualSha !== null && sha256Of(origin.buffer) === actualSha
-    const provenance = bytesMatchCurrent
-      ? {
-          source: origin.source,
-          plugin_version: origin.plugin_version,
-          sha256: actualSha,
-          frozen_at: now.toISOString(),
-          adopted_orphan: true,
-          note: '领养时副本字节与当前真源一致，来源可如实归到当前真源层级。',
-        }
-      : {
-          // 字节与当前真源不同：来源不可核实，如实标 unknown，绝不冒充当前版本
-          source: SOURCE.UNKNOWN,
-          plugin_version: null,
-          sha256: actualSha,
-          frozen_at: now.toISOString(),
-          adopted_orphan: true,
-          note: '领养时副本字节与当前真源不一致：该副本的原来源已不可核实，故来源记为 unknown；'
-            + '内容沿用中断前版本，审计时以 sha256 为准。',
-        }
-    writeRunSchemaProvenance(runDir, provenance)
-    return {
-      created: false,
-      path: dest,
-      source: provenance.source,
-      sha256: actualSha,
-      plugin_version: provenance.plugin_version,
-      frozen_at: provenance.frozen_at,
-      adopted_orphan: true,
-      warnings: [
-        bytesMatchCurrent
-          ? '已按 --adopt-orphan-schema 领养孤立副本：副本字节与当前真源一致，来源如实记为当前真源层级。'
-          : '已按 --adopt-orphan-schema 领养孤立副本：副本字节与当前真源**不一致**，来源无法核实，已记为 unknown；'
-            + '该副本按旧内容冻结，审计时以 sha256 为准。',
-      ],
-    }
+    // 显式领养：保留副本字节不变（详见 adoptExistingCopy）
+    return adoptExistingCopy(runDir, dest, existing, opts)
   }
 
   const now = opts.now ? opts.now() : new Date()
@@ -471,6 +456,74 @@ function writeRunSchemaProvenance(runDir, record) {
     runSchemaProvenancePath(runDir),
     JSON.stringify({ ...record, recorded_at: new Date().toISOString() }, null, 2) + '\n',
   )
+}
+
+/**
+ * 显式领养既有的 schema 副本：保留字节不变，只重写来源记录。
+ *
+ * 归属规则的关键是：**只有字节确实等于当前真源时**，才能把来源归到当前插件版本
+ * 或仓库真源；否则那只是「旧内容套上新标签」（审查第 2 轮阻断项 1）。
+ *
+ * 这条路径同时承担两种入口，二者都必须能走通——否则诊断给出的恢复指令失效
+ * （审查第 3 轮阻断项）：
+ *   - 孤立副本：有字节、无（或不完整的）来源记录；
+ *   - 哈希不符：来源记录齐全但与副本字节对不上。
+ *
+ * @param {string} runDir
+ * @param {string} dest            副本路径
+ * @param {Buffer|null} existing   副本字节（保留原样）
+ * @param {object} opts            透传的 provision 选项；`adoptReason` 区分入口
+ */
+function adoptExistingCopy(runDir, dest, existing, opts = {}) {
+  const now = opts.now ? opts.now() : new Date()
+  const actualSha = existing ? sha256Of(existing) : null
+  const origin = pickSourceForProvision(runDir, opts)
+  const bytesMatchCurrent = actualSha !== null && sha256Of(origin.buffer) === actualSha
+  const hashMismatch = opts.adoptReason === 'hash_mismatch'
+
+  const baseNote = hashMismatch
+    ? `领养前来源记录与副本哈希不符（记录中为 ${String(opts.supersededSha256).slice(0, 12)}…，`
+      + `归属曾记为 ${opts.supersededSource ?? '未知'}），该记录已作废。`
+    : ''
+
+  const provenance = bytesMatchCurrent
+    ? {
+        source: origin.source,
+        plugin_version: origin.plugin_version,
+        sha256: actualSha,
+        frozen_at: now.toISOString(),
+        adopted_orphan: true,
+        note: baseNote + '领养时副本字节与当前真源一致，来源可如实归到当前真源层级。',
+      }
+    : {
+        // 字节与当前真源不同：来源不可核实，如实标 unknown，绝不冒充当前版本
+        source: SOURCE.UNKNOWN,
+        plugin_version: null,
+        sha256: actualSha,
+        frozen_at: now.toISOString(),
+        adopted_orphan: true,
+        note: baseNote
+          + '领养时副本字节与当前真源不一致：该副本的原来源已不可核实，故来源记为 unknown；'
+          + '内容沿用中断前版本，审计时以 sha256 为准。',
+      }
+  writeRunSchemaProvenance(runDir, provenance)
+
+  const what = hashMismatch ? '哈希不符的副本' : '孤立副本'
+  return {
+    created: false,
+    path: dest,
+    source: provenance.source,
+    sha256: actualSha,
+    plugin_version: provenance.plugin_version,
+    frozen_at: provenance.frozen_at,
+    adopted_orphan: true,
+    warnings: [
+      bytesMatchCurrent
+        ? `已按 --adopt-orphan-schema 领养${what}：副本字节与当前真源一致，来源如实记为当前真源层级。`
+        : `已按 --adopt-orphan-schema 领养${what}：副本字节与当前真源**不一致**，来源无法核实，已记为 unknown；`
+          + '该副本按旧内容冻结，审计时以 sha256 为准。',
+    ],
+  }
 }
 
 /**

@@ -27,6 +27,7 @@ node scripts/cwf-run-init.mjs <Multica Task UUID> <run_id>
 - **handoff schema 副本（WFM-79）**：初始化时把 schema 复制一份到 `.agent-runs/<run_id>/handoff.schema.json` 并**全程冻结**；来源（插件资产 / 仓库真源）、插件版本、资产 SHA-256 与建立时间**与副本同步落盘**在 `handoff.schema.provenance.json`，并一并写入 `run.json.handoff_schema`。版本取「资产所属插件包」的版本，与副本来源同源。
 - 若上一次初始化在写完副本、尚未写溯源之间中断，重试会报**孤立副本**可恢复错误：确认可重建就删掉该 run 目录重跑 `cwf-run-init`；需保留原副本则加 `--adopt-orphan-schema`。领养**保留副本字节**，且只有字节与当前真源一致时才把来源归到当前层级；不一致时来源记为 `unknown`、版本置空，并在 `run.json` 持久留下 `adopted_orphan` 与 `source_verified: false`，不冒充当前版本。
 - 复用既有副本前会校验溯源字段完整性与副本哈希：来源记录为空、缺字段或哈希与副本不符时报可恢复错误（哈希不符也可能是冻结后被动过），不会沿用旧版本与旧冻结时间。
+- 上面两类情形（孤立副本、哈希不符）都可以用 `--adopt-orphan-schema` 恢复，二者进入同一套领养逻辑。`cwf-run-init` 会阻断并要求人工选择；日常 `cwf-record write/check` **不阻断**，按副本内容继续校验，但会把「来源不可核实」显式告警出来。
 - run.json 绑定**需求基线版本**（与 Multica Task 的定义元数据一致）；之后不得静默换版。
 - 规范升级不影响正在跑的 Run：副本不会刷新，也不用重新 `run-init`。发现插件资产已升级时**不改写本 Run 副本、不报错阻断**，仅可提示存在新版本。
 - **不再写 `.agent-runs/schema/`**（旧的跨 Run 共享副本位置，会让校验依据取决于「谁最后初始化」）。校验来源顺序见契约 §8.4。
