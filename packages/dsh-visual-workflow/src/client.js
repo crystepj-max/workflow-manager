@@ -3572,12 +3572,13 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const bu = int(state && state.budgetUsed) ?? int(dash && dash.budget_used)
       if (bu !== null) return lbl(bu)
       const unk = () => t('dashReworkUnknown')
-      if (!dsl) return 1 < atts.length ? unk() : t('dashFirstRun')
+      if (!dsl) return 1 < atts.length ? unk() : lbl(0)
       // WFM-595 R1-④：回放核实真实边；目标未执行（证据不足）时如实显示未知。
-      const crEdges = (Array.isArray(dsl.edges) ? dsl.edges : []).filter((e) => e && e.countRound === true && e.from && e.to && e.outcome !== undefined && e.outcome !== null)
+      const crEdges = (dsl.edges || []).filter((e) => e && e.countRound === true && e.from && e.to && e.outcome !== undefined && e.outcome !== null)
       if (!crEdges.length) {
+        if (!(dsl.edges || []).some((e) => e && e.on === 'failure')) return lbl(0)
         const seen = new Set()
-        return atts.some((a) => a && a.node && a.kind !== 'item' && (seen.has(a.node) || !seen.add(a.node))) ? unk() : t('dashFirstRun')
+        return atts.some((a) => a && a.node && (seen.has(a.node) || !seen.add(a.node))) ? unk() : lbl(0)
       }
       const targetsOf = (node, outcome) => new Set(crEdges.filter((e) => String(e.from) === String(node) && String(e.outcome) === String(outcome)).map((e) => String(e.to)))
       const ord = atts.filter((a) => a && a.node && a.kind !== 'item').map((a, i) => ({ a, i }))

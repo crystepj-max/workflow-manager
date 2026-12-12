@@ -1798,13 +1798,7 @@ return {
           dashCache.set(lrId, (async () => {
             const lr = logicalRuns.get(lrId) || null
             const getRun = (rid) => runs.get(String(rid))
-            let store
-            if (lr && (lr.node_attempts || []).some((a) => a && a.kind !== 'item' && !a.evidence_source && !a.retry_kind)) {
-              try {
-                const list = await storeListSemaphore(() => recordsHostCall('list', { logical_run_id: lrId, attempts_only: true }))
-                if (list && list.ok) store = { records: list.attempts || [] }
-              } catch (e) {}
-            }
+            const store = needStore(lr) ? await readStore(lrId) : null
             return [projOf(lr, getRun), rwOf(lr, getRun, store)]
           })())
         }
@@ -1842,14 +1836,7 @@ return {
       record.recovery = (await uiResume()).recoveryPlan(rec, parked)
       const pk = await proj()
       if (pk && typeof pk.reworkSummaryOf === 'function') {
-        let store
-        // WFM-595 R2-②：attempts_only 精简读取，大归档不超 1MiB 输出上限。
-        if ((rec.node_attempts || []).some((a) => a && a.kind !== 'item' && !a.evidence_source && !a.retry_kind)) {
-          try {
-            const list = await recordsHostCall('list', { logical_run_id: id, attempts_only: true })
-            if (list && list.ok) store = { records: list.attempts || [] }
-          } catch (e) {}
-        }
+        const store = needStore(rec) ? await readStore(id) : null
         record.rework = pk.reworkSummaryOf(rec, (rid) => runs.get(String(rid)), store)
       } else record.rework = null
       return { found: true, record }
@@ -2515,6 +2502,20 @@ return {
       dir: 'records_dir', dirField: 'recordsDir', noHome: '无法解析 DSH Home：records 目录不可用',
       graceMs: 30000, maxBytes: 1024 * 1024,
     })
+    // WFM-595 审查 R4-②：补齐只针对缺标记的调用记录（含无法分类的旧索引）；
+    // item / logical 汇总 / 机械步骤在生成器中本就没有 retry_kind，不触发查询。
+    const needStore = (lr) => !!(lr && (lr.node_attempts || []).some((a) => a && !a.evidence_source && !a.retry_kind && (a.kind === 'call' || !a.kind)))
+    // WFM-595 审查 R4-①：按页读取逐次摘要（每页 ≤1000 条），多段大归档恒低于 1 MiB。
+    const readStore = async (id) => {
+      const rows = []
+      for (let off = 0; ;) {
+        const r = await storeListSemaphore(() => recordsHostCall('list', { logical_run_id: id, attempts_only: true, offset: off }))
+        if (!r || !r.ok) return rows.length ? { records: rows } : null
+        rows.push(...(r.attempts || []))
+        if (r.next_offset == null) return { records: rows }
+        off = r.next_offset
+      }
+    }
     // WFM-595 R2：Store 补齐查询限流（≤2 并发）。
     const storeListSemaphore = (() => {
       let active = 0

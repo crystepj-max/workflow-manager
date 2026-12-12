@@ -448,6 +448,10 @@ export function recordsList(input) {
   // retry_kind / kind / outcome），跳过全量正文与 coverage 计算，避免大归档超出
   // 1 MiB 输出上限导致补齐失败；只读，不影响其它调用方的完整响应。
   const attemptsOnly = input && input.attempts_only === true
+  // WFM-595 审查 R4-①：attempts_only 支持分页（offset/limit，默认 1000 条/页），
+  // 多段大归档按页读取，单次响应恒低于宿主 1 MiB 采集上限。
+  const pageLimit = attemptsOnly ? Math.max(1, Math.min(2000, Number(input.limit) || 1000)) : 0
+  const pageOffset = attemptsOnly ? Math.max(0, Number(input.offset) || 0) : 0
   const records = attemptsOnly ? [] : allRecords(store).map((rec) => recordView(store, rec))
   // 逐次 attempt 视图（LOC-029 稳定查询接口）：按 Run 全量，支持 node / attempt_id 过滤；
   // 同一 attempt 多 Revision 时取最新（如 running → completed / interrupted）。
@@ -474,7 +478,8 @@ export function recordsList(input) {
   }
   // 调用序正序：段内按 attempt 序号排序；「最新索引」由最后一次赋值自然胜出
   found.sort((a, b) => (a.v.segment - b.v.segment) || (attK(a.v.attempt_id) - attK(b.v.attempt_id)))
-  for (const { v, ref } of found) {
+  const pageRows = attemptsOnly ? found.slice(pageOffset, pageOffset + pageLimit) : found
+  for (const { v, ref } of pageRows) {
     // WFM-595 审查 R3-①：attempts_only 模式返回最小摘要（仅宿主补齐 retry_kind 所需
     // 6 字段），4,096 条上限归档约 0.5MB，稳在 1MiB 采集上限内；不影响完整模式。
     attempts.push(attemptsOnly
@@ -520,7 +525,8 @@ export function recordsList(input) {
     found: true,
     logical_run_id: String(logical_run_id),
     logical_run_ref: meta.logical_run_ref,
-    record_count: attemptsOnly ? attempts.length : records.length,
+    record_count: attemptsOnly ? found.length : records.length,
+    next_offset: attemptsOnly && pageOffset + pageLimit < found.length ? pageOffset + pageLimit : null,
     records,
     attempts,
     entries,

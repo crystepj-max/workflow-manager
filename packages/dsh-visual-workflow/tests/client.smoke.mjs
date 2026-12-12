@@ -4492,6 +4492,45 @@ test('WFM-595 并行探索真实快照 UI 回放：列表与详情显示 2 次�
   }
 })
 
+test('WFM-595 R4-③：纯前向图节点内技术重试仍判首次处理，不因节点重名显示未知', async () => {
+  const original = runState.logical['lr-a']
+  const records = runState.records['lr-a']
+  const origRework = runState.rework
+  const fwdDsl = {
+    id: 'wf-fwd', name: '前向图', nodes: [{ id: 'review' }, { id: 'finish' }],
+    edges: [{ from: 'review', to: 'finish', outcome: 'APPROVED' }, { from: 'finish', to: '$end', on: 'success' }],
+  }
+  runState.logical['lr-a'] = {
+    ...original, template_id: 'wf-fwd',
+    node_attempts: [
+      // 同一节点先失败后成功（节点内技术重试），图中没有计数回边也没有旧 failure 边
+      { attempt_id: 'a1k1', node: 'review', kind: 'call', segment: 1, status: 'failed', retry_kind: 'technical_retry' },
+      { attempt_id: 'a1k2', node: 'review', kind: 'call', segment: 1, status: 'completed', outcome: 'APPROVED', retry_kind: 'normal' },
+      { attempt_id: 'a1k3', node: 'finish', kind: 'call', segment: 1, status: 'completed', outcome: 'OK', retry_kind: 'normal' },
+    ],
+    snapshots: [{ ...original.snapshots[0], workflow: { ...original.snapshots[0].workflow, id: 'wf-fwd', name: '前向图', dsl: fwdDsl } }],
+  }
+  runState.records['lr-a'] = { ok: true, found: true, records: [], attempts: [] }
+  runState.rework = {}
+  try {
+    await clickEl(container.querySelector('[data-vwf-nav="templates"]'))
+    await openRunsTab()
+    const row = runRowWith('T-A1')
+    assert.ok(row, '列表出现 T-A1')
+    assert.match(row.textContent, /首次处理/, '无回边图的节点内技术重试不构成业务返工')
+    assert.doesNotMatch(row.textContent, /回退次数未知/, '纯前向图不得显示未知')
+    const persisted = JSON.stringify(runState.logical['lr-a'])
+    await openTask('T-A1')
+    assert.match(container.querySelector('.vwf-rd-strip').textContent, /首次处理/, '详情状态条同样不显示未知')
+    assert.equal(JSON.stringify(runState.logical['lr-a']), persisted, '展示只读，不改写记录')
+    await backToList()
+  } finally {
+    runState.logical['lr-a'] = original
+    runState.records['lr-a'] = records
+    runState.rework = origRework
+  }
+})
+
 test('清理：卸载冒烟测试根节点', async () => {
   await act(async () => {
     root.unmount()
