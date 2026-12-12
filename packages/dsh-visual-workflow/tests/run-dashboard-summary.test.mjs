@@ -494,3 +494,31 @@ test('WFM-595 非并行模板与边界不回归：首次处理、旧 failure 边
   assert.equal(rwAmb.rework_source, 'unknown')
   assert.deepEqual(rwAmb.summary_parts, [['dashReworkUnknown']])
 })
+
+test('WFM-595 R3：纯前向图确定零次；扇出 item 条目天然无 retry_kind 不触发补齐口径', () => {
+  // 1) 纯前向图（review → finish 前向边，无 countRound 回边）：无投影无预算 → 0 次首次处理
+  const lrFwd = lrBase()
+  lrFwd.template_id = 'wf-forward'
+  lrFwd.snapshots = [{ revision: 1, active: true, workflow: { dsl: { id: 'wf-forward', edges: [{ from: 'review', to: 'finish' }] } } }]
+  lrFwd.node_attempts = [
+    { attempt_id: 'a1k1', node: 'review', kind: 'call', segment: 1, status: 'completed', outcome: 'APPROVED' },
+    { attempt_id: 'a1k2', node: 'finish', kind: 'call', segment: 1, status: 'completed', outcome: 'OK' },
+  ]
+  const rwFwd = reworkSummaryOf(lrFwd, () => null)
+  assert.equal(rwFwd.rework_count, 0)
+  assert.equal(rwFwd.rework_source, 'blueprint_trace')
+  assert.deepEqual(rwFwd.summary_parts, [['dashFirstRun']])
+
+  // 2) 扇出 item 条目（天然无 retry_kind）+ 已带齐标记的调用行：不因 item 缺标记被判歧义
+  const lrFan = lrBase()
+  lrFan.template_id = 'wf-explore'
+  lrFan.node_attempts = [
+    { attempt_id: 'a1k1', node: 'research', kind: 'call', segment: 1, status: 'completed', outcome: 'SYNTHESIS_READY', retry_kind: 'normal' },
+    { attempt_id: 'a1i1', node: 'research', kind: 'item', segment: 1, status: 'completed', outcome: 'DONE' },
+  ]
+  const rwFan = reworkSummaryOf(lrFan, () => ({ budgetUsed: 0, history: [] }))
+  assert.equal(rwFan.rework_count, 0)
+  assert.equal(rwFan.rework_source, 'history', '空 history + budgetUsed 0 属权威控制流，item 缺 retry_kind 不触发补齐')
+  assert.equal(rwFan.item_count, 1, 'item 条目照常进入索引分类')
+  assert.deepEqual(rwFan.summary_parts, [['dashFirstRun'], ['dashExpertItemCount', { n: 1 }]])
+})

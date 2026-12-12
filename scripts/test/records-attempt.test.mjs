@@ -25,7 +25,7 @@ const recordsDir = () => mkdtempSync(join(tmpdir(), 'vwf-attempt-'))
 function cli(cmd, input) {
   let stdout
   try {
-    stdout = execFileSync(process.execPath, [RECORDS_HOST, cmd, JSON.stringify(input)], { encoding: 'utf8' })
+    stdout = execFileSync(process.execPath, [RECORDS_HOST, cmd, JSON.stringify(input)], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
   } catch (e) {
     if (e.status === 1 && e.stdout) return JSON.parse(String(e.stdout))
     throw e
@@ -223,4 +223,27 @@ test('异常与边界：缺字段/非法事件拒绝；attempt 视图可按 node
   const byAttempt = cli('list', { records_dir: dir, logical_run_id: 'run-edge', attempt_id: 'a1k2' })
   assert.equal(byAttempt.attempts.length, 1, '按 Attempt 过滤')
   assert.equal(byAttempt.attempts[0].node, 'review')
+})
+
+test('WFM-595 R3-①：attempts_only 返回最小摘要；4,096 条上限归档响应不超 1MiB 采集上限', () => {
+  const dir = recordsDir()
+  const N = 4096
+  for (let i = 1; i <= N; i++) {
+    cli('attempt', attemptInput(dir, 'run-wfm595-big', 'a1k' + i, callEnd(i, 'impl', i % 3 === 0 ? 'REJECTED' : 'PASS', { rk: 'normal' })))
+  }
+  const full = cli('list', { records_dir: dir, logical_run_id: 'run-wfm595-big' })
+  const slim = cli('list', { records_dir: dir, logical_run_id: 'run-wfm595-big', attempts_only: true })
+  assert.equal(slim.ok, true)
+  assert.equal(slim.attempts.length, N)
+  const slimBytes = Buffer.byteLength(JSON.stringify(slim), 'utf8')
+  assert.ok(slimBytes < 1024 * 1024, `attempts_only 响应 ${slimBytes}B 必须低于宿主采集上限 1MiB（完整模式 ${Buffer.byteLength(JSON.stringify(full), 'utf8')}B 可超）`)
+  // 最小摘要字段：补齐 retry_kind 所需证据齐全，无正文/记录引用
+  const row = slim.attempts[0]
+  for (const k of ['attempt_id', 'node', 'kind', 'status', 'outcome', 'retry_kind', 'segment']) assert.ok(k in row, `摘要含 ${k}`)
+  assert.equal(row.retry_kind, 'normal')
+  assert.equal('record' in row, false, '摘要不带 record 引用')
+  assert.equal('usage' in row, false, '摘要不带 usage 正文')
+  // 完整模式仍返回 attemptEntryOf 全字段（record 引用保留），其它调用方不受影响
+  const fullRow = full.attempts[0]
+  assert.ok(fullRow.record && fullRow.record.record_id, '完整模式保留 record 引用')
 })

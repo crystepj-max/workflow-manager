@@ -1791,19 +1791,19 @@ return {
         : () => null
       const rwOf = projKernel && typeof projKernel.reworkSummaryOf === 'function' ? projKernel.reworkSummaryOf : () => null
       const dashCache = new Map()
-      // WFM-595 R2-③：开始读取即缓存 Promise（同 lrId 并发去重）；只有索引缺
-      // retry_kind 时才按 attempts_only 精简查询 Store（R2-②：避免大归档超 1MiB）。
+      // WFM-595 R2：读取即缓存 Promise；仅调用索引缺 retry_kind 时精简查询 Store。
+
       const dashOf = (lrId) => {
         if (!dashCache.has(lrId)) {
           dashCache.set(lrId, (async () => {
             const lr = logicalRuns.get(lrId) || null
             const getRun = (rid) => runs.get(String(rid))
-            let store = null
-            if (lr && Array.isArray(lr.node_attempts) && lr.node_attempts.some((a) => a && !a.retry_kind)) {
+            let store
+            if (lr && (lr.node_attempts || []).some((a) => a && a.kind !== 'item' && !a.evidence_source && !a.retry_kind)) {
               try {
                 const list = await storeListSemaphore(() => recordsHostCall('list', { logical_run_id: lrId, attempts_only: true }))
                 if (list && list.ok) store = { records: list.attempts || [] }
-              } catch (e) { store = null }
+              } catch (e) {}
             }
             return [projOf(lr, getRun), rwOf(lr, getRun, store)]
           })())
@@ -1842,13 +1842,13 @@ return {
       record.recovery = (await uiResume()).recoveryPlan(rec, parked)
       const pk = await proj()
       if (pk && typeof pk.reworkSummaryOf === 'function') {
-        let store = null
+        let store
         // WFM-595 R2-②：attempts_only 精简读取，大归档不超 1MiB 输出上限。
-        if ((rec.node_attempts || []).some((a) => a && !a.retry_kind)) {
+        if ((rec.node_attempts || []).some((a) => a && a.kind !== 'item' && !a.evidence_source && !a.retry_kind)) {
           try {
             const list = await recordsHostCall('list', { logical_run_id: id, attempts_only: true })
             if (list && list.ok) store = { records: list.attempts || [] }
-          } catch (e) { store = null }
+          } catch (e) {}
         }
         record.rework = pk.reworkSummaryOf(rec, (rid) => runs.get(String(rid)), store)
       } else record.rework = null
@@ -2515,17 +2515,12 @@ return {
       dir: 'records_dir', dirField: 'recordsDir', noHome: '无法解析 DSH Home：records 目录不可用',
       graceMs: 30000, maxBytes: 1024 * 1024,
     })
-    // WFM-595 R2-③：Store 补齐查询限流（≤2 并发 records 子进程）。
+    // WFM-595 R2：Store 补齐查询限流（≤2 并发）。
     const storeListSemaphore = (() => {
       let active = 0
       const queue = []
-      const release = () => {
-        active--
-        const next = queue.shift()
-        if (next) next()
-      }
       return (fn) => new Promise((resolve, reject) => {
-        const run = () => { active++; Promise.resolve(fn()).then(resolve, reject).finally(release) }
+        const run = () => { active++; Promise.resolve(fn()).then(resolve, reject).finally(() => { active--; const next = queue.shift(); if (next) next() }) }
         if (active < 2) run()
         else queue.push(run)
       })

@@ -475,9 +475,13 @@ export function recordsList(input) {
   // 调用序正序：段内按 attempt 序号排序；「最新索引」由最后一次赋值自然胜出
   found.sort((a, b) => (a.v.segment - b.v.segment) || (attK(a.v.attempt_id) - attK(b.v.attempt_id)))
   for (const { v, ref } of found) {
-    const item = attemptEntryOf(v, { record_id: ref.record_id, record_revision: ref.record_revision })
-    attempts.push(item)
+    // WFM-595 审查 R3-①：attempts_only 模式返回最小摘要（仅宿主补齐 retry_kind 所需
+    // 6 字段），4,096 条上限归档约 0.5MB，稳在 1MiB 采集上限内；不影响完整模式。
+    attempts.push(attemptsOnly
+      ? { attempt_id: v.attempt_id, node: v.node, kind: v.kind, status: v.status, outcome: v.outcome === undefined ? null : v.outcome, retry_kind: v.retry_kind || 'unknown', segment: v.segment }
+      : attemptEntryOf(v, { record_id: ref.record_id, record_revision: ref.record_revision }))
     if (segFilter !== null && v.status !== 'running') {
+      const item = attemptEntryOf(v, { record_id: ref.record_id, record_revision: ref.record_revision })
       entries.push({
         node: v.node, segment: v.segment, snapshot_revision: v.snapshot_revision,
         provider: v.provider, model: v.model,

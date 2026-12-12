@@ -3568,15 +3568,19 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       if (atts.some(isSegmentScan)) return scanText()
       const sup = (record && record.template_id === 'wf-explore') || (dsl && dsl.id === 'wf-explore')
       const lbl = (n) => n > 0 ? t(sup ? 'dashSupplementCount' : 'dashReworkCount', { n }) : t('dashFirstRun')
-      const bu = (state && Number.isInteger(state.budgetUsed) && state.budgetUsed >= 0) ? state.budgetUsed
-        : (dash && Number.isInteger(dash.budget_used) && dash.budget_used >= 0 ? dash.budget_used : null)
+      const int = (v) => Number.isInteger(v) && v >= 0 ? v : null
+      const bu = int(state && state.budgetUsed) ?? int(dash && dash.budget_used)
       if (bu !== null) return lbl(bu)
-      if (!dsl) return atts.length > 1 ? t('dashReworkUnknown') : t('dashFirstRun')
+      const unk = () => t('dashReworkUnknown')
+      if (!dsl) return 1 < atts.length ? unk() : t('dashFirstRun')
       // WFM-595 R1-④：回放核实真实边；目标未执行（证据不足）时如实显示未知。
       const crEdges = (Array.isArray(dsl.edges) ? dsl.edges : []).filter((e) => e && e.countRound === true && e.from && e.to && e.outcome !== undefined && e.outcome !== null)
-      if (!crEdges.length) return t('dashReworkUnknown')
+      if (!crEdges.length) {
+        const seen = new Set()
+        return atts.some((a) => a && a.node && a.kind !== 'item' && (seen.has(a.node) || !seen.add(a.node))) ? unk() : t('dashFirstRun')
+      }
       const targetsOf = (node, outcome) => new Set(crEdges.filter((e) => String(e.from) === String(node) && String(e.outcome) === String(outcome)).map((e) => String(e.to)))
-      const ord = atts.filter((a) => a && a.node && a.kind !== 'item').map((a, i) => ({ a, i, o: attemptOrd(a) }))
+      const ord = atts.filter((a) => a && a.node && a.kind !== 'item').map((a, i) => ({ a, i }))
         .sort((x, y) => compareAttemptValues(x.a, y.a) || (x.i - y.i))
       const done = new Set()
       let n = 0
@@ -3586,13 +3590,15 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         const targets = targetsOf(a.node, a.outcome)
         if (!targets.size) continue
         // WFM-595 R2-①：与宿主投影同口径（有未消费行但目标未出现 → 未知）。
-        let matched = false
+        let matched
+        let pending
         for (let j = i + 1; j < ord.length; j++) {
           if (done.has(j)) continue
           if (targets.has(String(ord[j].a.node))) { done.add(j); n++; matched = true; break }
+          pending = true
         }
-        if (matched || i === ord.length - 1 || !ord.some((x, j) => j > i && !done.has(j))) continue
-        return t('dashReworkUnknown')
+        if (matched || !pending) continue
+        return unk()
       }
       return lbl(n)
     }
