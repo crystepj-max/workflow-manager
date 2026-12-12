@@ -2,9 +2,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, cpSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   mainCheckout,
   worktreesRoot,
@@ -19,10 +20,18 @@ import {
 
 const gitInit = (cwd, args) => execFileSync('git', args, { cwd, encoding: 'utf-8' }).trim()
 
+// 本测试关注路径派生，与 schema 内容无关；但 cwf-run-init 现在要求能定位
+// handoff schema 真源（WFM-79 fail closed），故夹具提供一个最小的 docs 真源。
+const REAL_SCHEMA = join(dirname(fileURLToPath(import.meta.url)), '..', '..',
+  'docs/design/construction-workflow/handoff.schema.json')
+
 function makeRepo() {
   const base = mkdtempSync(join(tmpdir(), 'wf-paths-'))
   const repo = join(base, 'proj')
   mkdirSync(repo)
+  const schemaDir = join(repo, 'docs/design/construction-workflow')
+  mkdirSync(schemaDir, { recursive: true })
+  cpSync(REAL_SCHEMA, join(schemaDir, 'handoff.schema.json'))
   gitInit(repo, ['init', '-q', '-b', 'main'])
   gitInit(repo, ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init'])
   // cwf-run-init 会从 origin 解析仓库 slug，夹具需提供一个

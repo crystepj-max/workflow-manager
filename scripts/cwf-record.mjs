@@ -10,12 +10,12 @@
 
 import { execFileSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { join, resolve } from 'node:path'
 import { validateRecord, deepEqual } from './cwf-validate.mjs'
 import { parseBudget } from './cwf-run-init.mjs'
 import { generateEvidenceSummary } from './workspace-evidence-summary.mjs'
 import { mainCheckout, worktreePathFor } from './workspace-paths.mjs'
+import { resolveSchemaForRun } from './handoff-schema-source.mjs'
 
 const RECORD_TYPES = [
   'requirements_baseline',
@@ -32,17 +32,21 @@ function repoRoot(runDir) {
   return resolve(runDir, '..', '..')
 }
 
-function schemaPath(runDir) {
-  // 三级兜底：run 目录提供副本 → 仓库 docs 版 → 随 skill 分发的资产副本（归档态/外仓库）
-  const provisioned = join(runDir, '..', 'schema', 'handoff.schema.json')
-  if (existsSync(provisioned)) return provisioned
-  const repoPath = join(repoRoot(runDir), 'docs/design/construction-workflow/handoff.schema.json')
-  if (existsSync(repoPath)) return repoPath
-  return join(dirname(fileURLToPath(import.meta.url)), 'handoff.schema.json')
-}
-
-function loadSchema(runDir) {
-  return JSON.parse(readFileSync(schemaPath(runDir), 'utf-8'))
+/**
+ * 解析本 Run 应使用的 handoff schema（WFM-79）。
+ *
+ * 顺序：run 私有副本（冻结）→ 插件资产（本仓内须与 docs 哈希一致）→ 仓库 docs 真源
+ * → fail closed。旧实现的「优先共享 `.agent-runs/schema/`」已移除：那是跨 Run 覆盖的
+ * 影子副本，会让校验依据取决于「谁最后初始化」。
+ */
+function loadSchemaResolution(runDir) {
+  const resolution = resolveSchemaForRun(runDir, { repoRoot: repoRoot(runDir) })
+  for (const warning of resolution.warnings) console.error(`[warn] ${warning}`)
+  if (!resolution.buffer) {
+    console.error(resolution.failReason || 'handoff schema 真源不可用，已拒绝继续（fail closed）')
+    process.exit(1)
+  }
+  return { schema: JSON.parse(resolution.buffer.toString('utf-8')), resolution }
 }
 
 function loadRun(runDir) {
@@ -64,7 +68,15 @@ function cmdWrite(runDir, recordType, payloadPath, flags) {
     process.exit(2)
   }
   const run = loadRun(runDir)
-  const schema = loadSchema(runDir)
+  const { schema, resolution } = loadSchemaResolution(runDir)
+  // 历史 Run（建副本机制之前建立）没有私有副本，按回落来源校验并如实标注。
+  // 不在这里补造副本：当时代的规则已不可追溯，事后写一份等于伪造溯源（规格 R-5）。
+  if (!resolution.frozen) {
+    console.error(
+      `[提示] 非冻结校验：本 Run 无私有 schema 副本，按「${resolution.sourceLabel}」校验。`
+      + ' 该结论不能作为「按当时代规则通过」的合规依据。',
+    )
+  }
   if (flags.stage) run.stage = flags.stage
   if (flags.attempt !== undefined) {
     // attempt 只许前进：过期覆盖会毁掉旧 attempt 的 proof（§8.5 保留纪律）
@@ -285,7 +297,15 @@ function isFinalized(existing) {
 }
 
 function cmdCheck(runDir, files) {
-  const schema = loadSchema(runDir)
+  const { schema, resolution } = loadSchemaResolution(runDir)
+  // 历史 Run 无私有副本时按回落来源校验，必须如实标注为非冻结校验（规格 R-5）：
+  // 当时代的规则已不可追溯，该结论不得作为合规放行依据。
+  if (!resolution.frozen) {
+    console.error(
+      `[提示] 非冻结校验：本 Run 无私有 schema 副本，按「${resolution.sourceLabel}」校验（${resolution.path}）。`
+      + ' 该结论不能作为「按当时代规则通过」的合规依据。',
+    )
+  }
   let allOk = true
   for (const f of files) {
     const errors = validateRecord(schema, JSON.parse(readFileSync(f, 'utf-8')))
@@ -408,12 +428,10 @@ function cmdArchive(runDir) {
   }
   const dest = join(mainRoot, '.agent-runs', run.run_id)
   mkdirSync(dest, { recursive: true })
+  // `cpSync(runDir, dest)` 已连同 run 目录内的私有 schema 副本一起归档，
+  // 归档后仍可按冻结副本复核（WFM-79）。旧实现另外把共享 `.agent-runs/schema/`
+  // 复制回主检出，那会把跨 Run 覆盖的影子副本继续沿用，故不再连带归档。
   cpSync(runDir, dest, { recursive: true })
-  // 连带归档提供到 run 侧的 schema（worktree 移除后归档记录仍可被校验）
-  const schemaSrcDir = join(wt, '.agent-runs', 'schema')
-  if (existsSync(schemaSrcDir)) {
-    cpSync(schemaSrcDir, join(mainRoot, '.agent-runs', 'schema'), { recursive: true })
-  }
   console.log(`已归档 ${runDir} -> ${dest}（worktree 可安全移除，证据随主检出保留）`)
 }
 

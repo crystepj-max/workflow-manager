@@ -20,6 +20,14 @@ function tmpRepo() {
   execFileSync('git', ['-C', dir, 'commit', '-q', '--allow-empty', '-m', 'init'])
   execFileSync('git', ['-C', dir, 'remote', 'add', 'origin', `https://github.com/${SLUG}.git`])
   fs.mkdirSync(path.join(dir, 'docs/tasks'), { recursive: true })
+  // WFM-79：cwf-run-init 现在要求能定位 handoff schema 真源（否则 fail closed）。
+  // 本测试关注 claim 停用，与 schema 内容无关，故提供一个真实 docs 真源。
+  const schemaDir = path.join(dir, 'docs/design/construction-workflow')
+  fs.mkdirSync(schemaDir, { recursive: true })
+  fs.copyFileSync(
+    path.join(import.meta.dirname, '..', '..', 'docs/design/construction-workflow/handoff.schema.json'),
+    path.join(schemaDir, 'handoff.schema.json'),
+  )
   return dir
 }
 
