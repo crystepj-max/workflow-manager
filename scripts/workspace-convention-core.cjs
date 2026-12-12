@@ -8,9 +8,11 @@
 const path = require('node:path');
 
 // —— 命名派生规则（实例化说明 §1.1；FIX-72 起认新编号前缀 FEAT/FIX/CHORE，
-//     与 CNB 远端发号 d34f618 对齐；旧前缀 LOC/CWF 永久向后兼容）——
-const TASK_ID_RE = /^(?:LOC|CWF|FEAT|FIX|CHORE)-\d+$/;
-const RUN_ID_RE = /^(?:loc|cwf|feat|fix|chore)-\d+(?:-s\d+)?-r\d+$/;
+//     与 CNB 远端发号 d34f618 对齐；旧前缀 LOC/CWF 永久向后兼容；
+//     WFM 为 Multica Task 标识前缀，仓库 AGENTS.md 以 `WFM-120` 为正式任务 key 示例，
+//     与 FEAT/FIX/CHORE 同属当前在用轨道，必须一并识别）——
+const TASK_ID_RE = /^(?:LOC|CWF|FEAT|FIX|CHORE|WFM)-\d+$/;
+const RUN_ID_RE = /^(?:loc|cwf|feat|fix|chore|wfm)-\d+(?:-s\d+)?-r\d+$/;
 const BRANCH_RE = /^dev-.+-r\d+$/;
 
 // 机制目录（非运行标识，由脚本按约定在产物根内生成，不算违规）：
