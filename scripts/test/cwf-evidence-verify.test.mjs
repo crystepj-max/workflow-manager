@@ -1,8 +1,8 @@
 // cwf-evidence-verify.mjs 测试：§8.3 九项校验，合成证据链正例 + 九项各一负例
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs'
+import { join, win32 } from 'node:path'
 import { tmpdir } from 'node:os'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -419,3 +419,556 @@ test('轻量档边界：只缺一侧时另一侧仍按原口径校验（现存 t
   assert.equal(checkOk(r, '②'), false)
   assert.equal(r.ok, false)
 })
+
+// ── WFM-80：签收后 target 前进按签收时点快照判定 ────────────────────────────
+// 交付物删除检测需要真实 git 仓库（cat-file 判定路径在某一 revision 上是否存在），
+// 故这一组用例建真实临时仓库，而不是只注入 live。
+import { execFileSync } from 'node:child_process'
+import { parseAreaPaths, deliveredFilesDeletedByTarget } from '../cwf-evidence-verify.mjs'
+
+function gitIn(cwd, args) {
+  return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+}
+
+function makeGitRepo() {
+  const root = mkdtempSync(join(tmpdir(), 'cwf-ev-git-'))
+  gitIn(root, ['init', '-q', '-b', 'main', '--template='])
+  gitIn(root, ['config', 'user.email', 't@t'])
+  gitIn(root, ['config', 'user.name', 't'])
+  return root
+}
+
+function commitFiles(root, files, message) {
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = join(root, rel)
+    mkdirSync(dirname(abs), { recursive: true })
+    writeFileSync(abs, content)
+  }
+  gitIn(root, ['add', '-A'])
+  gitIn(root, ['commit', '-q', '-m', message])
+  return gitIn(root, ['rev-parse', 'HEAD'])
+}
+
+test('parseAreaPaths：area 的并列写法拆成候选路径，描述性尾巴被剥离', () => {
+  assert.deepEqual(parseAreaPaths('scripts/a.mjs、scripts/b.mjs'), ['scripts/a.mjs', 'scripts/b.mjs'])
+  assert.deepEqual(parseAreaPaths('docs/x.json + docs/y.json'), ['docs/x.json', 'docs/y.json'])
+  assert.deepEqual(parseAreaPaths('`scripts/a.mjs`'), ['scripts/a.mjs'])
+  // 行内说明尾巴（全角/半角括号）不算路径的一部分
+  assert.deepEqual(parseAreaPaths('scripts/a.mjs（新增守卫）'), ['scripts/a.mjs'])
+  assert.deepEqual(parseAreaPaths('scripts/a.mjs (guard)'), ['scripts/a.mjs'])
+  // 纯描述性文字照常返回，由「快照上是否存在」这一步过滤掉
+  assert.deepEqual(parseAreaPaths('修复（审查 R1）'), ['修复'])
+  assert.deepEqual(parseAreaPaths(''), [])
+})
+
+test('parseAreaPaths：并列写法里的裸文件名补上前面片段的目录前缀', () => {
+  // 少写目录前缀是常见写法；不补前缀会漏掉真实交付文件，进而在删除检测里漏报
+  assert.deepEqual(parseAreaPaths('packages/x/src/client.js、host.js'), [
+    'packages/x/src/client.js', 'packages/x/src/host.js', 'host.js',
+  ])
+  assert.deepEqual(parseAreaPaths('dsh/roles/dev.md、test.md、review.md'), [
+    'dsh/roles/dev.md', 'dsh/roles/test.md', 'test.md', 'dsh/roles/review.md', 'review.md',
+  ])
+  // 首个片段无目录前缀时无从推导，保持原样（后续由「快照上是否存在」过滤）
+  assert.deepEqual(parseAreaPaths('a.mjs、b.mjs'), ['a.mjs', 'b.mjs'])
+})
+
+test('deliveredFilesDeletedByTarget：只认声明范围，且只认「被删除」', () => {
+  const root = makeGitRepo()
+  commitFiles(root, { 'a.mjs': '1', 'b.mjs': '1', 'c.mjs': '1' }, 'snap')
+  const snap2 = commitFiles(root, { 'd.mjs': '1' }, 'snap2')
+  // target 上 a 被删、b 被改、c 未动；d 未动
+  gitIn(root, ['rm', '-q', 'a.mjs'])
+  writeFileSync(join(root, 'b.mjs'), '2')
+  const target = commitFiles(root, { 'b.mjs': '2' }, 'target')
+  const runDir = join(root, '.agent-runs', 'r1')
+  mkdirSync(runDir, { recursive: true })
+
+  // 声明 a、b、c、d：只有 a 被删 → 命中 a
+  const declared = { payload: { changes: [{ area: 'a.mjs、b.mjs' }, { area: 'c.mjs + d.mjs' }] } }
+  const hit = deliveredFilesDeletedByTarget(runDir, snap2, target, declared)
+  assert.equal(hit.ok, true)
+  assert.deepEqual(hit.deleted, ['a.mjs'])
+  assert.equal(hit.total, 4)
+
+  // 只声明 b（内容漂移）→ 不判删除
+  const driftOnly = deliveredFilesDeletedByTarget(runDir, snap2, target, { payload: { changes: [{ area: 'b.mjs' }] } })
+  assert.equal(driftOnly.ok, true)
+  assert.deepEqual(driftOnly.deleted, [])
+
+  // 声明里含描述性文字与非路径 → 被忽略，不报错
+  const mixed = deliveredFilesDeletedByTarget(runDir, snap2, target, { payload: { changes: [{ area: '修复（审查 R1）' }, { area: 'c.mjs' }] } })
+  assert.equal(mixed.ok, true)
+  assert.equal(mixed.total, 1)
+  assert.deepEqual(mixed.deleted, [])
+
+  // 声明全部解析不出真实文件 → 未评估（不判绿为「无实质变化」）
+  const none = deliveredFilesDeletedByTarget(runDir, snap2, target, { payload: { changes: [{ area: '不存在的路径' }] } })
+  assert.equal(none.ok, false)
+  assert.match(none.reason, /未解析出可核对的交付文件/)
+
+  // 缺 changes → 未评估
+  const noChanges = deliveredFilesDeletedByTarget(runDir, snap2, target, { payload: {} })
+  assert.equal(noChanges.ok, false)
+  assert.match(noChanges.reason, /未声明 changes/)
+
+  // 快照不可达 → 未评估，而不是当成没有删除
+  const badSnap = deliveredFilesDeletedByTarget(runDir, 'deadbeef', target, declared)
+  assert.equal(badSnap.ok, false)
+  assert.match(badSnap.reason, /签收快照/)
+})
+
+test('④ 签收后：主干前进不再判红（死锁解除），detail 说明按快照判定', () => {
+  const root = makeGitRepo()
+  const base = commitFiles(root, { 'pkg/a.mjs': 'a0' }, 'base')
+  const head = commitFiles(root, { 'pkg/a.mjs': 'a1' }, 'dev work')
+  const target = commitFiles(root, { 'other.mjs': 'x' }, 'unrelated main advance')
+  const runDir = join(root, '.agent-runs', 'r1')
+  mkdirSync(runDir, { recursive: true })
+  const run = {
+    run_id: 'r1', issue_or_task_identity: '#1', workspace_id: 'w', repository: 'r',
+    base_ref: 'main', base_commit: base, work_branch: 'dev-r1', current_head: head,
+    stage: 'human_acceptance', attempt: 1,
+  }
+  const env = (t, stage, payload) => ({ record_type: t, record_version: 'v0.1.8', created_at: '2026-08-31T00:00:00Z', produced_by: 'x', run: { ...run, stage }, payload })
+  const records = {
+    'requirements_baseline.json': env('requirements_baseline', 'requirements', {
+      goal: 'g', scope: { include: [], exclude: [] }, acceptance: ['A'], gaps: [], status: 'confirmed',
+      outcome: 'baseline_ready', baseline_revision: 'v1', human_confirmation: { confirmed_by: 'h', confirmed_at: '2026-08-31T00:00:00Z' },
+    }),
+    'design_package.json': env('design_package', 'design', { summary: 's', outcome: 'package_ready', decision_required: false }),
+    'dev_handoff.json': env('dev_handoff', 'dev', {
+      summary: 's', outcome: 'handoff_ready', changes: [{ area: 'pkg/a.mjs' }], self_check: [{ check: 'c', result: 'pass' }],
+    }),
+    'review_proof.a1.json': env('review_proof', 'review', { verdict: 'approve', findings: [], verified_branch: 'dev-r1', verified_head: head, independent_session: true }),
+    'test_proof.a1.json': env('test_proof', 'test', {
+      verdict: 'pass', acceptance_mapping: [{ acceptance_item: 'A', result: 'pass' }],
+      findings: [], verified_branch: 'dev-r1', verified_head: head, independent_session: true,
+    }),
+  }
+  records['acceptance_package.a1.json'] = env('acceptance_package', 'human_acceptance', {
+    status: 'decided', decision: 'accept', decided_by: 'human', decided_at: '2026-09-01T00:00:00Z',
+    verified_branch: 'dev-r1', verified_head: head,
+    assembled: {
+      requirements_baseline_ref: 'requirements_baseline.json',
+      design_package_ref: 'design_package.json',
+      dev_handoff_ref: 'dev_handoff.json',
+      review_proof_ref: 'review_proof.a1.json',
+      test_proof_ref: 'test_proof.a1.json',
+      integration_checkpoint: { target_ref: 'main', target_head_at_check: base, target_advanced: true, proofs_state: 'rerun_completed' },
+    },
+  })
+  writeFileSync(join(runDir, 'run.json'), JSON.stringify(run, null, 2))
+  writeFileSync(join(runDir, 'index.json'), JSON.stringify({ acceptance_package: 'acceptance_package.a1.json' }, null, 2))
+  for (const [f, rec] of Object.entries(records)) writeFileSync(join(runDir, f), JSON.stringify(rec, null, 2))
+
+  // 签收后：target 前进（base → target）但交付文件仍在 → 不判红
+  const after = verifyEvidenceChain(runDir, { live: { head, branch: 'dev-r1', targetHead: target } })
+  assert.equal(checkOk(after, '④'), true, JSON.stringify(after.checks.find(c => c.id === '④')))
+  assert.match(after.checks.find(c => c.id === '④').detail, /按签收时点快照判定/)
+
+  // 同一包改成未签收 → 仍按实况严格比对，target 前进判红（不放松）
+  const pending = JSON.parse(JSON.stringify(records))
+  const pp = pending['acceptance_package.a1.json'].payload
+  for (const k of ['decision', 'decided_by', 'decided_at', 'verified_branch', 'verified_head']) delete pp[k]
+  pp.status = 'awaiting_decision'
+  writeFileSync(join(runDir, 'acceptance_package.a1.json'), JSON.stringify(pending['acceptance_package.a1.json'], null, 2))
+  const before = verifyEvidenceChain(runDir, { live: { head, branch: 'dev-r1', targetHead: target } })
+  assert.equal(checkOk(before, '④'), false)
+  assert.match(before.checks.find(c => c.id === '④').detail, /checkpoint 过期/)
+})
+
+test('④ 签收后：交付文件被目标分支删除 → 判红并指出文件', () => {
+  const root = makeGitRepo()
+  const base = commitFiles(root, { 'keep.mjs': 'k', 'doomed.mjs': 'd' }, 'base')
+  const head = commitFiles(root, { 'keep.mjs': 'k2' }, 'dev work')
+  const target = (() => {
+    gitIn(root, ['rm', '-q', 'doomed.mjs'])
+    return commitFiles(root, { 'unrelated.mjs': 'u' }, 'main deletes deliverable')
+  })()
+  const runDir = join(root, '.agent-runs', 'r1')
+  mkdirSync(runDir, { recursive: true })
+  const run = {
+    run_id: 'r1', issue_or_task_identity: '#1', workspace_id: 'w', repository: 'r',
+    base_ref: 'main', base_commit: base, work_branch: 'dev-r1', current_head: head,
+    stage: 'human_acceptance', attempt: 1,
+  }
+  const env = (t, stage, payload) => ({ record_type: t, record_version: 'v0.1.8', created_at: '2026-08-31T00:00:00Z', produced_by: 'x', run: { ...run, stage }, payload })
+  const records = {
+    'requirements_baseline.json': env('requirements_baseline', 'requirements', {
+      goal: 'g', scope: { include: [], exclude: [] }, acceptance: ['A'], gaps: [], status: 'confirmed',
+      outcome: 'baseline_ready', baseline_revision: 'v1', human_confirmation: { confirmed_by: 'h', confirmed_at: '2026-08-31T00:00:00Z' },
+    }),
+    'design_package.json': env('design_package', 'design', { summary: 's', outcome: 'package_ready', decision_required: false }),
+    'dev_handoff.json': env('dev_handoff', 'dev', {
+      summary: 's', outcome: 'handoff_ready', changes: [{ area: 'keep.mjs、doomed.mjs' }], self_check: [{ check: 'c', result: 'pass' }],
+    }),
+    'review_proof.a1.json': env('review_proof', 'review', { verdict: 'approve', findings: [], verified_branch: 'dev-r1', verified_head: head, independent_session: true }),
+    'test_proof.a1.json': env('test_proof', 'test', {
+      verdict: 'pass', acceptance_mapping: [{ acceptance_item: 'A', result: 'pass' }],
+      findings: [], verified_branch: 'dev-r1', verified_head: head, independent_session: true,
+    }),
+  }
+  records['acceptance_package.a1.json'] = env('acceptance_package', 'human_acceptance', {
+    status: 'decided', decision: 'accept', decided_by: 'human', decided_at: '2026-09-01T00:00:00Z',
+    verified_branch: 'dev-r1', verified_head: head,
+    assembled: {
+      requirements_baseline_ref: 'requirements_baseline.json',
+      design_package_ref: 'design_package.json',
+      dev_handoff_ref: 'dev_handoff.json',
+      review_proof_ref: 'review_proof.a1.json',
+      test_proof_ref: 'test_proof.a1.json',
+      integration_checkpoint: { target_ref: 'main', target_head_at_check: base, target_advanced: true, proofs_state: 'rerun_completed' },
+    },
+  })
+  writeFileSync(join(runDir, 'run.json'), JSON.stringify(run, null, 2))
+  writeFileSync(join(runDir, 'index.json'), JSON.stringify({ acceptance_package: 'acceptance_package.a1.json' }, null, 2))
+  for (const [f, rec] of Object.entries(records)) writeFileSync(join(runDir, f), JSON.stringify(rec, null, 2))
+
+  const r = verifyEvidenceChain(runDir, { live: { head, branch: 'dev-r1', targetHead: target } })
+  const c4 = r.checks.find(c => c.id === '④')
+  assert.equal(c4.ok, false)
+  assert.match(c4.detail, /交付物已被目标分支删除/)
+  assert.match(c4.detail, /doomed\.mjs/)
+  assert.equal(r.ok, false)
+})
+
+test('④ 签收后：引用 Proof 与签收快照不一致仍判红（记录自身矛盾，不洗绿）', () => {
+  const r = verifyEvidenceChain(makeRunDir(rs => {
+    const p = rs['acceptance_package.a1.json'].payload
+    Object.assign(p, {
+      status: 'decided', decision: 'accept', decided_by: 'human', decided_at: '2026-09-01T00:00:00Z',
+      verified_branch: BRANCH, verified_head: HEAD,
+    })
+    // 引用 Proof 指向另一个 head —— 签收快照与证据记录的版本对不上
+    rs['review_proof.a1.json'].payload.verified_head = 'other-head'
+  }), { live: { head: HEAD, branch: BRANCH, targetHead: HEAD } })
+  const c4 = r.checks.find(c => c.id === '④')
+  assert.equal(c4.ok, false)
+  assert.match(c4.detail, /签收快照/)
+})
+
+test('④ 未签收且实况 target 不可得 → 显式「未评估」，不静默当通过', () => {
+  // targetHead 传 null 模拟 fetch 失败（base_ref 指向不可达远端）
+  const r = verifyEvidenceChain(makeRunDir(), { live: { head: HEAD, branch: BRANCH, targetHead: null } })
+  const c4 = r.checks.find(c => c.id === '④')
+  assert.equal(c4.ok, true, '不可得不阻断')
+  assert.match(c4.detail, /未评估/)
+  assert.doesNotMatch(c4.detail, /^ok$/, '不得呈现为裸 ok')
+})
+
+// ── WFM-80 审查轮（Review R1）：B-1/B-2 缺陷回归 + 变异体覆盖缺口 ──────────────
+test('parseAreaPaths：括号内含分隔符时不得切断真路径（Review B-1）', () => {
+  // 行内说明本身含「+」「、」等分隔符时，必须先剥说明再切分
+  assert.deepEqual(
+    parseAreaPaths('packages/dsh-visual-workflow/src/client.js（合并 + 收敛）'),
+    ['packages/dsh-visual-workflow/src/client.js'],
+  )
+  assert.deepEqual(
+    parseAreaPaths('docs/tasks/registry.json + BOARD.md（第二次同步）'),
+    ['docs/tasks/registry.json', 'docs/tasks/BOARD.md', 'BOARD.md'],
+  )
+  // 真实在盘样本同形（loc-016-r1 的 dev_handoff.a11）
+  assert.deepEqual(
+    parseAreaPaths('packages/dsh-visual-workflow/src/client.js（F1 修复）'),
+    ['packages/dsh-visual-workflow/src/client.js'],
+  )
+})
+
+test('deliveredFilesDeletedByTarget：括号含分隔符时仍能检出被删交付物（Review B-1 端到端）', () => {
+  const root = makeGitRepo()
+  const snap = commitFiles(root, { 'src/client.js': 'c', 'docs/a.md': 'a' }, 'snap')
+  gitIn(root, ['rm', '-q', 'src/client.js'])
+  const target = commitFiles(root, { 'docs/a.md': 'a2' }, 'target deletes client.js')
+  const runDir = join(root, '.agent-runs', 'r1')
+  mkdirSync(runDir, { recursive: true })
+  const declared = { payload: { changes: [{ area: 'src/client.js（合并 + 收敛）' }, { area: 'docs/a.md' }] } }
+  const r = deliveredFilesDeletedByTarget(runDir, snap, target, declared)
+  assert.equal(r.ok, true)
+  assert.deepEqual(r.deleted, ['src/client.js'], '真删除不得因括号说明被漏报')
+})
+
+test('④ 签收后缺 verified_head/verified_branch → 不得判绿（Review B-2）', () => {
+  // 绕过 schema 手改或残缺记录：比对会退化成 undefined === undefined，
+  // 若不拦就会「没核对却报绿」，与 R-4 冲突
+  const r = verifyEvidenceChain(makeRunDir(rs => {
+    const p = rs['acceptance_package.a1.json'].payload
+    Object.assign(p, {
+      status: 'decided', decision: 'accept', decided_by: 'human', decided_at: '2026-09-01T00:00:00Z',
+      // 故意不写 verified_branch / verified_head
+    })
+    // Proof 也缺 verified_*，制造 undefined === undefined
+    delete rs['review_proof.a1.json'].payload.verified_head
+    delete rs['review_proof.a1.json'].payload.verified_branch
+    delete rs['test_proof.a1.json'].payload.verified_head
+    delete rs['test_proof.a1.json'].payload.verified_branch
+  }), { live: { head: HEAD, branch: BRANCH, targetHead: HEAD } })
+  const c4 = r.checks.find(c => c.id === '④')
+  assert.equal(c4.ok, false, '快照缺失不得视为已核对')
+  assert.match(c4.detail, /无法核对 Proof 与签收快照/)
+  assert.equal(r.ok, false)
+})
+
+test('④ 签收后再无 target 前进时不写「checkpoint 过期」（变异体覆盖）', () => {
+  // 覆盖「签收后不再比实时 target」这条语义：即便 target 与 checkpoint 记录不同也不报过期
+  const r = verifyEvidenceChain(makeRunDir(rs => {
+    const p = rs['acceptance_package.a1.json'].payload
+    Object.assign(p, {
+      status: 'decided', decision: 'accept', decided_by: 'human', decided_at: '2026-09-01T00:00:00Z',
+      verified_branch: BRANCH, verified_head: HEAD,
+    })
+  }), { live: { head: HEAD, branch: BRANCH, targetHead: 'a-different-later-head' } })
+  const c4 = r.checks.find(c => c.id === '④')
+  assert.equal(c4.ok, true, '签收后主干前进不判红：' + c4.detail)
+  assert.doesNotMatch(c4.detail, /checkpoint 过期/)
+})
+
+test('④ 签收后工作分支继续推进（run.current_head 落后实况）不判红（变异体覆盖）', () => {
+  const r = verifyEvidenceChain(makeRunDir(rs => {
+    const p = rs['acceptance_package.a1.json'].payload
+    Object.assign(p, {
+      status: 'decided', decision: 'accept', decided_by: 'human', decided_at: '2026-09-01T00:00:00Z',
+      verified_branch: BRANCH, verified_head: HEAD,
+    })
+    // 签收快照仍是 HEAD，但工作分支已前进到 head-later
+    rs['review_proof.a1.json'].payload.verified_head = HEAD
+    rs['test_proof.a1.json'].payload.verified_head = HEAD
+  }), { live: { head: 'head-later', branch: BRANCH, targetHead: HEAD } })
+  const c4 = r.checks.find(c => c.id === '④')
+  assert.equal(c4.ok, true, '签收后分支继续推进不判红：' + c4.detail)
+  assert.doesNotMatch(c4.detail, /落后于实况/)
+})
+
+test('deliveredFilesDeletedByTarget：目录形态声明不贡献交付文件（变异体覆盖）', () => {
+  // 目录表示「涉及这一带」而非交付物本身；展开会把目录内他人改动算作本任务交付
+  const root = makeGitRepo()
+  const snap = commitFiles(root, { 'scripts/test/a.test.mjs': '1', 'scripts/x.mjs': 'x' }, 'snap')
+  gitIn(root, ['rm', '-q', 'scripts/test/a.test.mjs'])
+  const target = commitFiles(root, { 'scripts/x.mjs': 'x2' }, 'target')
+  const runDir = join(root, '.agent-runs', 'r1')
+  mkdirSync(runDir, { recursive: true })
+  const r = deliveredFilesDeletedByTarget(runDir, snap, target, {
+    payload: { changes: [{ area: 'scripts/test' }, { area: 'scripts/x.mjs' }] },
+  })
+  assert.equal(r.ok, true)
+  assert.deepEqual(r.deleted, [], '目录声明不得把目录内的删除算成本任务交付物被删')
+  assert.equal(r.total, 1, '只计入 scripts/x.mjs')
+})
+
+test('④ 签收后 target 不可得 → 显式未评估（变异体覆盖）', () => {
+  const r = verifyEvidenceChain(makeRunDir(rs => {
+    const p = rs['acceptance_package.a1.json'].payload
+    Object.assign(p, {
+      status: 'decided', decision: 'accept', decided_by: 'human', decided_at: '2026-09-01T00:00:00Z',
+      verified_branch: BRANCH, verified_head: HEAD,
+    })
+  }), { live: { head: HEAD, branch: BRANCH, targetHead: null } })
+  const c4 = r.checks.find(c => c.id === '④')
+  assert.equal(c4.ok, true)
+  assert.match(c4.detail, /未评估实质变化/)
+})
+
+// ── WFM-80 审查轮 R2：剥括号改为行尾锚定 + 残留声明可数 ───────────────────────
+test('parseAreaPaths：路径自带的括号不得被当作说明剥掉（R2 回归）', () => {
+  // 上一版「剥掉一切括号内容」会把真实文件名切坏——真实仓库目前无此类文件，
+  // 但这属于把「真实路径形态」从支持改为不支持，必须锁住
+  assert.deepEqual(parseAreaPaths('scripts/foo(bar).mjs'), ['scripts/foo(bar).mjs'])
+  assert.deepEqual(parseAreaPaths('scripts/foo（bar）.mjs'), ['scripts/foo（bar）.mjs'])
+  assert.deepEqual(parseAreaPaths('a/b(c)/d.mjs、e.mjs'), ['a/b(c)/d.mjs', 'a/b(c)/e.mjs', 'e.mjs'])
+})
+
+test('parseAreaPaths：行尾说明才剥，句中括号保留（R2 定位口径）', () => {
+  // 说明紧跟分隔符/串尾 → 剥
+  assert.deepEqual(parseAreaPaths('scripts/a.mjs (guard)'), ['scripts/a.mjs'])
+  assert.deepEqual(parseAreaPaths('a.mjs（x）、b.mjs'), ['a.mjs', 'b.mjs'])
+  assert.deepEqual(parseAreaPaths('a.mjs（x）（y）'), ['a.mjs'])
+  // 括号在路径中间/未闭合 → 无法确认是说明，保持原样（后续按存在性过滤）
+  assert.deepEqual(parseAreaPaths('src/client.js（未闭合'), ['src/client.js（未闭合'])
+  assert.deepEqual(parseAreaPaths('src/client.js（含 (默认) 处理）'), ['src/client.js（含 (默认) 处理）'])
+})
+
+test('deliveredFilesDeletedByTarget：未解析出的声明条数须可数，不得静默吞掉', () => {
+  const root = makeGitRepo()
+  const snap = commitFiles(root, { 'src/client.js': 'c', 'docs/a.md': 'a' }, 'snap')
+  const target = commitFiles(root, { 'docs/a.md': 'a2' }, 'target')
+  const runDir = join(root, '.agent-runs', 'r1')
+  mkdirSync(runDir, { recursive: true })
+  // 4 条声明：2 条能解析到真实文件，2 条是描述性/未闭合括号
+  const r = deliveredFilesDeletedByTarget(runDir, snap, target, {
+    payload: { changes: [{ area: 'src/client.js' }, { area: 'docs/a.md' }, { area: '修复（审查 R1）' }, { area: '未知（未闭合' }] },
+  })
+  assert.equal(r.ok, true)
+  assert.equal(r.total, 2, '只有 2 条解析到真实文件')
+  assert.equal(r.unresolved, 2, '未解析出的条数必须如实报出')
+  assert.deepEqual(r.deleted, [])
+})
+
+test('deliveredFilesDeletedByTarget：unresolved 按声明条目计，不被裸名派生候选虚增（Review R3）', () => {
+  const root = makeGitRepo()
+  const snap = commitFiles(root, {
+    'pkg/locales/zh.json': 'z', 'pkg/locales/en.json': 'e', 'pkg/a.mjs': 'a',
+  }, 'snap')
+  const target = commitFiles(root, { 'pkg/a.mjs': 'a2' }, 'target')
+  const runDir = join(root, '.agent-runs', 'r1')
+  mkdirSync(runDir, { recursive: true })
+  // 5 条声明：3 条能解析到真实文件，2 条不能（描述性文字 + 目录）
+  const r = deliveredFilesDeletedByTarget(runDir, snap, target, {
+    payload: {
+      changes: [
+        { area: 'pkg/a.mjs' },
+        { area: 'pkg/locales/zh.json + en.json' }, // 裸名派生 en.json，但本条目已能被解析
+        { area: '修复（审查 R1）' },                 // 解析不出
+        { area: 'pkg/locales' },                      // 目录，不贡献
+      ],
+    },
+  })
+  assert.equal(r.ok, true)
+  assert.equal(r.declaredEntries, 4)
+  assert.equal(r.unresolved, 2, '只有「描述性文字」与「目录」两条算未解析，裸名派生噪声不得虚增')
+  // 裸名 en.json 补前缀后成为 pkg/locales/en.json，是真实交付文件，应计入
+  assert.equal(r.total, 3, 'a.mjs、zh.json、en.json 三个真实文件计入')
+})
+
+test('④ 签收后：detail 的披露数字必须精确（数字变化要被发现）', () => {
+  const root = makeGitRepo()
+  const base = commitFiles(root, { 'a.mjs': '1' }, 'base')
+  const head = commitFiles(root, { 'a.mjs': '2', 'b.mjs': '1' }, 'dev')
+  const target = commitFiles(root, { 'c.mjs': '1' }, 'target')
+  const runDir = join(root, '.agent-runs', 'r1')
+  mkdirSync(runDir, { recursive: true })
+  const run = {
+    run_id: 'r1', issue_or_task_identity: '#1', workspace_id: 'w', repository: 'r',
+    base_ref: 'main', base_commit: base, work_branch: 'dev-r1', current_head: head,
+    stage: 'human_acceptance', attempt: 1,
+  }
+  const env = (t, stage, payload) => ({ record_type: t, record_version: 'v0.1.8', created_at: '2026-08-31T00:00:00Z', produced_by: 'x', run: { ...run, stage }, payload })
+  const records = {
+    'requirements_baseline.json': env('requirements_baseline', 'requirements', {
+      goal: 'g', scope: { include: [], exclude: [] }, acceptance: ['A'], gaps: [], status: 'confirmed',
+      outcome: 'baseline_ready', baseline_revision: 'v1', human_confirmation: { confirmed_by: 'h', confirmed_at: '2026-08-31T00:00:00Z' },
+    }),
+    'design_package.json': env('design_package', 'design', { summary: 's', outcome: 'package_ready', decision_required: false }),
+    'dev_handoff.json': env('dev_handoff', 'dev', {
+      summary: 's', outcome: 'handoff_ready',
+      // 3 条声明：2 条有效、1 条是描述性文字
+      changes: [{ area: 'a.mjs' }, { area: 'b.mjs' }, { area: '修复（审查 R1）' }],
+      self_check: [{ check: 'c', result: 'pass' }],
+    }),
+    'review_proof.a1.json': env('review_proof', 'review', { verdict: 'approve', findings: [], verified_branch: 'dev-r1', verified_head: head, independent_session: true }),
+    'test_proof.a1.json': env('test_proof', 'test', {
+      verdict: 'pass', acceptance_mapping: [{ acceptance_item: 'A', result: 'pass' }],
+      findings: [], verified_branch: 'dev-r1', verified_head: head, independent_session: true,
+    }),
+  }
+  records['acceptance_package.a1.json'] = env('acceptance_package', 'human_acceptance', {
+    status: 'decided', decision: 'accept', decided_by: 'human', decided_at: '2026-09-01T00:00:00Z',
+    verified_branch: 'dev-r1', verified_head: head,
+    assembled: {
+      requirements_baseline_ref: 'requirements_baseline.json',
+      design_package_ref: 'design_package.json',
+      dev_handoff_ref: 'dev_handoff.json',
+      review_proof_ref: 'review_proof.a1.json',
+      test_proof_ref: 'test_proof.a1.json',
+      integration_checkpoint: { target_ref: 'main', target_head_at_check: base, target_advanced: true, proofs_state: 'rerun_completed' },
+    },
+  })
+  writeFileSync(join(runDir, 'run.json'), JSON.stringify(run, null, 2))
+  writeFileSync(join(runDir, 'index.json'), JSON.stringify({ acceptance_package: 'acceptance_package.a1.json' }, null, 2))
+  for (const [f, rec] of Object.entries(records)) writeFileSync(join(runDir, f), JSON.stringify(rec, null, 2))
+
+  const r = verifyEvidenceChain(runDir, { live: { head, branch: 'dev-r1', targetHead: target } })
+  const c4 = r.checks.find(c => c.id === '④')
+  assert.equal(c4.ok, true, c4.detail)
+  // 精确断言：2 个交付文件 + 1 条未解析（共 3 条）——数字被改就会失败
+  assert.match(c4.detail, /声明的 2 个交付文件仍在目标分支/)
+  assert.match(c4.detail, /另有 1 条声明未解析出快照文件（共 3 条，未参与核对）/)
+})
+
+test('④ 签收后：detail 披露未解析出的声明条数（防读者误以为全覆盖）', () => {
+  const r = verifyEvidenceChain(makeRunDir(rs => {
+    const p = rs['acceptance_package.a1.json'].payload
+    Object.assign(p, {
+      status: 'decided', decision: 'accept', decided_by: 'human', decided_at: '2026-09-01T00:00:00Z',
+      verified_branch: BRANCH, verified_head: HEAD,
+    })
+    // 夹具里没有真实 git 仓库，快照不可达 → 落到未评估；此处只验未评估措辞不冒进
+    rs['dev_handoff.json'].payload.changes = [{ area: '修复（审查 R1）' }]
+  }), { live: { head: HEAD, branch: BRANCH, targetHead: HEAD } })
+  const c4 = r.checks.find(c => c.id === '④')
+  // 无真实仓库：交付集不可计算，必须显式未评估而非裸 ok
+  assert.equal(c4.ok, true)
+  assert.match(c4.detail, /未评估|未解析出/)
+  assert.notEqual(c4.detail, 'ok')
+})
+
+// ── PR #399 审查：Windows 路径分隔符 + 同名目录掩盖删除 ──────────────────────
+test('parseAreaPaths：裸名补前缀恒用 Git 正斜杠，Windows 下也不产生反斜杠（PR #399 B-1）', () => {
+  // Git 对象树路径恒为 `/`；Windows 上 path.join 会生成 `scripts\\b.mjs`，
+  // git cat-file 找不到，导致同目录简写的第二个文件被漏报删除。
+  // Unix 上 join 与 posix.join 行为相同，需额外做源码级守护，防止有人改回平台相关的 join。
+  const wrong = win32.join('scripts', 'b.mjs')
+  assert.match(wrong, /\\/, '反证：Windows join 确实产生反斜杠')
+  const srcPath = fileURLToPath(new URL('../cwf-evidence-verify.mjs', import.meta.url))
+  const src = readFileSync(srcPath, 'utf-8')
+  assert.match(src, /import\s*\{[^}]*posix[^}]*\}\s*from\s*['"]node:path['"]/, '必须导入 posix')
+  assert.match(src, /out\.push\(posix\.join\(lastDir, piece\)/, '裸名补前缀必须用 posix.join')
+
+  const parsed = parseAreaPaths('scripts/a.mjs、b.mjs')
+  assert.ok(parsed.includes('scripts/b.mjs'), '补前缀必须是正斜杠 Git 路径')
+  assert.ok(!parsed.some(p => p.includes('\\')), '不得出现任何反斜杠路径')
+  assert.deepEqual(parsed, ['scripts/a.mjs', 'scripts/b.mjs', 'b.mjs'])
+})
+
+test('deliveredFilesDeletedByTarget：Windows 风格路径不得漏报同目录简写文件删除（PR #399 B-1 端到端）', () => {
+  const root = makeGitRepo()
+  const snap = commitFiles(root, { 'scripts/a.mjs': 'a', 'scripts/b.mjs': 'b' }, 'snap')
+  // target 保留 a.mjs、删除 b.mjs
+  gitIn(root, ['rm', '-q', 'scripts/b.mjs'])
+  const target = commitFiles(root, { 'scripts/a.mjs': 'a2' }, 'target deletes b.mjs')
+  const runDir = join(root, '.agent-runs', 'r1')
+  mkdirSync(runDir, { recursive: true })
+
+  // 声明用同目录简写；补前缀必须产出 Git 可用的正斜杠路径，才能抓到 b.mjs 被删
+  const r = deliveredFilesDeletedByTarget(runDir, snap, target, {
+    payload: { changes: [{ area: 'scripts/a.mjs、b.mjs' }] },
+  })
+  assert.equal(r.ok, true)
+  assert.ok(r.deleted.includes('scripts/b.mjs'), '同目录简写的 b.mjs 被删必须被检出')
+})
+
+test('deliveredFilesDeletedByTarget：交付文件被同名目录替换 → 判为删除（PR #399 B-2）', () => {
+  const root = makeGitRepo()
+  // 签收快照：docs/guide 是一个文件
+  const snap = commitFiles(root, { 'docs/guide': 'file content' }, 'snap: guide is a file')
+  // target：删掉该文件，新增同名目录 docs/guide/index.md
+  gitIn(root, ['rm', '-q', 'docs/guide'])
+  const target = (() => {
+    const abs = join(root, 'docs', 'guide', 'index.md')
+    mkdirSync(dirname(abs), { recursive: true })
+    writeFileSync(abs, 'now a directory')
+    gitIn(root, ['add', '-A'])
+    gitIn(root, ['commit', '-q', '-m', 'target: guide becomes directory'])
+    return gitIn(root, ['rev-parse', 'HEAD'])
+  })()
+  const runDir = join(root, '.agent-runs', 'r1')
+  mkdirSync(runDir, { recursive: true })
+
+  //  sanity: git cat-file -e 对目录也返回成功，这正是 B-2 的根因
+  assert.equal(existsAtRevisionForTest(root, target, 'docs/guide'), true)
+  assert.equal(isTreeAtRevisionForTest(root, target, 'docs/guide'), true)
+
+  const r = deliveredFilesDeletedByTarget(runDir, snap, target, {
+    payload: { changes: [{ area: 'docs/guide' }] },
+  })
+  assert.equal(r.ok, true)
+  assert.deepEqual(r.deleted, ['docs/guide'], '文件被同名目录替换必须判为删除')
+})
+
+function existsAtRevisionForTest(cwd, rev, file) {
+  try { execFileSync('git', ['cat-file', '-e', `${rev}:${file}`], { cwd, stdio: 'ignore' }); return true } catch { return false }
+}
+function isTreeAtRevisionForTest(cwd, rev, path) {
+  try {
+    return execFileSync('git', ['cat-file', '-t', `${rev}:${path}`], { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() === 'tree'
+  } catch { return false }
+}

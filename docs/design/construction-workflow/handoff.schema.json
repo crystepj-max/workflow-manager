@@ -649,7 +649,7 @@
               }
             },
             "integration_checkpoint": {
-            "description": "结构化 checkpoint 结果（契约 §7.3）：target 已前进时必须已重跑受影响 Proof",
+            "description": "结构化 checkpoint 结果（契约 §7.3）：target 已前进时必须已重跑受影响 Proof。判定时点按签收分流（WFM-80）：签收前对实时 target 严格比对；签收后按签收快照 self-consistency 判定，仅当 dev_handoff.changes 声明的交付文件已被 target 删除时才要求新开 attempt 重签",
             "type": "object",
             "additionalProperties": false,
             "required": ["target_ref", "target_head_at_check", "target_advanced", "proofs_state"],
