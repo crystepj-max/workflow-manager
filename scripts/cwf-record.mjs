@@ -80,6 +80,11 @@ function cmdWrite(runDir, recordType, payloadPath, flags) {
     process.exit(2)
   }
   const run = loadRun(runDir)
+  // 整链校验用的 run 视图必须保留**落盘值**：本次 write 会用工作区真实 HEAD 刷新内存中的
+  // run.current_head，而独立 CLI 看到的是盘上值。若把刷新后的值交给引擎，「run.json current_head
+  // 落后于实况——先 reverify」这一条就会被掩盖，自动门禁反而比人工 CLI 更宽松（违反 WFM-73 R-7，
+  // PR #401 审查 A-1）。故校验用落盘快照，写入用刷新值。
+  const runForChainCheck = JSON.parse(JSON.stringify(run))
   const { schema, resolution } = loadSchemaResolution(runDir)
   // 历史 Run（建副本机制之前建立）没有私有副本，按回落来源校验并如实标注。
   // 不在这里补造副本：当时代的规则已不可追溯，事后写一份等于伪造溯源（规格 R-5）。
@@ -228,7 +233,7 @@ function cmdWrite(runDir, recordType, payloadPath, flags) {
   }
 
   if (evidenceChain) {
-    const result = runEvidenceChain(runDir, run, evidenceChain)
+    const result = runEvidenceChain(runDir, runForChainCheck, evidenceChain)
     const failed = result.checks.filter((c) => !c.ok)
     if (!result.ok) {
       console.error(`${recordType} 写入前整链校验未通过，拒绝写入（契约 §8.3）：`)
@@ -243,12 +248,20 @@ function cmdWrite(runDir, recordType, payloadPath, flags) {
   // attempt 戳文件名 + index 索引：回退重跑的旧记录不得被覆盖（契约 §8.5）
   const fileName = `${recordType}.a${run.attempt}.json`
   const out = join(runDir, fileName)
-  writeFileSync(out, JSON.stringify(record, null, 2) + '\n')
+  // 索引必须在**任何写入之前**读取并验证：索引损坏时若先写记录再解析，会留下一条已终结态、
+  // 索引却未更新的记录，重试又被终结态保护拦住，人只能手工清理（违反 E-6/E-7，PR #401 审查 A-2）。
   const indexPath = join(runDir, 'index.json')
-  const index = existsSync(indexPath)
-    ? JSON.parse(readFileSync(indexPath, 'utf-8'))
-    : {}
+  let index = {}
+  if (existsSync(indexPath)) {
+    try {
+      index = JSON.parse(readFileSync(indexPath, 'utf-8'))
+    } catch (e) {
+      console.error(`index.json 无法解析（${e.message}）——拒绝写入，记录与运行态均保持不变`)
+      process.exit(1)
+    }
+  }
   index[recordType] = fileName
+  writeFileSync(out, JSON.stringify(record, null, 2) + '\n')
   writeFileSync(indexPath, JSON.stringify(index, null, 2) + '\n')
   saveRun(runDir, run)
   console.log(`${out} valid（stage=${run.stage} attempt=${run.attempt}）`)

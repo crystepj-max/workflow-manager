@@ -116,7 +116,7 @@ node scripts/cwf-evidence-verify.mjs .agent-runs/<run_id>
 
 ## 5. 人工验收（严格三态）
 
-**裁决前重跑** `cwf-checkpoint.mjs` + `cwf-evidence-verify.mjs`（§7.3 要求 Proof 绑定当前 HEAD，target 前进则重跑受影响的 Proof）。回填 `status=decided` + `decision` + `decided_by/at` + `verified_branch/head`。
+**裁决前重跑** `cwf-checkpoint.mjs`（§7.3 要求 Proof 绑定当前 HEAD，target 前进则重跑受影响的 Proof——这条仍是**必做**）。`cwf-evidence-verify.mjs` 改为**可选的手动预检**：签收写入已自动执行同一整链校验，结论不比它宽松，手动跑只是为了提前看到问题。回填 `status=decided` + `decision` + `decided_by/at` + `verified_branch/head`。
 
 **签收写入的自动校验（WFM-73）**：回填 `status=decided` 的那次写入会按**实况**口径自动跑整链——Proof 必须绑定当前 HEAD、checkpoint 不得过期，不满足即拒写。故「忘记跑命令」不再等于跳过校验；手动命令用于提前发现问题，不是放行依据。签收时刻**不**检查交付文件是否已被 target 删除（该检测归收口与事后复核，规格 WFM-73 R-9）。
 

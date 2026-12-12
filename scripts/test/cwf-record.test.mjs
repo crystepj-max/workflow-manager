@@ -1010,3 +1010,56 @@ test('WFM-73：收口时交付物已被 target 删除 → 拒写（R-9 的另一
   assert.match(r.out, /交付物已被目标分支删除/)
   assert.equal(existsSync(join(runDir, 'closeout_summary.a1.json')), false)
 })
+
+// —— PR #401 审查阻断项（第 1 轮）——────────────────────────────────────────
+test('WFM-73 审查 A-1：盘上 run.json 落后于实况时，签收门禁不得比独立 CLI 更宽松', () => {
+  const { root, runDir } = makeRunDir()
+  const chain = seedFullChain(root, runDir)
+  // 直接改盘上 run.current_head（模拟「HEAD 已前进但未 reverify」的落盘状态）
+  const runPath = join(runDir, 'run.json')
+  const runState = JSON.parse(readFileSync(runPath, 'utf-8'))
+  runState.current_head = '0000000000000000000000000000000000000000'
+  writeFileSync(runPath, JSON.stringify(runState, null, 2))
+  const f = join(runDir, 'ap-stale-run.json')
+  writeFileSync(f, JSON.stringify({
+    status: 'decided', assembled: chain.assembled, decision: 'accept',
+    decided_by: 'human:song', decided_at: '2099-01-01T00:00:00Z',
+    verified_branch: chain.branch, verified_head: chain.head,
+  }))
+  // 对照：同一状态下独立 CLI 必须先判红——门禁不得比它宽松
+  const verifyScript = join(repo, 'scripts', 'cwf-evidence-verify.mjs')
+  let cliCode = 0
+  try {
+    execFileSync('node', [verifyScript, runDir], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] })
+  } catch (e) {
+    cliCode = e.status ?? 1
+  }
+  assert.equal(cliCode, 1, '独立 CLI 在此状态下应判红')
+  const r = run(['write', runDir, 'acceptance_package', f, '--produced-by', 'test-suite', '--stage', 'human_acceptance'])
+  assert.equal(r.code, cliCode, '写入结论必须与独立 CLI 一致（R-7）')
+  assert.match(r.out, /run\.json current_head/)
+  assert.equal(existsSync(join(runDir, 'acceptance_package.a1.json')), false)
+})
+
+test('WFM-73 审查 A-2：index.json 损坏时拒绝写入，且记录/索引/run 均保持原状', () => {
+  const { root, runDir } = makeRunDir()
+  const chain = seedFullChain(root, runDir)
+  const indexPath = join(runDir, 'index.json')
+  const runPath = join(runDir, 'run.json')
+  const brokenIndex = '{'
+  writeFileSync(indexPath, brokenIndex)
+  const runBefore = readFileSync(runPath, 'utf-8')
+  const f = join(runDir, 'ap-bad-index.json')
+  writeFileSync(f, JSON.stringify({
+    status: 'decided', assembled: chain.assembled, decision: 'accept',
+    decided_by: 'human:song', decided_at: '2099-01-01T00:00:00Z',
+    verified_branch: chain.branch, verified_head: chain.head,
+  }))
+  const r = run(['write', runDir, 'acceptance_package', f, '--produced-by', 'test-suite', '--stage', 'human_acceptance'])
+  assert.equal(r.code, 1, r.out)
+  assert.match(r.out, /index\.json 无法解析/)
+  // 不得留下终结态记录，索引与 run 原样
+  assert.equal(existsSync(join(runDir, 'acceptance_package.a1.json')), false)
+  assert.equal(readFileSync(indexPath, 'utf-8'), brokenIndex)
+  assert.equal(readFileSync(runPath, 'utf-8'), runBefore)
+})
