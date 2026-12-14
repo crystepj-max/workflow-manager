@@ -1,14 +1,14 @@
 // 收口交付动作运行时集成（LOC-037 / WR-014）：宿主侧接线验收
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path, { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { loadHost } from './helpers/load-host.mjs'
 import { REPO, makeFs, makeSubprocess, sandboxPolicy } from './helpers/fake-services.mjs'
-import { executeCloseout, gatherFacts, planActions } from '../../../scripts/delivery-closeout-host.mjs'
+import { executeCloseout, gatherFacts, planActions, setGitRunner } from '../../../scripts/delivery-closeout-host.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const DELIVERY_HOST_SRC = readFileSync(join(here, '..', '..', '..', 'scripts', 'delivery-closeout-host.mjs'), 'utf8')
@@ -71,4 +71,30 @@ test('W4 gatherFacts / planActions RPC 接线', async () => {
   const plan = await handlers.get('vwf.delivery.planActions')({ ...INPUT, delivery_scope: 'non-git' })
   assert.equal(plan.ok, true)
   assert.equal(plan.action_plan.required_actions.length, 0)
+})
+
+test('W5 vwf.delivery.gatherFacts：workspace_path 含 .git 且省略 head 时不栈溢出并补齐 head/branch', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vwf-delivery-host-'))
+  const repoDir = mkdtempSync(join(tmpdir(), 'vwf-delivery-git-'))
+  mkdirSync(join(repoDir, '.git'))
+  setGitRunner((args) => {
+    if (args[0] === 'rev-parse' && args[1] === 'HEAD') return { ok: true, stdout: 'cafebabe12345678' }
+    if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return { ok: true, stdout: 'feat/demo' }
+    return { ok: false }
+  })
+  try {
+    const { handlers } = env({ deliveryCloseoutHost: realDeliveryHost(dir) })
+    const facts = await handlers.get('vwf.delivery.gatherFacts')({
+      run_id: 'loc-037-git-omit-head',
+      candidate_ref: { workspace_path: repoDir },
+    })
+    assert.equal(facts.ok, true, JSON.stringify(facts))
+    assert.equal(facts.delivery_report.candidate_ref.head, 'cafebabe12345678')
+    assert.equal(facts.delivery_report.candidate_ref.branch, 'feat/demo')
+    assert.equal(facts.git_calls, 2)
+  } finally {
+    setGitRunner(null)
+    rmSync(dir, { recursive: true, force: true })
+    rmSync(repoDir, { recursive: true, force: true })
+  }
 })
