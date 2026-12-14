@@ -140,7 +140,17 @@ test('WFM-1330：install-workflow-authoring.sh 默认安装、幂等备份切换
   const backupRoot = path.join(tmp, 'backups')
   fs.mkdirSync(agentsSkills, { recursive: true })
 
-  const runInstaller = (args = [], extraEnv = {}) => spawnSync('bash', [INSTALLER, ...args], {
+  const bashBin = (() => {
+    if (spawnSync('bash', ['--version'], { stdio: 'ignore' }).status === 0) return 'bash'
+    if (process.platform === 'win32') {
+      for (const p of ['C:\\Program Files\\Git\\bin\\bash.exe', 'C:\\Program Files\\Git\\usr\\bin\\bash.exe']) {
+        if (fs.existsSync(p)) return p
+      }
+    }
+    return 'bash'
+  })()
+
+  const runInstaller = (args = [], extraEnv = {}) => spawnSync(bashBin, [INSTALLER, ...args], {
     env: {
       PATH: process.env.PATH,
       HOME: fakeHome,
@@ -149,6 +159,28 @@ test('WFM-1330：install-workflow-authoring.sh 默认安装、幂等备份切换
     },
     encoding: 'utf8',
   })
+
+  // 源码不变量：禁止先移走正式目录的回退路径、禁止 mv -f 覆盖软链、禁止 mktemp -u 未独占路径、禁止失败删 $host_entry
+  const installerSrc = fs.readFileSync(INSTALLER, 'utf8')
+  assert.equal(/rm -rf "\$host_entry"/.test(installerSrc), false, '失败清理不得删除 $host_entry')
+  assert.equal(/SKILL_OLD/.test(installerSrc), false, '不得保留先搬走正式入口的 SKILL_OLD 路径')
+  assert.equal(/mv\s+"\$SKILL_DEST"/.test(installerSrc), false, '不得先移走 $SKILL_DEST')
+  assert.equal(/mv\s+-f\s+"\$tmp_link"/.test(installerSrc), false, '不得用 mv -f 替换软链')
+  assert.equal(/mktemp\s+-u/.test(installerSrc), false, '不得使用未独占的 mktemp -u')
+
+  // install-workflow-authoring.sh 依赖 renameatx_np / renameat2 原语（仅 Darwin/Linux 支持）；
+  // Windows 按脚本 fail-closed 契约验证在创建正式入口前拒绝且不留暂存目录。
+  if (process.platform !== 'darwin' && process.platform !== 'linux') {
+    const defaultDest = path.join(fakeHome, '.dsh', 'skills', 'workflow-authoring')
+    const rWin = runInstaller()
+    assert.notEqual(rWin.status, 0, '不支持 renameatx_np/renameat2 的平台必须 fail-closed')
+    assert.match(rWin.stderr, /原子拒绝覆盖发布不可用/)
+    assert.equal(fs.existsSync(defaultDest), false, '失败时不得创建正式入口')
+    if (fs.existsSync(path.dirname(defaultDest))) {
+      assert.equal(fs.readdirSync(path.dirname(defaultDest)).some((n) => n.includes('.stage.')), false, '失败后不得残留暂存目录')
+    }
+    return
+  }
 
   // 1. 默认安装 -> ~/.dsh/skills/workflow-authoring，并软链 ~/.agents/skills/workflow-authoring
   const r1 = runInstaller()
@@ -266,12 +298,4 @@ test('WFM-1330：install-workflow-authoring.sh 默认安装、幂等备份切换
   assert.match(r10.stderr, /原子拒绝覆盖发布不可用|目标路径已被占用/)
   assert.equal(fs.existsSync(noPyDest), false, '能力不可用时不得在正式路径留下任何东西（含空占位）')
   assert.equal(fs.readdirSync(path.dirname(noPyDest)).some((n) => n.includes('.stage.')), false, '失败后不得残留暂存目录')
-
-  // 源码不变量：禁止先移走正式目录的回退路径、禁止 mv -f 覆盖软链、禁止 mktemp -u 未独占路径、禁止失败删 $host_entry
-  const installerSrc = fs.readFileSync(INSTALLER, 'utf8')
-  assert.equal(/rm -rf "\$host_entry"/.test(installerSrc), false, '失败清理不得删除 $host_entry')
-  assert.equal(/SKILL_OLD/.test(installerSrc), false, '不得保留先搬走正式入口的 SKILL_OLD 路径')
-  assert.equal(/mv\s+"\$SKILL_DEST"/.test(installerSrc), false, '不得先移走 $SKILL_DEST')
-  assert.equal(/mv\s+-f\s+"\$tmp_link"/.test(installerSrc), false, '不得用 mv -f 替换软链')
-  assert.equal(/mktemp\s+-u/.test(installerSrc), false, '不得使用未独占的 mktemp -u')
 })

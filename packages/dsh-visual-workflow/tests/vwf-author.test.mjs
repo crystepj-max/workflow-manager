@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { loadHost } from './helpers/load-host.mjs'
 import { REPO, DSH_HOME, USER_DIR, SKILL_ROOT, asModelOnlyLlm, makeFs, makeSubprocess, sandboxPolicy } from './helpers/fake-services.mjs'
@@ -914,7 +914,7 @@ test('PR#393 R2 审查回归 A1/A7：最终模板写盘失败按原始备份逐�
       },
       async writeText(t, content) {
         const p = t.displayPath || t.targetKey
-        if (failWritePath && p === failWritePath) throw new Error('simulated final template EIO')
+        if (failWritePath && resolve(p) === resolve(failWritePath)) throw new Error('simulated final template EIO')
         mkdirSync(dirname(p), { recursive: true })
         writeFileSync(p, content, 'utf8')
         return { version: 'v' + content.length }

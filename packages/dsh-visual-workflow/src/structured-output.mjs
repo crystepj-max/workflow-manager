@@ -79,7 +79,7 @@ export function apply(ctx, config) {
 }
 
 export function buildStructuredOutputPatch(modulePath, schema) {
-  if (typeof modulePath !== 'string' || !modulePath.startsWith('/') || modulePath.includes('\0')) {
+  if (typeof modulePath !== 'string' || !/^(\/|[A-Za-z]:[\\/])/.test(modulePath) || modulePath.includes('\0')) {
     throw new TypeError('structured output module path must be an absolute path')
   }
   assertObjectJsonSchema(schema)

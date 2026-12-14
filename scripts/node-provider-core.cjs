@@ -127,7 +127,8 @@ async function issueRun(runId, dsl, modelOverrides, workspace, isolation, homeDi
   }
   try {
     const dirs = await homeDirs()
-    if (!dirs || typeof dirs.workspaces !== 'string' || !dirs.workspaces.startsWith('/')) throw new Error('workspace root unavailable')
+    const isAbsolutePath = (p) => typeof p === 'string' && /^(\/|[A-Za-z]:[\\/])/.test(p)
+    if (!dirs || !isAbsolutePath(dirs.workspaces)) throw new Error('workspace root unavailable')
     const issued = await hostCall('createProviderRoutes', {
       logical_run_id: runId, work_root: dirs.workspaces, isolation_guarantee: 'enforced', dsl, model_overrides: modelOverrides,
     })

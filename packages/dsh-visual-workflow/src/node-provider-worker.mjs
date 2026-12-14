@@ -30,8 +30,8 @@ export function validateNodeProviderPayload(payload) {
   }
   if (!context || typeof context !== 'object' || Array.isArray(context)
     || context.isolation_guarantee !== 'enforced' || context.node_id !== route.nodeId || context.profile !== route.profile
-    || typeof context.agent_cwd !== 'string' || !context.agent_cwd.startsWith('/')
-    || typeof context.scratch_path !== 'string' || !context.scratch_path.startsWith('/')
+    || typeof context.agent_cwd !== 'string' || !/^(\/|[A-Za-z]:[\\/])/.test(context.agent_cwd)
+    || typeof context.scratch_path !== 'string' || !/^(\/|[A-Za-z]:[\\/])/.test(context.scratch_path)
     || !Array.isArray(context.writable_roots) || !context.capabilities || typeof context.capabilities !== 'object') {
     throw new Error('node provider context does not match route')
   }

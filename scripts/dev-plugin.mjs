@@ -146,6 +146,7 @@ function inspect(command, args) {
   const result = spawnSync(command, args, {
     encoding: 'utf8',
     maxBuffer: 8 * 1024 * 1024,
+    shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(command),
   })
   if (result.error || result.status !== 0) return null
   return result.stdout
@@ -155,6 +156,7 @@ function processNames(pid) {
   const output = inspect(lsofBin, ['-nP', '-p', String(pid), '-Fn'])
   if (output === null) return null
   return output
+    .replace(/\r\n/g, '\n')
     .split('\n')
     .filter((line) => line.startsWith('n'))
     .map((line) => line.slice(1))
@@ -165,7 +167,7 @@ function listeningProcesses() {
   if (output === null) return null
   const processes = []
   let current = null
-  for (const line of output.split('\n')) {
+  for (const line of output.replace(/\r\n/g, '\n').split('\n')) {
     if (line.startsWith('p')) {
       current = { pid: Number(line.slice(1)), command: '', names: [] }
       processes.push(current)
@@ -399,6 +401,7 @@ function spawnDevDsh() {
     env: { ...process.env, DSH_HOME: devHome },
     stdio: 'inherit',
     detached: true,
+    shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(dshBin),
   })
   if (!Number.isSafeInteger(child.pid)) {
     fail('开发 DSH 进程未能创建。')

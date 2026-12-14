@@ -39,6 +39,19 @@ function baseEnv(extra = {}) {
 }
 
 function fakeDsh(root, { marker = null, argsFile = null } = {}) {
+  if (process.platform === 'win32') {
+    const cjsPath = join(root, 'fake-dsh.cjs')
+    const cmdPath = join(root, 'fake-dsh.cmd')
+    writeFileSync(cjsPath, `const fs = require('node:fs');
+const argsFile = ${JSON.stringify(argsFile)};
+const marker = ${JSON.stringify(marker)};
+if (argsFile) fs.writeFileSync(argsFile, process.argv.slice(2).join('\\n') + '\\n');
+if (marker) fs.writeFileSync(marker, '');
+process.exit(0);
+`)
+    writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${cjsPath}" %*\r\n`)
+    return cmdPath
+  }
   const dshPath = join(root, 'fake-dsh')
   const lines = ['#!/bin/sh']
   if (argsFile) lines.push(`printf '%s\\n' "$@" > '${argsFile}'`)
@@ -51,6 +64,16 @@ function fakeDsh(root, { marker = null, argsFile = null } = {}) {
 
 /** 假的 lsof：-iTCP 报告监听端口；-p <pid> 报告该进程打开的开发 Home 文件 */
 function fakeLsof(root, { listenLines = '', homeFiles = '' } = {}) {
+  if (process.platform === 'win32') {
+    const cjsPath = join(root, 'fake-lsof.cjs')
+    const cmdPath = join(root, 'fake-lsof.cmd')
+    writeFileSync(cjsPath, `const listen = ${JSON.stringify(listenLines)}.replace(/\\\\n/g, '\\n');
+const home = ${JSON.stringify(homeFiles)}.replace(/\\\\n/g, '\\n');
+process.stdout.write(process.argv.slice(2).join(' ').includes('-iTCP') ? listen : home);
+`)
+    writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${cjsPath}" %*\r\n`)
+    return cmdPath
+  }
   const lsofPath = join(root, 'fake-lsof')
   writeFileSync(lsofPath, `#!/bin/sh
 case "$*" in
@@ -307,13 +330,17 @@ test('开发 DSH 在非固定端口上运行 → 拒绝启动，避免出现第�
     mkdirSync(devHome)
     const canonical = realpathSync(devHome)
     const fakePidPath = join(root, 'fake.pid')
-    const holder = spawn('/bin/sh', ['-c', `echo $$ > '${fakePidPath}'; exec /bin/sleep 30`], { detached: true })
+    const holder = spawn(
+      process.execPath,
+      ['-e', "require('node:fs').writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => {}, 30000)", fakePidPath],
+      { detached: true },
+    )
     return waitForFile(fakePidPath).then(() => {
       fakePid = Number(readFileSync(fakePidPath, 'utf8').trim())
       // 实例在别的端口（49248）上，而固定端口 19527 空闲
       const lsofPath = fakeLsof(root, {
         listenLines: `p${fakePid}\\ncnode\\nf19\\nn127.0.0.1:49248\\n`,
-        homeFiles: `p${fakePid}\\ncnode\\nf20\\nn${canonical}/profiles/web/cordis.yml\\nf21\\nn${canonical}/profiles/web/package.json\\n`,
+        homeFiles: `p${fakePid}\\ncnode\\nf20\\nn${join(canonical, 'profiles', 'web', 'cordis.yml')}\\nf21\\nn${join(canonical, 'profiles', 'web', 'package.json')}\\n`,
       })
       const result = spawnSync(process.execPath, [scriptPath, 'start', '--task', 'loc-020-r1'], {
         encoding: 'utf8',
@@ -442,7 +469,7 @@ test('发现多个同一开发 Home 的 DSH 时停止启动（单实例布局下
     const devHome = join(root, 'dev-home')
     const lsofPath = fakeLsof(root, {
       listenLines: `p${process.pid}\\ncnode\\nf19\\nn127.0.0.1:53202\\np${process.ppid}\\ncnode\\nf19\\nn127.0.0.1:57160\\n`,
-      homeFiles: `n${devHome}/profiles/web/cordis.yml\\nn${devHome}/profiles/web/package.json\\n`,
+      homeFiles: `n${join(devHome, 'profiles', 'web', 'cordis.yml')}\\nn${join(devHome, 'profiles', 'web', 'package.json')}\\n`,
     })
     const result = spawnSync(process.execPath, [scriptPath, 'start', '--task', 'loc-020-r1'], {
       encoding: 'utf8',
@@ -564,7 +591,7 @@ test('status：提示登记表中当前激活的任务，并在本任务被登�
 })
 
 function readArgs(path) {
-  return readFileSync(path, 'utf8').trim().split('\n')
+  return readFileSync(path, 'utf8').trim().split(/\r?\n/)
 }
 
 /** 造「上一个任务仍激活、其开发实例仍在跑」的现场（供单激活纪律用例复用）。 */

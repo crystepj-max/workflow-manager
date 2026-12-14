@@ -57,15 +57,26 @@ function parsePorcelain(text) {
 // 例外区 = 外部运行时 / 编辑器创建的工作区，见模板 §1.10
 function scopeOfPath(absPath, opts) {
   const { homedir = '', exemptAbsPrefixes = [], exemptPathSegments = [] } = opts || {};
-  const abs = path.resolve(absPath);
+  const toPosix = (p) => String(p || '').replace(/\\/g, '/');
+  const stripDrive = (p) => p.replace(/^[A-Za-z]:/, '');
+  const abs = toPosix(path.resolve(absPath));
+  const absNoDrive = stripDrive(abs);
+  const home = homedir ? toPosix(path.resolve(homedir)) : '';
   for (const prefix of exemptAbsPrefixes) {
-    if (abs === prefix.replace(/\/$/, '') || abs.startsWith(prefix.endsWith('/') ? prefix : prefix + '/')) return 'external';
+    const norm = toPosix(prefix).replace(/\/+$/, '');
+    if (!norm) continue;
+    if (abs === norm || abs.startsWith(norm + '/')
+      || absNoDrive === norm || absNoDrive.startsWith(norm + '/')) return 'external';
   }
   for (const seg of exemptPathSegments) {
-    if (abs.includes(`/${seg}/`) || abs.endsWith(`/${seg}`)) return 'external';
+    const normSeg = toPosix(seg).replace(/^\/+|\/+$/g, '');
+    if (abs.includes(`/${normSeg}/`) || abs.endsWith(`/${normSeg}`)) return 'external';
   }
-  if (homedir && abs.startsWith(homedir)) {
-    for (const seg of exemptPathSegments) if (abs.includes(`/${seg}/`)) return 'external';
+  if (home && abs.startsWith(home)) {
+    for (const seg of exemptPathSegments) {
+      const normSeg = toPosix(seg).replace(/^\/+|\/+$/g, '');
+      if (abs.includes(`/${normSeg}/`)) return 'external';
+    }
   }
   return 'governed';
 }

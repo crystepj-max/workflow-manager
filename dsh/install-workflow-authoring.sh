@@ -71,7 +71,8 @@ atomic_publish_exclusive() {
   local src="$1"
   local dst="$2"
   command -v python3 >/dev/null 2>&1 || return 1
-  python3 - "$src" "$dst" 2>/dev/null <<'PY'
+  local py_rc=0
+  python3 - "$src" "$dst" 2>/dev/null <<'PY' || py_rc=$?
 import ctypes, os, platform, sys
 src, dst = sys.argv[1].encode(), sys.argv[2].encode()
 sysname = platform.system()
@@ -93,6 +94,10 @@ if rc == 0:
     sys.exit(0)
 sys.exit(2 if ctypes.get_errno() == exists_errno else 1)
 PY
+  if [ "$py_rc" -eq 0 ] || [ "$py_rc" -eq 2 ]; then
+    return "$py_rc"
+  fi
+  return 1
 }
 
 # 用本次调用独占的暂存目录校验软链，再以针对目标路径本身的原子 rename 替换（不跟随旧软链、不落入并发实体目录）。

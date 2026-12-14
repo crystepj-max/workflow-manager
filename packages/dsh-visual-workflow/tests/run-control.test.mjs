@@ -9,7 +9,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { dirname, join } from 'node:path'
 
 import { loadHost } from './helpers/load-host.mjs'
@@ -359,7 +359,7 @@ test('#80 回跳防护：待回跑修订时拒绝显式 entry', async () => {
 
 test('#80 编译产物：节点检查点行 + Guidance/基线修订注入行存在', async () => {
   // 直接调用真编译器（宿主测试环境的编译通道是 mock，不反映生成脚本）
-  const { compileBlueprint } = await import(join(here, '..', '..', '..', 'scripts', 'generate.mjs'))
+  const { compileBlueprint } = await import(pathToFileURL(join(here, '..', '..', '..', 'scripts', 'generate.mjs')).href)
   const { script } = compileBlueprint(JSON.parse(JSON.stringify(SPEC_BLUEPRINT)))
   assert.ok(script.includes('[pw-ckpt]'), '脚本应输出节点检查点行')
   assert.ok(script.includes('function pwCk('), '脚本应定义检查点函数')

@@ -410,14 +410,17 @@ function readRoleFileSafe(rolesDir, id, io) {
 // 极简 path 工具（本模块禁止 require；只需 posix 风格的拼接/相对/绝对判定，
 // rolesDir 由调用方以绝对路径传入——生成器与测试都以 node:path 解析后传入）。
 function joinPath(a, b) {
-  return String(a).replace(/[\\/]+$/, '') + '/' + b
+  const s = String(a)
+  const sep = s.includes('\\') && !s.includes('/') ? '\\' : '/'
+  return s.replace(/[\\/]+$/, '') + sep + b
 }
 function isAbsolutePath(p) {
   return /^([A-Za-z]:[\\/]|\/|\\\\)/.test(p)
 }
 function relativePath(from, to) {
-  const f = String(from).replace(/[\\/]+$/, '') + '/'
-  return String(to).startsWith(f) ? String(to).slice(f.length) : '..' + '/' + to
+  const f = String(from).replace(/\\/g, '/').replace(/\/+$/, '') + '/'
+  const t = String(to).replace(/\\/g, '/')
+  return t.startsWith(f) ? t.slice(f.length) : '../' + t
 }
 
 // 打包蓝图中引用的角色文件（**包含自定义角色**：dispatcher 等历史角色必须随 skill

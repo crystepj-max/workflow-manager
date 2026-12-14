@@ -110,8 +110,8 @@ async function startProviderWorker(payload, options, dependencies) {
   const node = await dependencies.resolveNode()
   const workerPath = dependencies.workerPath
   const cwd = payload.probeOnly === true ? '/' : payload.context?.agent_cwd
-  if (typeof node !== 'string' || !node.startsWith('/') || typeof workerPath !== 'string' || !workerPath.startsWith('/')
-    || typeof cwd !== 'string' || !cwd.startsWith('/')) {
+  const isAbsolutePath = (p) => typeof p === 'string' && /^(\/|[A-Za-z]:[\\/])/.test(p)
+  if (!isAbsolutePath(node) || !isAbsolutePath(workerPath) || !isAbsolutePath(cwd)) {
     throw new Error('node provider worker 启动路径无效')
   }
   const serialized = JSON.stringify(payload)

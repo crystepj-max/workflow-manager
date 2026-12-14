@@ -351,7 +351,7 @@ test('EB6 契约位于执行现场 cwd：按执行口径解析并自动恢复', 
   events.get('workflow/log')({ id: 'run-1' }, freezeLine(1, real))
   await until(() => (readLogical(fs, 't-eb').control_events || []).some((e) => e.type === 'evaluation_baseline_freeze_requested'), '冻结请求入档')
   const frozenReq = readLogical(fs, 't-eb').control_events.find((e) => e.type === 'evaluation_baseline_freeze_requested')
-  assert.equal(frozenReq.source, path.join(wsx.execDir, '.agent-runs', 't-eb', 'evaluation-contract.md'), '冻结必须按执行现场 cwd 解析 runDir（与编译脚本 RUNDIR 同口径）')
+  assert.equal(path.resolve(frozenReq.source), path.resolve(wsx.execDir, '.agent-runs', 't-eb', 'evaluation-contract.md'), '冻结必须按执行现场 cwd 解析 runDir（与编译脚本 RUNDIR 同口径）')
   ckptLog(events, 'run-1', 'execute', { confirm: { route: 'READY', contract_digest: real } })
   let done = null
   p.then((x) => { done = JSON.parse(x) })

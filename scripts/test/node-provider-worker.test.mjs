@@ -15,7 +15,7 @@ const {
   sanitizeWorkerDiagnostic,
   resolveDshRuntimeRoots,
   buildIsolatedNodeProfilePatch,
-} = await import(workerPath)
+} = await import(pathToFileURL(workerPath).href)
 const pluginRoot = dirname(dirname(workerPath))
 const pluginRequire = createRequire(join(pluginRoot, 'package.json'))
 

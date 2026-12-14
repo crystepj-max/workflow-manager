@@ -7,7 +7,7 @@ const MAX_ROUTE_TTL_MS = 24 * 60 * 60 * 1000
 export function createProviderRoutes(input = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('route input must be an object')
   if (typeof input.logical_run_id !== 'string' || !input.logical_run_id.trim()) throw new Error('logical_run_id is required')
-  if (typeof input.work_root !== 'string' || !input.work_root.startsWith('/')) throw new Error('work_root must be absolute')
+  if (typeof input.work_root !== 'string' || !/^(\/|[A-Za-z]:[\\/])/.test(input.work_root)) throw new Error('work_root must be absolute')
   if (input.isolation_guarantee !== 'enforced') throw new Error('node routes require enforced isolation')
   const ttlMs = input.ttl_ms === undefined ? DEFAULT_ROUTE_TTL_MS : input.ttl_ms
   if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > MAX_ROUTE_TTL_MS) throw new Error('route ttl_ms must be between 1 and 86400000')

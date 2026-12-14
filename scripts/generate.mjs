@@ -2154,7 +2154,7 @@ function readGeneratedDir(outDir) {
   return new Map(
     fs.readdirSync(outDir, { recursive: true })
       .filter((f) => fs.statSync(path.join(outDir, f)).isFile())
-      .map((f) => [f, fs.readFileSync(path.join(outDir, f), 'utf8')])
+      .map((f) => [f.replace(/\\/g, '/'), fs.readFileSync(path.join(outDir, f), 'utf8')])
   );
 }
 

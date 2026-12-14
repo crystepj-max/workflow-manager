@@ -3,9 +3,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, cpSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { generateEvidenceSummary } from '../workspace-evidence-summary.mjs'
 
@@ -283,7 +282,7 @@ test('write：主检出切走但 work_branch 有相邻容器 worktree 检出时�
   const { root, runDir } = makeRunDir()
   // 主检出切走（模拟交付期 main 检出停在别的分支），work_branch 检出在约定 worktree 容器
   execFileSync('git', ['checkout', '-q', '-b', 'other-branch'], { cwd: root })
-  const wt = join(join(root, '..'), `${root.split('/').pop()}-worktrees`, 'dev-cwf-test-01')
+  const wt = join(join(root, '..'), `${basename(root)}-worktrees`, 'dev-cwf-test-01')
   mkdirSync(wt, { recursive: true })
   execFileSync('git', ['worktree', 'add', wt, 'dev-cwf-test-01'], { cwd: root })
   const payload = join(runDir, 'payload.json')

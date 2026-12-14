@@ -122,7 +122,7 @@ test('P1：工作区缺规格时按 --base-ref 从目标分支回读，不改写
   const { mkdtempSync, mkdirSync, existsSync, readFileSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')
   const { join, dirname } = await import('node:path')
-  const { fileURLToPath } = await import('node:url')
+  const { fileURLToPath, pathToFileURL } = await import('node:url')
   const here = dirname(fileURLToPath(import.meta.url))
   const repo = mkdtempSync(join(tmpdir(), 'mech-baseref-'))
   const run = (cmd, opts = {}) => execFileSync('git', ['-C', repo, ...cmd], { encoding: 'utf8', ...opts })
@@ -136,7 +136,7 @@ test('P1：工作区缺规格时按 --base-ref 从目标分支回读，不改写
   // 工作区删掉规格（模拟规格只在任务分支上）
   rmSync(join(repo, 'docs'), { recursive: true, force: true })
 
-  const { runConstructionPreflightGate } = await import(join(here, '..', 'construction-preflight-gate.mjs'))
+  const { runConstructionPreflightGate } = await import(pathToFileURL(join(here, '..', 'construction-preflight-gate.mjs')).href)
   const stub = (file, argv) => {
     assert.ok(Array.isArray(argv), 'execFileSync 收到 argv')
     const definition = {definition_status:'defined',baseline_version:'V1',unattended:true,pending_product_decisions:0,env_group:'g',env_role:'independent',spec_ref:'docs/spec.md'}
