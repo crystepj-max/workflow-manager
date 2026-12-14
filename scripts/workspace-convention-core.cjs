@@ -56,25 +56,28 @@ function parsePorcelain(text) {
 // 工作区范围分类：governed（治理区，强制） / external（例外区，接口约定计警告）
 // 例外区 = 外部运行时 / 编辑器创建的工作区，见模板 §1.10
 function scopeOfPath(absPath, opts) {
-  const { homedir = '', exemptAbsPrefixes = [], exemptPathSegments = [] } = opts || {};
-  const toPosix = (p) => String(p || '').replace(/\\/g, '/');
-  const stripDrive = (p) => p.replace(/^[A-Za-z]:/, '');
-  const abs = toPosix(path.resolve(absPath));
+  const { homedir = '', exemptAbsPrefixes = [], exemptPathSegments = [], platform = process.platform } = opts || {};
+  const isWin = platform === 'win32';
+  const pathMod = isWin ? path.win32 : path.posix;
+  // 只在 Windows 上转换文件系统分隔符 `\` → `/`；POSIX 上 `\` 是合法文件名字符，不得参与例外区路径段匹配。
+  const toSep = (p) => (isWin ? String(p || '').replace(/\\/g, '/') : String(p || ''));
+  const stripDrive = (p) => (isWin ? p.replace(/^[A-Za-z]:/, '') : p);
+  const abs = toSep(pathMod.resolve(absPath));
   const absNoDrive = stripDrive(abs);
-  const home = homedir ? toPosix(path.resolve(homedir)) : '';
+  const home = homedir ? toSep(pathMod.resolve(homedir)) : '';
   for (const prefix of exemptAbsPrefixes) {
-    const norm = toPosix(prefix).replace(/\/+$/, '');
+    const norm = toSep(prefix).replace(/\/+$/, '');
     if (!norm) continue;
     if (abs === norm || abs.startsWith(norm + '/')
-      || absNoDrive === norm || absNoDrive.startsWith(norm + '/')) return 'external';
+      || (isWin && (absNoDrive === norm || absNoDrive.startsWith(norm + '/')))) return 'external';
   }
   for (const seg of exemptPathSegments) {
-    const normSeg = toPosix(seg).replace(/^\/+|\/+$/g, '');
+    const normSeg = toSep(seg).replace(/^\/+|\/+$/g, '');
     if (abs.includes(`/${normSeg}/`) || abs.endsWith(`/${normSeg}`)) return 'external';
   }
   if (home && abs.startsWith(home)) {
     for (const seg of exemptPathSegments) {
-      const normSeg = toPosix(seg).replace(/^\/+|\/+$/g, '');
+      const normSeg = toSep(seg).replace(/^\/+|\/+$/g, '');
       if (abs.includes(`/${normSeg}/`)) return 'external';
     }
   }

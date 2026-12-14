@@ -18,6 +18,12 @@ else
   SKILL_DEST="$DEFAULT_DEST"
 fi
 
+# Git Bash / MSYS2 调用方可能传入 Windows 盘符路径（如 C:\...）；先经 cygpath -u 统一为
+# 与 $SKILL_SOURCE（pwd 产出）同口径的 POSIX 路径，防止真源包含校验被路径格式差异绕过。
+if command -v cygpath >/dev/null 2>&1; then
+  SKILL_DEST="$(cygpath -u "$SKILL_DEST")"
+fi
+
 SKILL_PARENT="$(dirname "$SKILL_DEST")"
 SKILL_NAME="$(basename "$SKILL_DEST")"
 SKILL_STAMP="$(date -u +%Y%m%dT%H%M%SZ)"

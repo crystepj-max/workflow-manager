@@ -119,7 +119,17 @@ function runArtifactBinding(cwd, taskId, args, baseline) {
   return { cwd, taskId, runDir: args && args.runDir || null, evaluationBaseline: baseline || args && args.evaluation_baseline || null }
 }
 
-async function issueRun(runId, dsl, modelOverrides, workspace, isolation, homeDirs, hostCall, artifactBinding) {
+function hostPlatform() {
+  return (typeof process !== 'undefined' && process && typeof process.platform === 'string') ? process.platform : 'linux'
+}
+
+function isHostAbsolutePath(p, platform = hostPlatform()) {
+  if (typeof p !== 'string' || !p) return false
+  if (platform === 'win32') return /^(?:[A-Za-z]:[\\/]|\/(?!\/)|(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+)/.test(p)
+  return p.startsWith('/')
+}
+
+async function issueRun(runId, dsl, modelOverrides, workspace, isolation, homeDirs, hostCall, artifactBinding, options) {
   const nodes = dsl && Array.isArray(dsl.nodes) ? dsl.nodes.filter((node) => node && !node.mechanical) : []
   if (!nodes.length) return null
   if (!workspace || !isolation || isolation.guarantee !== 'enforced') {
@@ -127,8 +137,8 @@ async function issueRun(runId, dsl, modelOverrides, workspace, isolation, homeDi
   }
   try {
     const dirs = await homeDirs()
-    const isAbsolutePath = (p) => typeof p === 'string' && /^(\/|[A-Za-z]:[\\/])/.test(p)
-    if (!dirs || !isAbsolutePath(dirs.workspaces)) throw new Error('workspace root unavailable')
+    const platform = typeof options?.platform === 'string' ? options.platform : hostPlatform()
+    if (!dirs || !isHostAbsolutePath(dirs.workspaces, platform)) throw new Error('workspace root unavailable')
     const issued = await hostCall('createProviderRoutes', {
       logical_run_id: runId, work_root: dirs.workspaces, isolation_guarantee: 'enforced', dsl, model_overrides: modelOverrides,
     })
@@ -377,4 +387,5 @@ module.exports = {
   clearRun: activeRoutes.clearRun,
   resolveRoute: activeRoutes.resolve,
   runArtifactBinding,
+  isHostAbsolutePath,
 }

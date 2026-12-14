@@ -2149,12 +2149,15 @@ export function restoreUserSkill(targetDir, id, backupDir, io = fs) {
 
 // ---------- 生成物比对与孤儿清理（LOC-006：单一权威，generate CLI 与 validate 步骤② 共用） ----------
 
-function readGeneratedDir(outDir) {
+function readGeneratedDir(outDir, { platform = process.platform } = {}) {
   if (!fs.existsSync(outDir)) return null;
+  // 只在 Windows 上将路径分隔符 `\` 归一为 POSIX 键 `/`；POSIX 上文件名允许包含字面 `\`，
+  // 不可将其改写成 `/`，否则顶层 `a\b` 会与嵌套 `a/b` 键碰撞而掩盖多余产物。
+  const normalizeKey = platform === 'win32' ? (f) => f.replace(/\\/g, '/') : (f) => f;
   return new Map(
     fs.readdirSync(outDir, { recursive: true })
       .filter((f) => fs.statSync(path.join(outDir, f)).isFile())
-      .map((f) => [f.replace(/\\/g, '/'), fs.readFileSync(path.join(outDir, f), 'utf8')])
+      .map((f) => [normalizeKey(f), fs.readFileSync(path.join(outDir, f), 'utf8')])
   );
 }
 
@@ -2162,8 +2165,8 @@ function readGeneratedDir(outDir) {
  * 三态 diff：missing = map 有磁盘无（将新增）；extra = 磁盘有 map 无（孤儿，由 prune 收敛）；
  * changed = 两侧都有但内容不同（生成物过期或手改）。
  */
-export function compareGeneratedFiles(files, outDir) {
-  const disk = readGeneratedDir(outDir);
+export function compareGeneratedFiles(files, outDir, opts) {
+  const disk = readGeneratedDir(outDir, opts);
   if (!disk) return { missing: [...files.keys()], extra: [], changed: [] };
   const missing = [];
   const extra = [];

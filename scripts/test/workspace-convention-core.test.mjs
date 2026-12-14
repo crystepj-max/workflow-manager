@@ -171,3 +171,19 @@ test('scopeOfPath：例外区（外部运行时 / 编辑器 / 临时目录）识
   assert.equal(scopeOfPath('/w/proj/.scratch/worktrees/dev-a-r1', opts), 'governed');
   assert.equal(scopeOfPath('/w/proj-worktrees/dev-a-r1', opts), 'governed');
 });
+
+test('A3 scopeOfPath：POSIX 字面反斜线文件名不得触发例外区路径段匹配，Windows 正常归一分隔符', () => {
+  const opts = {
+    homedir: '/Users/x',
+    exemptAbsPrefixes: ['/private/tmp/', '/tmp/'],
+    exemptPathSegments: ['.dsh/workspaces', '.cursor/worktrees', '.codex/worktrees'],
+  };
+  // POSIX 语义：目录名里含字面反斜线不得被拆成例外区段
+  assert.equal(scopeOfPath('/w/proj/.cursor\\worktrees/dev-a-r1', { ...opts, platform: 'linux' }), 'governed');
+  assert.equal(scopeOfPath('/w/proj/x\\.codex\\worktrees\\repo', { ...opts, platform: 'darwin' }), 'governed');
+  assert.equal(scopeOfPath('/Users/x/.cursor/worktrees/proj/hplt', { ...opts, platform: 'linux' }), 'external');
+  // Windows 语义：反斜线分隔符正常归一并命中例外区
+  assert.equal(scopeOfPath('C:\\Users\\x\\.cursor\\worktrees\\proj\\hplt', { ...opts, homedir: 'C:\\Users\\x', platform: 'win32' }), 'external');
+  assert.equal(scopeOfPath('C:\\Users\\x\\.codex\\worktrees\\abc\\repo', { ...opts, homedir: 'C:\\Users\\x', platform: 'win32' }), 'external');
+  assert.equal(scopeOfPath('D:\\workspace\\proj-worktrees\\dev-a-r1', { ...opts, homedir: 'C:\\Users\\x', platform: 'win32' }), 'governed');
+});

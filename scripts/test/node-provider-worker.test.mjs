@@ -196,3 +196,24 @@ test('SDK agent-loop and mounted tools use the same scheduler contract', async (
     assert.equal(tools.TOOL_RUNTIME_SCHEDULER, modules[0].TOOL_RUNTIME_SCHEDULER, guidance)
   }
 })
+
+test('A2 validateNodeProviderPayload：按宿主平台校验绝对路径（POSIX 拒盘符路径，Windows 接受完整盘符并拒盘符相对）', () => {
+  // POSIX 拒绝 Windows 盘符路径
+  for (const bad of ['C:\\evidence', 'C:/evidence', 'C:evidence', 'relative/dir']) {
+    assert.throws(() => validateNodeProviderPayload({ ...payload, context: { ...payload.context, agent_cwd: bad } }, { platform: 'linux' }), /context does not match route/)
+    assert.throws(() => validateNodeProviderPayload({ ...payload, context: { ...payload.context, scratch_path: bad } }, { platform: 'darwin' }), /context does not match route/)
+  }
+  assert.deepEqual(validateNodeProviderPayload(payload, { platform: 'linux' }), payload)
+  // Windows 接受完整盘符路径与 UNC 路径，拒绝盘符相对路径与相对路径
+  for (const [cwd, scratch] of [
+    ['C:\\tmp\\evidence', 'D:\\tmp\\scratch'],
+    ['C:/tmp/evidence', '\\\\srv\\share\\scratch'],
+  ]) {
+    const winPayload = { ...payload, context: { ...payload.context, agent_cwd: cwd, scratch_path: scratch } }
+    assert.deepEqual(validateNodeProviderPayload(winPayload, { platform: 'win32' }), winPayload)
+  }
+  for (const bad of ['C:evidence', 'C:sub\\dir', 'C:sub/dir', 'relative/dir', '\\single-backslash', '\\\\onlyhost', '//onlyhost']) {
+    assert.throws(() => validateNodeProviderPayload({ ...payload, context: { ...payload.context, agent_cwd: bad, scratch_path: 'C:\\scratch' } }, { platform: 'win32' }), /context does not match route/)
+    assert.throws(() => validateNodeProviderPayload({ ...payload, context: { ...payload.context, agent_cwd: 'C:\\cwd', scratch_path: bad } }, { platform: 'win32' }), /context does not match route/)
+  }
+})

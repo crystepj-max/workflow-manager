@@ -63,12 +63,13 @@ process.exit(0);
 }
 
 /** 假的 lsof：-iTCP 报告监听端口；-p <pid> 报告该进程打开的开发 Home 文件 */
-function fakeLsof(root, { listenLines = '', homeFiles = '' } = {}) {
+function fakeLsof(root, { listenLines = '', homeFiles = '', crlf = process.platform === 'win32' } = {}) {
   if (process.platform === 'win32') {
     const cjsPath = join(root, 'fake-lsof.cjs')
     const cmdPath = join(root, 'fake-lsof.cmd')
-    writeFileSync(cjsPath, `const listen = ${JSON.stringify(listenLines)}.replace(/\\\\n/g, '\\n');
-const home = ${JSON.stringify(homeFiles)}.replace(/\\\\n/g, '\\n');
+    const eol = crlf ? '\r\n' : '\n'
+    writeFileSync(cjsPath, `const listen = ${JSON.stringify(listenLines)}.replace(/\\\\n/g, ${JSON.stringify(eol)});
+const home = ${JSON.stringify(homeFiles)}.replace(/\\\\n/g, ${JSON.stringify(eol)});
 process.stdout.write(process.argv.slice(2).join(' ').includes('-iTCP') ? listen : home);
 `)
     writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${cjsPath}" %*\r\n`)
@@ -586,6 +587,213 @@ test('status：提示登记表中当前激活的任务，并在本任务被登�
     assert.match(result.stdout, /⚠️ 登记表中激活的是 loc-022-r1/)
     assert.match(result.stdout, /本任务插件停用登记：已登记停用注销（2026-09-13T12:00:00.000Z）/)
   } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Windows 批处理边界：含空格路径（Node 垫片 + 纯批处理 CRLF 探针）、长驻进程 PID 生命周期与退出码传播', {
+  skip: process.platform !== 'win32' ? 'Windows 批处理专项' : false,
+}, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'vwf-dev-plugin-win-'))
+  const spacedDir = join(root, 'dir with space')
+  mkdirSync(spacedDir, { recursive: true })
+  let realChildPid = null
+  let startProc = null
+  try {
+    const devHome = join(root, 'dev home')
+    mkdirSync(devHome, { recursive: true })
+    const canonical = realpathSync(devHome)
+
+    // 1) 含空格目录内的纯 .cmd 探针（非 Node 垫片，验证 cmd.exe /d /s /c + windowsVerbatimArguments 引用），
+    //    显式输出 CRLF 覆盖同一端口与开发 Home 复用识别（B2）。
+    const pureProbe = join(spacedDir, 'pure lsof probe.cmd')
+    const argsFile = join(spacedDir, 'dsh args.txt')
+    const realPidFile = join(spacedDir, 'real child.pid')
+    const dshJs = join(spacedDir, 'long dsh.cjs')
+    const dshCmd = join(spacedDir, 'long dsh.cmd')
+    writeFileSync(dshJs, `const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(argsFile)}, process.argv.slice(2).join('\\n') + '\\n');
+fs.writeFileSync(${JSON.stringify(realPidFile)}, String(process.pid));
+setTimeout(() => {}, 30000);
+`)
+    writeFileSync(dshCmd, `@echo off\r\n"${process.execPath}" "${dshJs}" %*\r\n`)
+
+    const emptyPureProbe = join(spacedDir, 'empty probe.cmd')
+    writeFileSync(emptyPureProbe, '@echo off\r\nexit /b 0\r\n')
+
+    // 2) 长驻子进程启动：解包 Node .cmd 垫片直接启动 node，pidFile 记录的是真实长驻子进程 PID（非外层 cmd.exe）
+    const startExit = new Promise((resolveExit) => {
+      startProc = spawn(process.execPath, [scriptPath, 'start', '--task', 'loc-020-r1'], {
+        env: baseEnv({
+          VWF_DEV_DSH_BIN: dshCmd,
+          VWF_DEV_LSOF_BIN: emptyPureProbe,
+          VWF_DEV_DSH_HOME: devHome,
+          VWF_PRODUCT_DSH_HOME: join(root, 'product-home'),
+        }),
+      })
+      let stdout = ''
+      let stderr = ''
+      startProc.stdout.on('data', (d) => { stdout += d })
+      startProc.stderr.on('data', (d) => { stderr += d })
+      startProc.once('exit', (code) => resolveExit({ status: code ?? 1, stdout, stderr }))
+    })
+
+    await waitForFile(realPidFile)
+    await waitForFile(join(devHome, '.vwf-dev-dsh.pid'))
+    realChildPid = Number(readFileSync(realPidFile, 'utf8').trim())
+    const recordedPid = Number(readFileSync(join(devHome, '.vwf-dev-dsh.pid'), 'utf8').trim())
+    assert.equal(recordedPid, realChildPid, '登记的 PID 必须是真实长驻 DSH 进程而非外层 cmd.exe')
+    assert.equal(isRunning(realChildPid), true, '长驻 DSH 进程启动后应持续存活')
+    assert.deepEqual(readArgs(argsFile), ['web', '--port', TEST_PORT])
+
+    // 3) 用含空格纯 .cmd 探针输出显式 CRLF，验证同端口 + 同开发 Home 识别与复用不重启
+    const cordisMarker = join(canonical, 'profiles', 'web', 'cordis.yml')
+    const pkgMarker = join(canonical, 'profiles', 'web', 'package.json')
+    writeFileSync(pureProbe, [
+      '@echo off',
+      'echo %* | findstr /C:"-iTCP" >nul',
+      'if %errorlevel%==0 (',
+      `  echo p${realChildPid}`,
+      '  echo cnode',
+      '  echo f19',
+      `  echo n127.0.0.1:${TEST_PORT}`,
+      '  exit /b 0',
+      ')',
+      `echo p${realChildPid}`,
+      'echo cnode',
+      'echo f20',
+      `echo n${cordisMarker}`,
+      'echo f21',
+      `echo n${pkgMarker}`,
+      'exit /b 0',
+      '',
+    ].join('\r\n'))
+    const reuse = spawnSync(process.execPath, [scriptPath, 'start', '--task', 'loc-020-r1'], {
+      encoding: 'utf8',
+      env: baseEnv({
+        VWF_DEV_DSH_BIN: dshCmd,
+        VWF_DEV_LSOF_BIN: pureProbe,
+        VWF_DEV_DSH_HOME: devHome,
+        VWF_PRODUCT_DSH_HOME: join(root, 'product-home'),
+      }),
+    })
+    assert.equal(reuse.status, 0, reuse.stderr)
+    assert.match(reuse.stdout, /无需重复启动/)
+
+    // 4) stop --all 真正终止长驻进程并清理登记（不是只等外层 cmd.exe 退出）
+    const stopRes = await new Promise((resolveStop) => {
+      const child = spawn(process.execPath, [scriptPath, 'stop', '--all'], {
+        env: baseEnv({
+          VWF_DEV_DSH_BIN: dshCmd,
+          VWF_DEV_LSOF_BIN: pureProbe,
+          VWF_DEV_DSH_HOME: devHome,
+          VWF_PRODUCT_DSH_HOME: join(root, 'product-home'),
+        }),
+      })
+      let stdout = ''
+      let stderr = ''
+      child.stdout.on('data', (d) => { stdout += d })
+      child.stderr.on('data', (d) => { stderr += d })
+      child.once('exit', (code) => resolveStop({ status: code ?? 1, stdout, stderr }))
+    })
+    assert.equal(stopRes.status, 0, stopRes.stderr)
+    assert.match(stopRes.stdout, /开发 DSH 已停止/)
+    assert.equal(isRunning(realChildPid), false, 'stop --all 后真实长驻 DSH 进程必须已退出')
+    assert.equal(existsSync(join(devHome, '.vwf-dev-dsh.pid')), false, 'pid 登记应被清理')
+    const ledger = JSON.parse(readFileSync(join(devHome, '.vwf-active-task.json'), 'utf8'))
+    assert.equal(ledger.current, null, '激活登记应清空')
+    await startExit
+
+    // 5) 真实 npm cmd-shim 格式（含 `endLocal & goto ... & "%_prog%"  "%dp0%\..." %*`）
+    //    及无扩展名含空格路径解析：仍直接解包为 node 启动且登记真实子进程 PID
+    const npmShimPidFile = join(spacedDir, 'npm shim.pid')
+    const npmShimJs = join(spacedDir, 'npm shim dsh.cjs')
+    const npmShimBase = join(spacedDir, 'npm shim dsh')
+    const npmShimCmd = npmShimBase + '.cmd'
+    writeFileSync(npmShimJs, `const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(npmShimPidFile)}, String(process.pid));
+setTimeout(() => {}, 30000);
+`)
+    writeFileSync(npmShimCmd, [
+      '@ECHO off',
+      'GOTO start',
+      ':find_dp0',
+      'SET dp0=%~dp0',
+      'EXIT /b',
+      ':start',
+      'SETLOCAL',
+      'CALL :find_dp0',
+      'SET _prog=node',
+      'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\npm shim dsh.cjs" %*',
+      '',
+    ].join('\r\n'))
+    let npmShimProc = null
+    let npmShimChildPid = null
+    try {
+      const npmShimExit = new Promise((resolveExit) => {
+        npmShimProc = spawn(process.execPath, [scriptPath, 'start', '--task', 'loc-020-r1'], {
+          env: baseEnv({
+            VWF_DEV_DSH_BIN: npmShimBase,
+            VWF_DEV_LSOF_BIN: emptyPureProbe,
+            VWF_DEV_DSH_HOME: devHome,
+            VWF_PRODUCT_DSH_HOME: join(root, 'product-home'),
+          }),
+        })
+        npmShimProc.once('exit', (code) => resolveExit(code ?? 1))
+      })
+      await waitForFile(npmShimPidFile)
+      await waitForFile(join(devHome, '.vwf-dev-dsh.pid'))
+      npmShimChildPid = Number(readFileSync(npmShimPidFile, 'utf8').trim())
+      assert.equal(
+        Number(readFileSync(join(devHome, '.vwf-dev-dsh.pid'), 'utf8').trim()),
+        npmShimChildPid,
+        '真实 npm cmd-shim（& "%_prog%"）必须解包直接启动 node 并登记真实 PID',
+      )
+      const stopNpmShim = await new Promise((resolveStop) => {
+        const c = spawn(process.execPath, [scriptPath, 'stop', '--all'], {
+          env: baseEnv({
+            VWF_DEV_DSH_BIN: npmShimBase,
+            VWF_DEV_LSOF_BIN: emptyPureProbe,
+            VWF_DEV_DSH_HOME: devHome,
+            VWF_PRODUCT_DSH_HOME: join(root, 'product-home'),
+          }),
+        })
+        c.once('exit', (code) => resolveStop(code ?? 1))
+      })
+      assert.equal(stopNpmShim, 0)
+      assert.equal(isRunning(npmShimChildPid), false, 'stop --all 必须终止 npm cmd-shim 启动的长驻进程')
+      await npmShimExit
+    } finally {
+      if (npmShimChildPid && isRunning(npmShimChildPid)) {
+        spawnSync('taskkill', ['/PID', String(npmShimChildPid), '/T', '/F'], { stdio: 'ignore' })
+      }
+      if (npmShimProc && npmShimProc.exitCode === null) {
+        try { npmShimProc.kill() } catch { /* 已退出 */ }
+      }
+    }
+
+    // 6) 非零退出码真实传播（含空格路径 .cmd）
+    const failJs = join(spacedDir, 'fail dsh.cjs')
+    const failCmd = join(spacedDir, 'fail dsh.cmd')
+    writeFileSync(failJs, 'process.exit(42);\n')
+    writeFileSync(failCmd, `@echo off\r\n"${process.execPath}" "${failJs}" %*\r\n`)
+    const failRes = spawnSync(process.execPath, [scriptPath, 'start', '--task', 'loc-020-r1'], {
+      encoding: 'utf8',
+      env: baseEnv({
+        VWF_DEV_DSH_BIN: failCmd,
+        VWF_DEV_LSOF_BIN: emptyPureProbe,
+        VWF_DEV_DSH_HOME: devHome,
+        VWF_PRODUCT_DSH_HOME: join(root, 'product-home'),
+      }),
+    })
+    assert.equal(failRes.status, 42, 'DSH 非零退出码必须原样传播：' + failRes.stderr)
+  } finally {
+    if (realChildPid && isRunning(realChildPid)) {
+      spawnSync('taskkill', ['/PID', String(realChildPid), '/T', '/F'], { stdio: 'ignore' })
+    }
+    if (startProc && startProc.exitCode === null) {
+      try { startProc.kill() } catch { /* 已退出 */ }
+    }
     rmSync(root, { recursive: true, force: true })
   }
 })

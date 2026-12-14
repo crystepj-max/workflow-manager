@@ -25,7 +25,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { delimiter, dirname, join, resolve } from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import {
@@ -122,8 +122,13 @@ export function registeredTaskNamespaces(root = runsDir) {
 
 function readPid() {
   if (!existsSync(pidFile)) return null
-  const pid = Number(readFileSync(pidFile, 'utf8').trim())
-  return Number.isSafeInteger(pid) && pid > 0 ? pid : null
+  try {
+    const pid = Number(readFileSync(pidFile, 'utf8').trim())
+    return Number.isSafeInteger(pid) && pid > 0 ? pid : null
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return null
+    throw error
+  }
 }
 
 /** 登记「这个实例属于本开发 Home」——发现接管与 spawn 后都要写，收口停机依赖它。 */
@@ -142,11 +147,98 @@ function isRunning(pid) {
   }
 }
 
+function resolveWindowsCommand(command) {
+  const exts = String(process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD')
+    .split(';')
+    .filter(Boolean)
+  if (!/\.[a-z0-9]+$/i.test(command) && !existsSync(command)) {
+    if (/[\\/]/.test(command)) {
+      for (const ext of exts) {
+        const candidate = command + ext
+        if (existsSync(candidate)) return candidate
+      }
+      return command
+    }
+    const pathDirs = String(process.env.PATH || '').split(delimiter).filter(Boolean)
+    for (const dir of pathDirs) {
+      for (const ext of exts) {
+        const candidate = join(dir, command + ext)
+        if (existsSync(candidate)) return candidate
+      }
+    }
+  }
+  return command
+}
+
+/**
+ * 解析 Windows npm / Multica 风格的 Node .cmd 垫片，直接返回其底层 JS 入口。
+ * 直接启动 node 可让 child.pid 即真实 DSH 进程 PID，避免登记外层 cmd.exe PID 导致
+ * stop / 切换等待错进程、真正监听端口的 DSH 仍存活。
+ */
+function resolveWindowsNodeShim(cmdPath) {
+  if (!existsSync(cmdPath)) return null
+  let text
+  try {
+    text = readFileSync(cmdPath, 'utf8')
+  } catch {
+    return null
+  }
+  const m = text.match(
+    /(?:^|\r?\n|&)\s*(?:"[^"\r\n]*node(?:\.exe)?"|node(?:\.exe)?|"%_prog%")\s+"([^"\r\n]+\.(?:[cm]?js))"\s+%\*\s*(?:\r?\n|$)/i,
+  )
+  if (!m) return null
+  const base = dirname(resolve(cmdPath))
+  const rawTarget = m[1]
+    .replace(/%~dp0\\?/gi, base + '\\')
+    .replace(/%dp0%\\?/gi, base + '\\')
+  const target = resolve(base, rawTarget)
+  return existsSync(target) ? target : null
+}
+
+/**
+ * Windows 批处理执行边界：
+ * 1. 能解析出底层 Node 入口的 .cmd/.bat → 直接启动 node（无 cmd.exe 包装，路径含空格也安全）；
+ * 2. 其他 .cmd/.bat → 显式经 cmd.exe /d /s /c + windowsVerbatimArguments 正确引用路径与参数，
+ *    禁止裸传 shell: true 导致含空格路径被拆断。
+ */
+function prepareSpawn(command, args) {
+  if (process.platform !== 'win32') return { command, args, options: {} }
+  const resolved = resolveWindowsCommand(command)
+  if (/\.(cmd|bat)$/i.test(resolved)) {
+    const shimEntry = resolveWindowsNodeShim(resolved)
+    if (shimEntry) return { command: process.execPath, args: [shimEntry, ...args], options: {} }
+    const quoteWin = (s) => '"' + String(s).replace(/"/g, '""') + '"'
+    const cmdLine = '"' + [quoteWin(resolved), ...args.map(quoteWin)].join(' ') + '"'
+    return {
+      command: process.env.ComSpec || 'cmd.exe',
+      args: ['/d', '/s', '/c', cmdLine],
+      options: { windowsVerbatimArguments: true },
+    }
+  }
+  return { command: resolved, args, options: {} }
+}
+
+function terminateProcess(pid, signal = 'SIGTERM') {
+  if (process.platform === 'win32') {
+    const tk = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' })
+    if (!tk.error && tk.status === 0) return
+    try { process.kill(pid, signal) } catch { /* 已退出 */ }
+    return
+  }
+  try {
+    process.kill(-pid, signal)
+  } catch {
+    try { process.kill(pid, signal) } catch { /* 已退出 */ }
+  }
+}
+
 function inspect(command, args) {
-  const result = spawnSync(command, args, {
+  const spec = prepareSpawn(command, args)
+  const result = spawnSync(spec.command, spec.args, {
     encoding: 'utf8',
     maxBuffer: 8 * 1024 * 1024,
-    shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(command),
+    windowsHide: true,
+    ...spec.options,
   })
   if (result.error || result.status !== 0) return null
   return result.stdout
@@ -380,11 +472,7 @@ async function stopDevDsh({ signal = 'SIGTERM', waitMs = 5000 } = {}) {
   if (!target || !isRunning(target)) {
     return { stopped: false, pid: target, reason: target ? 'pid 已不存活' : '无 pid 登记' }
   }
-  try {
-    process.kill(-target, signal)
-  } catch {
-    try { process.kill(target, signal) } catch { /* 已退出 */ }
-  }
+  terminateProcess(target, signal)
   const deadline = Date.now() + waitMs
   while (isRunning(target) && Date.now() < deadline) {
     await sleep(50)
@@ -396,12 +484,14 @@ async function stopDevDsh({ signal = 'SIGTERM', waitMs = 5000 } = {}) {
 
 function spawnDevDsh() {
   mkdirSync(devHome, { recursive: true })
-  const child = spawn(dshBin, ['web', '--port', String(port)], {
+  const spec = prepareSpawn(dshBin, ['web', '--port', String(port)])
+  const child = spawn(spec.command, spec.args, {
     cwd: repoRoot,
     env: { ...process.env, DSH_HOME: devHome },
     stdio: 'inherit',
     detached: true,
-    shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(dshBin),
+    windowsHide: true,
+    ...spec.options,
   })
   if (!Number.isSafeInteger(child.pid)) {
     fail('开发 DSH 进程未能创建。')
@@ -409,11 +499,7 @@ function spawnDevDsh() {
   try {
     writePidFile(child.pid)
   } catch (error) {
-    try {
-      process.kill(-child.pid, 'SIGTERM')
-    } catch {
-      child.kill('SIGTERM')
-    }
+    terminateProcess(child.pid, 'SIGTERM')
     fail(`无法记录开发 DSH PID：${error.message}；已终止本次启动。`)
   }
   return child
@@ -425,11 +511,7 @@ function attachToChild(child) {
   const forwardSignal = (signal) => {
     if (shuttingDown) return
     shuttingDown = true
-    try {
-      process.kill(-child.pid, signal)
-    } catch {
-      child.kill(signal)
-    }
+    terminateProcess(child.pid, signal)
   }
   const onSigint = () => forwardSignal('SIGINT')
   const onSigterm = () => forwardSignal('SIGTERM')

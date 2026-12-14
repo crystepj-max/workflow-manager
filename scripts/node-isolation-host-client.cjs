@@ -97,6 +97,18 @@ function createNodeIsolationHostClient(dependencies = {}) {
   }
 }
 
+function hostPlatform() {
+  return (typeof process !== 'undefined' && process && typeof process.platform === 'string') ? process.platform : 'linux'
+}
+
+// 宿主本机绝对路径校验：POSIX 仅接受 `/` 根路径（拒绝被 POSIX 当作相对路径的 `C:\...`/`C:/...`），
+// Windows 接受完整盘符路径（`C:\...`/`C:/...`）、UNC 路径（`\\host\share`）及根路径 `/`，拒绝盘符相对路径（`C:foo`）。
+function isHostAbsolutePath(p, platform = hostPlatform()) {
+  if (typeof p !== 'string' || !p) return false
+  if (platform === 'win32') return /^(?:[A-Za-z]:[\\/]|\/(?!\/)|(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+)/.test(p)
+  return p.startsWith('/')
+}
+
 async function startProviderWorker(payload, options, dependencies) {
   const subprocess = dependencies.subprocess
   if (!subprocess || typeof subprocess.spawn !== 'function' || typeof dependencies.resolveNode !== 'function'
@@ -107,11 +119,11 @@ async function startProviderWorker(payload, options, dependencies) {
     throw new Error('模型桥缺少受信模型路由或调用身份')
   }
   if (options.signal?.aborted) throw new Error('节点模型桥已取消')
+  const platform = typeof dependencies.platform === 'string' ? dependencies.platform : hostPlatform()
   const node = await dependencies.resolveNode()
   const workerPath = dependencies.workerPath
   const cwd = payload.probeOnly === true ? '/' : payload.context?.agent_cwd
-  const isAbsolutePath = (p) => typeof p === 'string' && /^(\/|[A-Za-z]:[\\/])/.test(p)
-  if (!isAbsolutePath(node) || !isAbsolutePath(workerPath) || !isAbsolutePath(cwd)) {
+  if (!isHostAbsolutePath(node, platform) || !isHostAbsolutePath(workerPath, platform) || !isHostAbsolutePath(cwd, platform)) {
     throw new Error('node provider worker 启动路径无效')
   }
   const serialized = JSON.stringify(payload)
@@ -475,4 +487,4 @@ function serveModelBridge(channel, lease, invocation, signal) {
   return close
 }
 
-module.exports = { createNodeIsolationHostClient, isolationFieldsOf, recordIsolation }
+module.exports = { createNodeIsolationHostClient, isolationFieldsOf, recordIsolation, isHostAbsolutePath }

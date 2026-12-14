@@ -15,10 +15,17 @@ const PROBE_TIMEOUT_MS = 110000
 const require = createRequire(import.meta.url)
 let workerInterrupted = false
 
-export function validateNodeProviderPayload(payload) {
+export function isHostAbsolutePath(p, platform = process.platform) {
+  if (typeof p !== 'string' || !p) return false
+  if (platform === 'win32') return /^(?:[A-Za-z]:[\\/]|\/(?!\/)|(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+)/.test(p)
+  return p.startsWith('/')
+}
+
+export function validateNodeProviderPayload(payload, options = {}) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('node provider request must be an object')
   const route = payload.route
   const context = payload.context
+  const platform = typeof options?.platform === 'string' ? options.platform : process.platform
   if (typeof payload.sessionId !== 'string' || !/^vwf-node-[a-z0-9-]+$/i.test(payload.sessionId)) throw new Error('node provider session id is invalid')
   if (!route || typeof route !== 'object' || Array.isArray(route)) throw new Error('node provider route is missing')
   if (Object.hasOwn(route, 'token')) throw new Error('route token must not enter worker')
@@ -30,8 +37,8 @@ export function validateNodeProviderPayload(payload) {
   }
   if (!context || typeof context !== 'object' || Array.isArray(context)
     || context.isolation_guarantee !== 'enforced' || context.node_id !== route.nodeId || context.profile !== route.profile
-    || typeof context.agent_cwd !== 'string' || !/^(\/|[A-Za-z]:[\\/])/.test(context.agent_cwd)
-    || typeof context.scratch_path !== 'string' || !/^(\/|[A-Za-z]:[\\/])/.test(context.scratch_path)
+    || !isHostAbsolutePath(context.agent_cwd, platform)
+    || !isHostAbsolutePath(context.scratch_path, platform)
     || !Array.isArray(context.writable_roots) || !context.capabilities || typeof context.capabilities !== 'object') {
     throw new Error('node provider context does not match route')
   }

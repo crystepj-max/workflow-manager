@@ -168,24 +168,43 @@ test('WFM-1330：install-workflow-authoring.sh 默认安装、幂等备份切换
   assert.equal(/mv\s+-f\s+"\$tmp_link"/.test(installerSrc), false, '不得用 mv -f 替换软链')
   assert.equal(/mktemp\s+-u/.test(installerSrc), false, '不得使用未独占的 mktemp -u')
 
+  const defaultDest = path.join(fakeHome, '.dsh', 'skills', 'workflow-authoring')
+
+  // 目标在真源目录内必须拒绝（跨平台通用安全边界，含 Windows 盘符路径输入）
+  const rInsideSrc = runInstaller([path.join(SKILL_DIR, 'nested')])
+  assert.notEqual(rInsideSrc.status, 0, '目标在技能真源内必须拒绝')
+  assert.match(rInsideSrc.stderr, /不能位于技能真源内/)
+  assert.equal(fs.readdirSync(SKILL_DIR).some((n) => n.includes('.stage.')), false, '拒绝后不得在真源内残留暂存目录')
+
   // install-workflow-authoring.sh 依赖 renameatx_np / renameat2 原语（仅 Darwin/Linux 支持）；
-  // Windows 按脚本 fail-closed 契约验证在创建正式入口前拒绝且不留暂存目录。
-  if (process.platform !== 'darwin' && process.platform !== 'linux') {
-    const defaultDest = path.join(fakeHome, '.dsh', 'skills', 'workflow-authoring')
-    const rWin = runInstaller()
-    assert.notEqual(rWin.status, 0, '不支持 renameatx_np/renameat2 的平台必须 fail-closed')
-    assert.match(rWin.stderr, /原子拒绝覆盖发布不可用/)
+  // Windows 覆盖全部仍适用的失败契约（首次安装 fail-closed + 已有入口走更新分支保持原样），
+  // 仅将需要 Darwin/Linux 原语才能成功的场景按平台处理。
+  const supportsAtomicPrimitives = process.platform === 'darwin' || process.platform === 'linux'
+  if (!supportsAtomicPrimitives) {
+    // 首次安装：原子拒绝覆盖能力不可用 → 非零退出，不创建正式入口，无暂存残留
+    const rFresh = runInstaller()
+    assert.notEqual(rFresh.status, 0, '不支持 renameatx_np/renameat2 的平台首次安装必须 fail-closed')
+    assert.match(rFresh.stderr, /原子拒绝覆盖发布不可用/)
     assert.equal(fs.existsSync(defaultDest), false, '失败时不得创建正式入口')
     if (fs.existsSync(path.dirname(defaultDest))) {
       assert.equal(fs.readdirSync(path.dirname(defaultDest)).some((n) => n.includes('.stage.')), false, '失败后不得残留暂存目录')
     }
-    return
+
+    // 更新分支：已有入口在原子切换能力不可用时必须保持原样且无暂存残留
+    fs.mkdirSync(defaultDest, { recursive: true })
+    const keepMarker = path.join(defaultDest, 'KEEP_ATOMIC_FAIL.txt')
+    fs.writeFileSync(keepMarker, 'stay-intact\n')
+    const rUpdate = runInstaller()
+    assert.notEqual(rUpdate.status, 0, '已有入口但原子切换不可用时必须返回非零退出码')
+    assert.match(rUpdate.stderr, /原子切换不可用或失败，已保留原入口/)
+    assert.equal(fs.readFileSync(keepMarker, 'utf8'), 'stay-intact\n', '原子切换失败时已有入口必须原样保留')
+    assert.equal(fs.readdirSync(path.dirname(defaultDest)).some((n) => n.includes('.stage.')), false, '失败后不得残留暂存目录')
   }
 
+  if (supportsAtomicPrimitives) {
   // 1. 默认安装 -> ~/.dsh/skills/workflow-authoring，并软链 ~/.agents/skills/workflow-authoring
   const r1 = runInstaller()
   assert.equal(r1.status, 0, r1.stderr)
-  const defaultDest = path.join(fakeHome, '.dsh', 'skills', 'workflow-authoring')
   const agentsLink = path.join(agentsSkills, 'workflow-authoring')
   assert.ok(fs.existsSync(path.join(defaultDest, 'SKILL.md')))
   assert.ok(fs.existsSync(path.join(defaultDest, 'references', 'blueprint-contract.md')))
@@ -298,4 +317,5 @@ test('WFM-1330：install-workflow-authoring.sh 默认安装、幂等备份切换
   assert.match(r10.stderr, /原子拒绝覆盖发布不可用|目标路径已被占用/)
   assert.equal(fs.existsSync(noPyDest), false, '能力不可用时不得在正式路径留下任何东西（含空占位）')
   assert.equal(fs.readdirSync(path.dirname(noPyDest)).some((n) => n.includes('.stage.')), false, '失败后不得残留暂存目录')
+  }
 })

@@ -78,8 +78,15 @@ export function apply(ctx, config) {
   for (const agent of ctx.agents.list()) install(agent)
 }
 
-export function buildStructuredOutputPatch(modulePath, schema) {
-  if (typeof modulePath !== 'string' || !/^(\/|[A-Za-z]:[\\/])/.test(modulePath) || modulePath.includes('\0')) {
+export function isHostAbsolutePath(p, platform = process.platform) {
+  if (typeof p !== 'string' || !p) return false
+  if (platform === 'win32') return /^(?:[A-Za-z]:[\\/]|\/(?!\/)|(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+)/.test(p)
+  return p.startsWith('/')
+}
+
+export function buildStructuredOutputPatch(modulePath, schema, options = {}) {
+  const platform = typeof options?.platform === 'string' ? options.platform : process.platform
+  if (!isHostAbsolutePath(modulePath, platform) || modulePath.includes('\0')) {
     throw new TypeError('structured output module path must be an absolute path')
   }
   assertObjectJsonSchema(schema)
