@@ -1,7 +1,7 @@
 import { pathToFileURL } from 'node:url';
 
 export function displayResults(values) {
-  return [...new Set(values)].sort();
+  return [...new Set(values)].sort((a, b) => a - b);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
