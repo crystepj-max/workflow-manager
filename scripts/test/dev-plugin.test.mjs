@@ -929,6 +929,114 @@ test('Windows 命令解析与 Node 垫片解包（跨平台单元测试：macOS/
       assert.match(fallback.args[3], /dsh\.cmd/)
     }
 
+    // 2d-rel) WFM-1416 Option 1：PATH 相对目录按子进程 cwd 锚定，遇缺 cwd 或盘符相对/根相对条目 fail closed（绝不跳过）
+    const relSpawnCwd = join(root, 'spawn cwd for rel path')
+    const relRuntimeDir = join(relSpawnCwd, 'runtime')
+    const relRuntimeNodeExe = join(relRuntimeDir, 'node.exe')
+    const relCmdBlockCwd = join(root, 'spawn cwd rel cmd block')
+    mkdirSync(relRuntimeDir, { recursive: true })
+    mkdirSync(join(relCmdBlockCwd, 'runtime'), { recursive: true })
+    writeFileSync(relRuntimeNodeExe, '')
+    writeFileSync(join(relCmdBlockCwd, 'runtime', 'node.cmd'), '@echo off\r\n')
+    assert.notEqual(process.cwd(), relSpawnCwd)
+    assert.equal(existsSync(join(process.cwd(), 'runtime', 'node.exe')), false)
+
+    // v8.0.0 与 v9.0.2 × NoDefaultCurrentDirectoryInExePath（未设 / '1' / ''）全部 6 种组合均命中 <spawnCwd>/runtime/node.exe
+    for (const [label, targetPosix] of [
+      ['v8', posixPath],
+      ['v9.0.2', v9PosixPath],
+    ]) {
+      for (const flagVal of [undefined, '1', '']) {
+        for (const relEntry of ['runtime', '.\\runtime']) {
+          const relEnv = {
+            PATH: `${relEntry};${pathNodeDir}`,
+            PATHEXT: '.COM;.EXE;.BAT;.CMD',
+            ComSpec: 'cmd.exe',
+            ...(flagVal !== undefined ? { NoDefaultCurrentDirectoryInExePath: flagVal } : {}),
+          }
+          const relSpec = prepareSpawn(targetPosix, ['web', '--port', '9527'], {
+            platform: 'win32',
+            env: relEnv,
+            cwd: relSpawnCwd,
+          })
+          assert.deepEqual(
+            relSpec,
+            { command: relRuntimeNodeExe, args: [entryJs, 'web', '--port', '9527'], options: {} },
+            `${label} relEntry=${relEntry} NoDefaultCurrentDirectoryInExePath=${JSON.stringify(flagVal)} 必须锚定 child cwd`,
+          )
+        }
+      }
+    }
+
+    // 缺 cwd（即便设了 NoDefaultCurrentDirectoryInExePath='1'）遇相对 PATH → fail closed 回退 cmd.exe
+    for (const [label, targetPosix, targetCmd] of [
+      ['v8', posixPath, cmdPath],
+      ['v9.0.2', v9PosixPath, v9CmdPath],
+    ]) {
+      const noCwdRelEnv = {
+        PATH: `runtime;${pathNodeDir}`,
+        PATHEXT: '.COM;.EXE;.BAT;.CMD',
+        NoDefaultCurrentDirectoryInExePath: '1',
+        ComSpec: 'cmd.exe',
+      }
+      assert.equal(resolveWindowsNodeShim(targetCmd, { env: noCwdRelEnv }), null, `${label} 相对 PATH 缺 cwd 必须 fail closed`)
+      const fb = prepareSpawn(targetPosix, ['web'], { platform: 'win32', env: noCwdRelEnv })
+      assert.equal(fb.command, 'cmd.exe')
+      assert.equal(fb.options.windowsVerbatimArguments, true)
+
+      // 盘符相对（C:runtime）、根相对（\runtime）、不完整 UNC（\\onlyhost）→ 立即 fail closed，绝不跳过到 pathNodeDir
+      for (const ambiguousEntry of ['C:runtime', '\\runtime', '\\\\onlyhost']) {
+        const ambEnv = {
+          PATH: `${ambiguousEntry};${pathNodeDir}`,
+          PATHEXT: '.COM;.EXE;.BAT;.CMD',
+          NoDefaultCurrentDirectoryInExePath: '1',
+          ComSpec: 'cmd.exe',
+        }
+        assert.equal(
+          resolveWindowsNodeShim(targetCmd, { env: ambEnv, cwd: relSpawnCwd }),
+          null,
+          `${label} ${ambiguousEntry} 必须 fail closed`,
+        )
+        const ambSpec = prepareSpawn(targetPosix, ['web'], {
+          platform: 'win32',
+          env: ambEnv,
+          cwd: relSpawnCwd,
+        })
+        assert.equal(ambSpec.command, 'cmd.exe')
+        assert.equal(ambSpec.options.windowsVerbatimArguments, true)
+      }
+
+      // <spawnCwd>/runtime/node.cmd 阻塞 pathNodeDir/node.exe → fail closed，绝不跳过
+      const blockRelEnv = {
+        PATH: `runtime;${pathNodeDir}`,
+        PATHEXT: '.COM;.EXE;.BAT;.CMD',
+        NoDefaultCurrentDirectoryInExePath: '1',
+        ComSpec: 'cmd.exe',
+      }
+      assert.equal(
+        resolveWindowsNodeShim(targetCmd, { env: blockRelEnv, cwd: relCmdBlockCwd }),
+        null,
+        `${label} runtime\\node.cmd 必须阻塞后续 PATH\\node.exe`,
+      )
+    }
+
+    // resolveWindowsCommand 裸名查找同样对相对 PATH 按 cwd 锚定，缺 cwd 时不跳过
+    const relDshCmd = join(relRuntimeDir, 'dsh.cmd')
+    writeFileSync(relDshCmd, '@echo off\r\n')
+    assert.equal(
+      resolveWindowsCommand('dsh', {
+        env: { PATH: `runtime;${spacedDir}`, PATHEXT: '.COM;.EXE;.BAT;.CMD', NoDefaultCurrentDirectoryInExePath: '1' },
+        cwd: relSpawnCwd,
+      }),
+      relDshCmd,
+    )
+    assert.equal(
+      resolveWindowsCommand('dsh', {
+        env: { PATH: `runtime;${spacedDir}`, PATHEXT: '.COM;.EXE;.BAT;.CMD', NoDefaultCurrentDirectoryInExePath: '1' },
+      }),
+      'dsh',
+    )
+
     // 2e) 同目录存在 node.exe 时优先选 <shimDir>\node.exe（显式路径不受 cwd / NoDefaultCurrentDirectoryInExePath 影响），
     //     且 v9.0.2 仍按实际批处理语义在子进程 env 中剥离 `;.JS;`。
     writeFileSync(siblingNodeExe, '')
@@ -1414,6 +1522,74 @@ process.exit(0);
     const blockOut = JSON.parse(readFileSync(cwdBlockOutFile, 'utf8'))
     assert.equal(blockOut.nodeCmdMarker, 'from-cwd-node-cmd', 'cwd\\node.cmd 必须经 cmd.exe 真实执行，绝不可跳过选 PATH\\node.exe')
     assert.deepEqual(blockOut.args, ['web', '--port', TEST_PORT])
+
+    // 5c) WFM-1416 Option 1 实测：相对 PATH 条目 `runtime;...` 锚定到子进程 repoRoot（而非调用方 process.cwd()）
+    rmSync(join(tempRepo, 'node.cmd'), { force: true, maxRetries: 5, retryDelay: 100 })
+    const tempRuntimeDir = join(tempRepo, 'runtime')
+    mkdirSync(tempRuntimeDir, { recursive: true })
+    const tempRuntimeNodeExe = join(tempRuntimeDir, 'node.exe')
+    createDistinctNodeExe(tempRuntimeNodeExe)
+    const tempRuntimeNodeNorm = realpathSync(tempRuntimeNodeExe).toLowerCase()
+    assert.notEqual(tempRuntimeNodeNorm, callerExecNorm)
+    assert.notEqual(tempRuntimeNodeNorm, pathNodeNorm)
+    assert.notEqual(realpathSync(process.cwd()).toLowerCase(), tempRepoNorm)
+
+    for (const flagVal of [undefined, '1']) {
+      const relBinDir = join(root, `npm rel path ${flagVal ?? 'unset'}`)
+      mkdirSync(relBinDir, { recursive: true })
+      const relInfoFile = join(relBinDir, 'child info.json')
+      const relEntryFile = join(relBinDir, 'rel dsh.cjs')
+      writeFileSync(relEntryFile, `const fs = require('node:fs');
+const dest = ${JSON.stringify(relInfoFile)};
+fs.writeFileSync(dest + '.tmp', JSON.stringify({ pid: process.pid, execPath: process.execPath, cwd: process.cwd(), args: process.argv.slice(2) }));
+fs.renameSync(dest + '.tmp', dest);
+setTimeout(() => {}, 30000);
+`)
+      const { posixPath: relPosix } = writeNpmMultiEntryFixture(relBinDir, 'dsh', 'rel dsh.cjs', { version: '9' })
+      let relCaseEnv = withPrependedPath(
+        baseEnv({
+          VWF_DEV_DSH_BIN: relPosix,
+          VWF_DEV_LSOF_BIN: emptyPureProbe,
+          VWF_DEV_DSH_HOME: devHome,
+          VWF_PRODUCT_DSH_HOME: join(root, 'product-home'),
+        }),
+        `runtime;${pathNodeDir}`,
+      )
+      relCaseEnv = withEnvOverride(relCaseEnv, 'NoDefaultCurrentDirectoryInExePath', flagVal)
+      let relProc = null
+      let relChildPid = null
+      try {
+        const relExit = new Promise((resolveExit) => {
+          relProc = spawn(process.execPath, [tempScriptPath, 'start', '--task', 'loc-020-r1'], { env: relCaseEnv })
+          relProc.once('exit', (code) => resolveExit(code ?? 1))
+        })
+        await waitForFile(relInfoFile)
+        await waitForFile(join(devHome, '.vwf-dev-dsh.pid'))
+        const relInfo = JSON.parse(readFileSync(relInfoFile, 'utf8'))
+        relChildPid = relInfo.pid
+        assert.equal(
+          realpathSync(relInfo.execPath).toLowerCase(),
+          tempRuntimeNodeNorm,
+          `相对 PATH (NoDefaultCurrentDirectoryInExePath=${JSON.stringify(flagVal)}) 必须启动 tempRepo\\runtime\\node.exe`,
+        )
+        assert.equal(realpathSync(relInfo.cwd).toLowerCase(), tempRepoNorm)
+        assert.equal(Number(readFileSync(join(devHome, '.vwf-dev-dsh.pid'), 'utf8').trim()), relChildPid)
+        const stopCode = await new Promise((resolveStop) => {
+          const c = spawn(process.execPath, [tempScriptPath, 'stop', '--all'], { env: relCaseEnv })
+          c.once('exit', (code) => resolveStop(code ?? 1))
+        })
+        assert.equal(stopCode, 0)
+        assert.equal(isRunning(relChildPid), false)
+        await relExit
+      } finally {
+        if (relChildPid && isRunning(relChildPid)) {
+          spawnSync('taskkill', ['/PID', String(relChildPid), '/T', '/F'], { stdio: 'ignore' })
+        }
+        if (relProc && relProc.exitCode === null) {
+          try { relProc.kill() } catch { /* 已退出 */ }
+        }
+      }
+    }
 
     // 6) 含自定义 SET 语义的 .cmd 垫片（即便含空格路径且旁边有同名 POSIX 文件）必须拒绝解包并保留环境变量语义
     const customMarkerFile = join(spacedDir, 'custom marker.json')

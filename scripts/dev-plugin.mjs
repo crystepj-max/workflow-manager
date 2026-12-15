@@ -26,7 +26,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve, win32 } from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import {
@@ -198,24 +198,49 @@ function candidateWithExt(base, ext) {
   return null
 }
 
-function findFirstBareWindowsMatch(raw, dirs, exts, hasExplicitExt) {
+/**
+ * 严格按从左到右解析 Windows PATH 中的单个目录项：
+ * - 完整绝对路径（`C:\...`、`C:/...`、有效 UNC `\\server\share...`，以及非 Windows 宿主机测试用的 POSIX `/...`）→ 直接使用；
+ * - 盘符相对（`C:runtime`）或根相对（`\runtime`、`\\onlyhost`、Windows 上的 `/runtime`）→ 视为不可安全等价（ambiguous），
+ *   必须 fail closed，绝不跳过继续查后续条目；
+ * - 普通相对目录（`runtime`、`.\runtime`、`.` 等）→ 未提供 `cwd` 时 fail closed；提供 `cwd` 时锚定到子进程 `cwd`。
+ */
+function resolveWindowsPathDirEntry(entry, cwd) {
+  if (/^[A-Za-z]:[\\/]/.test(entry)) return { status: 'ok', dir: entry }
+  if (/^\\\\[^\\/]+[\\/][^\\/]+/.test(entry)) return { status: 'ok', dir: entry }
+  if (process.platform !== 'win32' && entry.startsWith('/')) return { status: 'ok', dir: entry }
+  if (/^[A-Za-z]:/.test(entry) || /^[\\/]/.test(entry)) return { status: 'ambiguous', dir: null }
+  if (!cwd) return { status: 'ambiguous', dir: null }
+  const anchored =
+    process.platform === 'win32'
+      ? win32.resolve(cwd, entry)
+      : resolve(cwd, entry.replace(/\\/g, '/'))
+  return { status: 'ok', dir: anchored }
+}
+
+function findFirstBareWindowsMatch(raw, dirs, exts, hasExplicitExt, { cwd } = {}) {
   const lowerRaw = raw.toLowerCase()
-  for (const dir of dirs) {
+  for (const dirEntry of dirs) {
+    const resolvedDir = resolveWindowsPathDirEntry(dirEntry, cwd)
+    if (resolvedDir.status !== 'ok') return { status: 'ambiguous', path: null }
+    const dir = resolvedDir.dir
     if (hasExplicitExt) {
       const candidate = join(dir, raw)
-      if (isExistingFile(candidate)) return candidate
+      if (isExistingFile(candidate)) return { status: 'hit', path: candidate }
       if (process.platform !== 'win32') {
         const lowerCandidate = join(dir, lowerRaw)
-        if (lowerCandidate !== candidate && isExistingFile(lowerCandidate)) return lowerCandidate
+        if (lowerCandidate !== candidate && isExistingFile(lowerCandidate)) {
+          return { status: 'hit', path: lowerCandidate }
+        }
       }
     } else {
       for (const ext of exts) {
         const hit = candidateWithExt(join(dir, raw), ext)
-        if (hit) return hit
+        if (hit) return { status: 'hit', path: hit }
       }
     }
   }
-  return null
+  return { status: 'miss', path: null }
 }
 
 /**
@@ -223,7 +248,8 @@ function findFirstBareWindowsMatch(raw, dirs, exts, hasExplicitExt) {
  * - 无 PATHEXT 后缀时，即便同名无扩展文件（如 npm 同目录生成的 POSIX `dsh` shell 脚本）存在，
  *   仍优先按 PATHEXT 顺序匹配真实文件（跳过目录），避免误命中 POSIX 脚本绕过 `.cmd`；
  * - 裸名查找时，若未设置 `NoDefaultCurrentDirectoryInExePath` 且提供 `cwd`，按 `[cwd, ...PATH]` 顺序搜索，
- *   若已设置 `NoDefaultCurrentDirectoryInExePath`（存在即生效，无论值是否为空）则跳过 `cwd` 仅搜 `PATH`。
+ *   若已设置 `NoDefaultCurrentDirectoryInExePath`（存在即生效，无论值是否为空）则跳过 `cwd` 仅搜 `PATH`；
+ * - `PATH` 中的相对目录严格按子进程 `cwd` 锚定，遇到缺 `cwd` 或盘符相对/根相对条目时立即停止不跳过。
  */
 export function resolveWindowsCommand(command, { env = process.env, cwd } = {}) {
   const raw = String(command ?? '')
@@ -244,7 +270,8 @@ export function resolveWindowsCommand(command, { env = process.env, cwd } = {}) 
 
   const pathDirs = readWindowsPathDirs(env)
   const dirs = cwd && !hasNoDefaultCurrentDirectoryInExePath(env) ? [cwd, ...pathDirs] : pathDirs
-  return findFirstBareWindowsMatch(raw, dirs, exts, hasPathExt) || raw
+  const match = findFirstBareWindowsMatch(raw, dirs, exts, hasPathExt, { cwd })
+  return match.status === 'hit' ? match.path : raw
 }
 
 function tokenizeBatchArgs(input) {
@@ -342,10 +369,10 @@ function resolveNodeFromCwdAndPath(rawProg, { env = process.env, cwd } = {}) {
   const dirs = hasNoDefaultCwd ? pathDirs : [cwd, ...pathDirs]
   const exts = readWindowsPathExts(env)
   const hasExplicitExt = /\.(?:exe|com)$/i.test(rawProg)
-  const firstHit = findFirstBareWindowsMatch(rawProg, dirs, exts, hasExplicitExt)
-  if (!firstHit) return null
-  if (!/\.(?:exe|com)$/i.test(firstHit)) return null
-  return isExistingFile(firstHit) ? firstHit : null
+  const match = findFirstBareWindowsMatch(rawProg, dirs, exts, hasExplicitExt, { cwd })
+  if (match.status !== 'hit') return null
+  if (!/\.(?:exe|com)$/i.test(match.path)) return null
+  return isExistingFile(match.path) ? match.path : null
 }
 
 function resolveExplicitNodeProg(rawProg, shimDir, { env = process.env, cwd } = {}) {
