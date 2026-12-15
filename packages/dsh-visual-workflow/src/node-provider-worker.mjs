@@ -331,7 +331,10 @@ function prepareProbePayload(payload, root) {
       writable_roots: [scratch, evidence],
     },
     prompt: [{ type: 'text', text: 'Reply with only: pong' }],
-    agentOptions: { ...payload.agentOptions, maxTokens: payload.agentOptions?.maxTokens ?? 16 },
+    // 探针额度必须容纳推理模型的思考输出 + 一行文本：maxTokens 计入 reasoning
+    // tokens，16 会在默认推理档位下被思考耗尽（turn 以 max-tokens 结束、无文本），
+    // 被误报成 Provider EMPTY_RESPONSE 并阻断启动（issue #400 预检探针实测）。
+    agentOptions: { ...payload.agentOptions, maxTokens: payload.agentOptions?.maxTokens ?? 2048 },
   }
 }
 
