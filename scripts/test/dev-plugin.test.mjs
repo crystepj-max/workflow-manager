@@ -598,8 +598,13 @@ test('status：提示登记表中当前激活的任务，并在本任务被登�
   }
 })
 
-function npmCmdShimContent(relTarget, { extraLines = [], nodeFlags = '' } = {}) {
+function npmCmdShimContent(relTarget, { version = '8', extraLines = [], nodeFlags = '', execPrefix = '' } = {}) {
   const flagPart = nodeFlags ? ` ${nodeFlags} ` : '  '
+  const isV9 = String(version) === '9'
+  const elseLines = isV9
+    ? ['  SET "_prog=node"']
+    : ['  SET "_prog=node"', '  SET PATHEXT=%PATHEXT:;.JS;=;%']
+  const pathextPart = isV9 ? 'set PATHEXT=%PATHEXT:;.JS;=;% & ' : ''
   return [
     '@ECHO off',
     'GOTO start',
@@ -613,10 +618,9 @@ function npmCmdShimContent(relTarget, { extraLines = [], nodeFlags = '' } = {}) 
     'IF EXIST "%dp0%\\node.exe" (',
     '  SET "_prog=%dp0%\\node.exe"',
     ') ELSE (',
-    '  SET "_prog=node"',
-    '  SET PATHEXT=%PATHEXT:;.JS;=;%',
+    ...elseLines,
     ')',
-    `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"${flagPart}"%dp0%\\${relTarget}" %*`,
+    `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & ${pathextPart}${execPrefix}"%_prog%"${flagPart}"%dp0%\\${relTarget}" %*`,
     '',
   ].join('\r\n')
 }
@@ -631,17 +635,24 @@ function writeNpmMultiEntryFixture(dir, name, relTarget, shimOpts = {}) {
   return { posixPath, cmdPath, ps1Path }
 }
 
-function withPrependedPath(env, firstDir) {
+function withEnvOverride(env, targetKey, value) {
   const next = { ...env }
-  let existing = ''
+  const lower = targetKey.toLowerCase()
   for (const key of Object.keys(next)) {
-    if (key.toLowerCase() === 'path') {
-      if (typeof next[key] === 'string') existing = next[key]
-      delete next[key]
+    if (key.toLowerCase() === lower) delete next[key]
+  }
+  if (value !== undefined) next[targetKey] = value
+  return next
+}
+
+function withPrependedPath(env, firstDir) {
+  let existing = ''
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === 'path' && typeof env[key] === 'string') {
+      existing = env[key]
     }
   }
-  next.PATH = existing ? `${firstDir};${existing}` : firstDir
-  return next
+  return withEnvOverride(env, 'PATH', existing ? `${firstDir};${existing}` : firstDir)
 }
 
 function createDistinctNodeExe(destPath) {
@@ -652,29 +663,83 @@ function createDistinctNodeExe(destPath) {
   }
 }
 
+/** 构造完全隔离的临时 repoRoot，验证 dev-plugin.mjs start 真实将 repoRoot 作为 cwd 传入 prepareSpawn。 */
+function createIsolatedRepoRoot(parentDir, name = 'temp repo root') {
+  const tempRepo = join(parentDir, name)
+  const scriptsDir = join(tempRepo, 'scripts')
+  const pluginSrcDir = join(tempRepo, 'packages', 'dsh-visual-workflow', 'src')
+  const pluginScriptsDir = join(tempRepo, 'packages', 'dsh-visual-workflow', 'scripts')
+  const rolesDir = join(tempRepo, 'dsh', 'roles')
+  const schemaDir = join(tempRepo, 'docs', 'design', 'node-isolation')
+  for (const d of [scriptsDir, pluginSrcDir, pluginScriptsDir, rolesDir, schemaDir]) {
+    mkdirSync(d, { recursive: true })
+  }
+  const realScriptsDir = dirname(scriptPath)
+  copyFileSync(scriptPath, join(scriptsDir, 'dev-plugin.mjs'))
+  copyFileSync(join(realScriptsDir, 'workspace-paths.mjs'), join(scriptsDir, 'workspace-paths.mjs'))
+  for (const rel of [
+    'scripts/role-library.cjs',
+    'scripts/node-provider-core.cjs',
+    'scripts/node-provider-routes.mjs',
+    'scripts/node-isolation-host-client.cjs',
+    'scripts/node-isolation-host.mjs',
+    'scripts/node-isolation.mjs',
+    'scripts/node-isolation-launcher.mjs',
+    'scripts/workspace-isolation.mjs',
+    'scripts/workspace-isolation-host-helpers.mjs',
+    'scripts/cwf-validate.mjs',
+    'dsh/roles/builtin-roles.json',
+    'docs/design/node-isolation/schema.json',
+    'packages/dsh-visual-workflow/package.json',
+    'packages/dsh-visual-workflow/src/host.js',
+    'packages/dsh-visual-workflow/src/client.js',
+    'packages/dsh-visual-workflow/src/node-provider-worker.mjs',
+    'packages/dsh-visual-workflow/src/node-provider-loopback-proxy.mjs',
+    'packages/dsh-visual-workflow/src/structured-output.mjs',
+  ]) {
+    writeFileSync(join(tempRepo, rel), '{}')
+  }
+  writeFileSync(join(pluginScriptsDir, 'build-bundle.mjs'), 'process.exit(0);\n')
+  return { tempRepo, tempScriptPath: join(scriptsDir, 'dev-plugin.mjs') }
+}
+
 test('Windows 命令解析与 Node 垫片解包（跨平台单元测试：macOS/Linux/Windows 均运行）', () => {
   const root = mkdtempSync(join(tmpdir(), 'vwf-dev-plugin-win-unit-'))
   try {
     const spacedDir = join(root, 'npm bin with space')
+    const v9Dir = join(root, 'npm v9 bin with space')
     const pkgDir = join(root, 'pkg lib')
     const posixOnlyDir = join(root, 'posix only')
+    const emptyCwdDir = join(root, 'empty cwd')
+    const cwdNodeDir = join(root, 'cwd with node')
+    const cwdCmdBlockDir = join(root, 'cwd with node cmd')
     const pathNodeDir = join(root, 'custom path node')
     const jsShadowDir = join(root, 'js shadow')
     const cmdNodeDir = join(root, 'cmd node wrapper')
     const explicitNodeDir = join(root, 'explicit node dir')
-    for (const d of [spacedDir, pkgDir, posixOnlyDir, pathNodeDir, jsShadowDir, cmdNodeDir, explicitNodeDir]) {
+    for (const d of [
+      spacedDir, v9Dir, pkgDir, posixOnlyDir, emptyCwdDir,
+      cwdNodeDir, cwdCmdBlockDir, pathNodeDir, jsShadowDir, cmdNodeDir, explicitNodeDir,
+    ]) {
       mkdirSync(d, { recursive: true })
     }
 
     const entryJs = join(pkgDir, 'bin.js')
     writeFileSync(entryJs, '// fake dsh entry\n')
 
-    // 完整 npm 三件套：同目录同时存在无扩展 POSIX `dsh`、`dsh.cmd`、`dsh.ps1`，
+    // 完整 npm 三件套（v8 与 v9.0.2）：同目录同时存在无扩展 POSIX `dsh`、`dsh.cmd`、`dsh.ps1`，
     // 并放一个同名目录 `dsh.exe` 验证 isExistingFile 绝不误命中目录。
     const { posixPath, cmdPath } = writeNpmMultiEntryFixture(
       spacedDir,
       'dsh',
       '..\\pkg lib\\bin.js',
+      { version: '8' },
+    )
+    const { posixPath: v9PosixPath, cmdPath: v9CmdPath } = writeNpmMultiEntryFixture(
+      v9Dir,
+      'dsh',
+      '..\\pkg lib\\bin.js',
+      { version: '9' },
     )
     mkdirSync(join(spacedDir, 'dsh.exe'))
     writeFileSync(join(posixOnlyDir, 'dsh'), '#!/bin/sh\nexit 99\n')
@@ -691,6 +756,29 @@ test('Windows 命令解析与 Node 垫片解包（跨平台单元测试：macOS/
       }),
       cmdPath,
     )
+    // 裸名配合 cwd：未设 NoDefaultCurrentDirectoryInExePath 时 cwd 优先于 PATH；设置（含空串）后跳过 cwd
+    const cwdDshCmd = join(cwdNodeDir, 'dsh.cmd')
+    writeFileSync(cwdDshCmd, '@echo off\r\n')
+    assert.equal(
+      resolveWindowsCommand('dsh', {
+        env: { PATH: spacedDir, PATHEXT: '.COM;.EXE;.BAT;.CMD' },
+        cwd: cwdNodeDir,
+      }),
+      cwdDshCmd,
+    )
+    for (const flagVal of ['1', '']) {
+      assert.equal(
+        resolveWindowsCommand('dsh', {
+          env: {
+            PATH: spacedDir,
+            PATHEXT: '.COM;.EXE;.BAT;.CMD',
+            NoDefaultCurrentDirectoryInExePath: flagVal,
+          },
+          cwd: cwdNodeDir,
+        }),
+        cmdPath,
+      )
+    }
     // 精确遵守 PATHEXT 顺序（.CMD 在 .EXE 之前时优先 .cmd）
     const toolExe = join(spacedDir, 'tool.exe')
     const toolCmd = join(spacedDir, 'tool.cmd')
@@ -718,44 +806,122 @@ test('Windows 命令解析与 Node 垫片解包（跨平台单元测试：macOS/
       cmdPath,
     )
 
-    // 2) A1-R2 #2：npm cmd-shim 严格按 <shimDir>\node.exe → env.PATH node → null（不代换 process.execPath）
+    // 2) A1-R2 #2 & A1-R3 #1/#2：npm cmd-shim (v8.0.0 & v9.0.2) 运行时选择与 cwd/NoDefaultCurrentDirectoryInExePath 语义
     const siblingNodeExe = join(spacedDir, 'node.exe')
+    const v9SiblingNodeExe = join(v9Dir, 'node.exe')
+    const cwdNodeExe = join(cwdNodeDir, 'node.exe')
     const pathNodeExe = join(pathNodeDir, 'node.exe')
+    writeFileSync(cwdNodeExe, '')
     writeFileSync(pathNodeExe, '')
+    writeFileSync(join(cwdCmdBlockDir, 'node.cmd'), '@echo off\r\n')
     writeFileSync(join(jsShadowDir, 'node.js'), '')
     writeFileSync(join(cmdNodeDir, 'node.cmd'), '@echo off\r\n')
     writeFileSync(join(posixOnlyDir, 'node'), '#!/bin/sh\n')
 
-    // 2a) 无同目录 node.exe 时，必须选 env.PATH 中的 node.exe（绝非 process.execPath）
-    const pathSpec = prepareSpawn(posixPath, ['web', '--port', '9527'], {
-      platform: 'win32',
-      env: { PATH: pathNodeDir, PATHEXT: '.COM;.EXE;.BAT;.CMD' },
-    })
-    assert.deepEqual(pathSpec, {
-      command: pathNodeExe,
-      args: [entryJs, 'web', '--port', '9527'],
-      options: {},
-    })
-    assert.notEqual(pathSpec.command, process.execPath)
+    // 2a) 未设 NoDefaultCurrentDirectoryInExePath 且未传 cwd → 无法证明等价，必须 fail closed 返回 null 回退 cmd.exe
+    for (const [label, targetPosix, targetCmd] of [
+      ['v8', posixPath, cmdPath],
+      ['v9.0.2', v9PosixPath, v9CmdPath],
+    ]) {
+      const envNoFlag = { PATH: pathNodeDir, PATHEXT: '.COM;.EXE;.BAT;.CMD', ComSpec: 'C:\\Windows\\System32\\cmd.exe' }
+      assert.equal(resolveWindowsNodeShim(targetCmd, { env: envNoFlag }), null, `${label} 缺 cwd 必须 fail closed`)
+      const noCwdSpec = prepareSpawn(targetPosix, ['web', '--port', '9527'], {
+        platform: 'win32',
+        env: envNoFlag,
+      })
+      assert.equal(noCwdSpec.command, 'C:\\Windows\\System32\\cmd.exe')
+      assert.deepEqual(noCwdSpec.args.slice(0, 3), ['/d', '/s', '/c'])
+      assert.equal(noCwdSpec.options.windowsVerbatimArguments, true)
+    }
 
-    // 2b) PATHEXT 含 .JS 时与 npm `SET PATHEXT=%PATHEXT:;.JS;=;%` 一致，不误中前置 node.js
-    assert.deepEqual(
-      resolveWindowsNodeShim(cmdPath, {
-        env: { PATH: `${jsShadowDir};${pathNodeDir}`, PATHEXT: '.JS;.EXE;.CMD' },
-      }),
-      { command: pathNodeExe, args: [entryJs] },
+    // 2b) cwd vs PATH 优先级（v8 与 v9.0.2 均验证）：
+    //     - 未设 NoDefaultCurrentDirectoryInExePath 时优先选 cwd\node.exe；
+    //     - 设置 NoDefaultCurrentDirectoryInExePath（'1' 与空串 ''）时跳过 cwd 选 PATH\node.exe；
+    //     - cwd 中存在 node.cmd 阻塞 PATH\node.exe 时必须 fail closed（返回 null，绝不跳过 cwd\node.cmd）！
+    for (const [label, targetPosix, targetCmd] of [
+      ['v8', posixPath, cmdPath],
+      ['v9.0.2', v9PosixPath, v9CmdPath],
+    ]) {
+      const baseWinEnv = { PATH: pathNodeDir, PATHEXT: '.COM;.EXE;.BAT;.CMD', ComSpec: 'cmd.exe' }
+      const cwdSpec = prepareSpawn(targetPosix, ['web', '--port', '9527'], {
+        platform: 'win32',
+        env: baseWinEnv,
+        cwd: cwdNodeDir,
+      })
+      assert.deepEqual(cwdSpec, {
+        command: cwdNodeExe,
+        args: [entryJs, 'web', '--port', '9527'],
+        options: {},
+      }, `${label} 未设 NoDefaultCurrentDirectoryInExePath 时必须先选 cwd\\node.exe`)
+      assert.notEqual(cwdSpec.command, process.execPath)
+
+      for (const flagVal of ['1', '']) {
+        const skipCwdEnv = { ...baseWinEnv, NoDefaultCurrentDirectoryInExePath: flagVal }
+        const pathSpec = prepareSpawn(targetPosix, ['web', '--port', '9527'], {
+          platform: 'win32',
+          env: skipCwdEnv,
+          cwd: cwdNodeDir,
+        })
+        assert.deepEqual(pathSpec, {
+          command: pathNodeExe,
+          args: [entryJs, 'web', '--port', '9527'],
+          options: {},
+        }, `${label} NoDefaultCurrentDirectoryInExePath=${JSON.stringify(flagVal)} 必须跳过 cwd 选 PATH\\node.exe`)
+        // 设置 NoDefaultCurrentDirectoryInExePath 后即便省略 cwd 也可安全解析 PATH\node.exe
+        assert.deepEqual(
+          resolveWindowsNodeShim(targetCmd, { env: skipCwdEnv }),
+          { command: pathNodeExe, args: [entryJs] },
+        )
+      }
+
+      // cwd\node.cmd 在 PATH\node.exe 之前 → 首命中非 .exe/.com → fail closed 返回 null
+      assert.equal(
+        resolveWindowsNodeShim(targetCmd, { env: baseWinEnv, cwd: cwdCmdBlockDir }),
+        null,
+        `${label} cwd\\node.cmd 必须阻塞解包，不可跳过选 PATH\\node.exe`,
+      )
+      const blockedSpec = prepareSpawn(targetPosix, ['web'], {
+        platform: 'win32',
+        env: baseWinEnv,
+        cwd: cwdCmdBlockDir,
+      })
+      assert.equal(blockedSpec.command, 'cmd.exe')
+      assert.equal(blockedSpec.options.windowsVerbatimArguments, true)
+    }
+
+    // 2c) cmd-shim@9.0.2 vs cmd-shim@8.0.0 的 PATHEXT `;.JS;` 语义差异：
+    //     - v9.0.2 在 endLocal 之后执行 `set PATHEXT=%PATHEXT:;.JS;=;%`，故跳过前置 jsShadowDir\node.js 命中 pathNodeExe，
+    //       且在 options.env 中将 PATHEXT 的 `;.JS;` 剥离传给子进程；
+    //     - v8.0.0 的 SET PATHEXT 在 SETLOCAL 内，endLocal 已恢复原 PATHEXT，故前置 jsShadowDir\node.js 被首命中并 fail closed。
+    const pathextWithJs = '.COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC'
+    const pathextStripped = '.COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JSE;.WSF;.WSH;.MSC'
+    const jsEnv = { PATH: `${jsShadowDir};${pathNodeDir}`, PATHEXT: pathextWithJs, ComSpec: 'cmd.exe' }
+    const v9JsSpec = prepareSpawn(v9PosixPath, ['web', '--port', '9527'], {
+      platform: 'win32',
+      env: jsEnv,
+      cwd: emptyCwdDir,
+    })
+    assert.equal(v9JsSpec.command, pathNodeExe)
+    assert.deepEqual(v9JsSpec.args, [entryJs, 'web', '--port', '9527'])
+    assert.equal(v9JsSpec.options.env.PATHEXT, pathextStripped)
+    assert.equal(
+      resolveWindowsNodeShim(cmdPath, { env: jsEnv, cwd: emptyCwdDir }),
+      null,
+      'v8.0.0 endLocal 恢复 ;.JS; 后前置 node.js 必须 fail closed 回退 cmd.exe',
     )
 
-    // 2c) 无同目录 node.exe 且 env.PATH 无法解析真实 node.exe（空 PATH / 仅有 node.cmd / 仅有 POSIX node）→ 返回 null 并退回 cmd.exe
+    // 2d) 无同目录 node.exe 且 cwd/PATH 无法解析真实 node.exe（空 PATH / 仅有 node.cmd / 仅有 POSIX node）→ 返回 null 并退回 cmd.exe
     for (const emptyEnv of [
       { PATH: '', PATHEXT: '.COM;.EXE;.BAT;.CMD', ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
       { PATH: cmdNodeDir, PATHEXT: '.COM;.EXE;.BAT;.CMD', ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
       { PATH: posixOnlyDir, PATHEXT: '.COM;.EXE;.BAT;.CMD', ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
     ]) {
-      assert.equal(resolveWindowsNodeShim(cmdPath, { env: emptyEnv }), null)
-      const fallback = prepareSpawn(posixPath, ['web', '--port', '9527'], {
+      assert.equal(resolveWindowsNodeShim(cmdPath, { env: emptyEnv, cwd: emptyCwdDir }), null)
+      assert.equal(resolveWindowsNodeShim(v9CmdPath, { env: emptyEnv, cwd: emptyCwdDir }), null)
+      const fallback = prepareSpawn(v9PosixPath, ['web', '--port', '9527'], {
         platform: 'win32',
         env: emptyEnv,
+        cwd: emptyCwdDir,
       })
       assert.equal(fallback.command, 'C:\\Windows\\System32\\cmd.exe')
       assert.deepEqual(fallback.args.slice(0, 3), ['/d', '/s', '/c'])
@@ -763,27 +929,51 @@ test('Windows 命令解析与 Node 垫片解包（跨平台单元测试：macOS/
       assert.match(fallback.args[3], /dsh\.cmd/)
     }
 
-    // 2d) 同目录存在 node.exe 时优先选 <shimDir>\node.exe（高于 env.PATH）
+    // 2e) 同目录存在 node.exe 时优先选 <shimDir>\node.exe（显式路径不受 cwd / NoDefaultCurrentDirectoryInExePath 影响），
+    //     且 v9.0.2 仍按实际批处理语义在子进程 env 中剥离 `;.JS;`。
     writeFileSync(siblingNodeExe, '')
+    writeFileSync(v9SiblingNodeExe, '')
     const siblingSpec = prepareSpawn(posixPath, ['web', '--port', '9527'], {
       platform: 'win32',
-      env: { PATH: pathNodeDir, PATHEXT: '.COM;.EXE;.BAT;.CMD' },
+      env: { PATH: pathNodeDir, PATHEXT: pathextWithJs },
     })
     assert.deepEqual(siblingSpec, {
       command: siblingNodeExe,
       args: [entryJs, 'web', '--port', '9527'],
       options: {},
     })
+    const v9SiblingSpec = prepareSpawn(v9PosixPath, ['web', '--port', '9527'], {
+      platform: 'win32',
+      env: { PATH: pathNodeDir, PATHEXT: pathextWithJs },
+    })
+    assert.equal(v9SiblingSpec.command, v9SiblingNodeExe)
+    assert.deepEqual(v9SiblingSpec.args, [entryJs, 'web', '--port', '9527'])
+    assert.equal(v9SiblingSpec.options.env.PATHEXT, pathextStripped)
 
-    // 2e) 带安全 Node 标志（如 --no-warnings）的 npm cmd-shim 原样保留标志
+    // 裸名命令（无路径分隔符）在缺 cwd 且未设 NoDefaultCurrentDirectoryInExePath 时，
+    // 即便 PATH 中对应 .cmd 有同目录 node.exe，prepareSpawn 也 fail closed 回退 cmd.exe（避免遗漏 cwd 遮蔽）。
+    const bareNoCwdSpec = prepareSpawn('dsh', ['web'], {
+      platform: 'win32',
+      env: { PATH: spacedDir, PATHEXT: '.COM;.EXE;.BAT;.CMD', ComSpec: 'cmd.exe' },
+    })
+    assert.equal(bareNoCwdSpec.command, 'cmd.exe')
+    assert.equal(bareNoCwdSpec.options.windowsVerbatimArguments, true)
+
+    // 2f) 带安全 Node 标志（如 --no-warnings）的 npm cmd-shim（v8 与 v9.0.2）原样保留标志
     const flaggedCmd = join(spacedDir, 'dsh-flag.cmd')
-    writeFileSync(flaggedCmd, npmCmdShimContent('..\\pkg lib\\bin.js', { nodeFlags: '--no-warnings' }))
+    writeFileSync(flaggedCmd, npmCmdShimContent('..\\pkg lib\\bin.js', { version: '8', nodeFlags: '--no-warnings' }))
     assert.deepEqual(
       resolveWindowsNodeShim(flaggedCmd, { env: { PATH: pathNodeDir, PATHEXT: '.COM;.EXE;.BAT;.CMD' } }),
       { command: siblingNodeExe, args: ['--no-warnings', entryJs] },
     )
+    const v9FlaggedCmd = join(v9Dir, 'dsh-flag.cmd')
+    writeFileSync(v9FlaggedCmd, npmCmdShimContent('..\\pkg lib\\bin.js', { version: '9', nodeFlags: '--no-warnings' }))
+    assert.deepEqual(
+      resolveWindowsNodeShim(v9FlaggedCmd, { env: { PATH: pathNodeDir, PATHEXT: '.COM;.EXE;.BAT;.CMD' } }),
+      { command: v9SiblingNodeExe, args: ['--no-warnings', entryJs] },
+    )
 
-    // 2e-legacy) 旧版 npm cmd-shim（@IF EXIST "%~dp0\node.exe"）同样按同目录 → PATH → null 解析
+    // 2g) 旧版 npm cmd-shim（@IF EXIST "%~dp0\node.exe"）同样按同目录 → [cwd, ...PATH] → null 解析
     const legacyDir = join(root, 'legacy npm bin')
     mkdirSync(legacyDir, { recursive: true })
     const legacyCmd = join(legacyDir, 'dsh.cmd')
@@ -797,13 +987,23 @@ test('Windows 命令解析与 Node 垫片解包（跨平台单元测试：macOS/
       ')',
       '',
     ].join('\r\n'))
-    assert.deepEqual(
+    assert.equal(
       resolveWindowsNodeShim(legacyCmd, { env: { PATH: pathNodeDir, PATHEXT: '.COM;.EXE;.BAT;.CMD' } }),
+      null,
+    )
+    assert.deepEqual(
+      resolveWindowsNodeShim(legacyCmd, {
+        env: { PATH: pathNodeDir, PATHEXT: '.COM;.EXE;.BAT;.CMD' },
+        cwd: emptyCwdDir,
+      }),
       { command: pathNodeExe, args: [entryJs] },
     )
-    assert.equal(
-      resolveWindowsNodeShim(legacyCmd, { env: { PATH: '', PATHEXT: '.COM;.EXE;.BAT;.CMD' } }),
-      null,
+    assert.deepEqual(
+      resolveWindowsNodeShim(legacyCmd, {
+        env: { PATH: pathNodeDir, PATHEXT: '.COM;.EXE;.BAT;.CMD' },
+        cwd: cwdNodeDir,
+      }),
+      { command: cwdNodeExe, args: [entryJs] },
     )
     const legacySiblingNode = join(legacyDir, 'node.exe')
     writeFileSync(legacySiblingNode, '')
@@ -812,15 +1012,29 @@ test('Windows 命令解析与 Node 垫片解包（跨平台单元测试：macOS/
       { command: legacySiblingNode, args: [entryJs] },
     )
 
-    // 2f) 极简 Node .cmd 垫片：裸 node 走 env.PATH，显式路径按显式可执行文件解析
+    // 2h) 极简 Node .cmd 垫片：裸 node 按 [cwd, ...PATH] 规则解析，显式路径按显式可执行文件解析
     const minimalBareCmd = join(spacedDir, 'minimal-bare.cmd')
     writeFileSync(minimalBareCmd, `@echo off\r\nrem Multica shim\r\nnode "${entryJs}" %*\r\n`)
-    assert.deepEqual(
+    assert.equal(
       resolveWindowsNodeShim(minimalBareCmd, { env: { PATH: pathNodeDir, PATHEXT: '.COM;.EXE;.BAT;.CMD' } }),
+      null,
+    )
+    assert.deepEqual(
+      resolveWindowsNodeShim(minimalBareCmd, {
+        env: { PATH: pathNodeDir, PATHEXT: '.COM;.EXE;.BAT;.CMD' },
+        cwd: cwdNodeDir,
+      }),
+      { command: cwdNodeExe, args: [entryJs] },
+    )
+    assert.deepEqual(
+      resolveWindowsNodeShim(minimalBareCmd, {
+        env: { PATH: pathNodeDir, PATHEXT: '.COM;.EXE;.BAT;.CMD', NoDefaultCurrentDirectoryInExePath: '' },
+        cwd: cwdNodeDir,
+      }),
       { command: pathNodeExe, args: [entryJs] },
     )
     assert.equal(
-      resolveWindowsNodeShim(minimalBareCmd, { env: { PATH: '', PATHEXT: '.COM;.EXE;.BAT;.CMD' } }),
+      resolveWindowsNodeShim(minimalBareCmd, { env: { PATH: '', PATHEXT: '.COM;.EXE;.BAT;.CMD' }, cwd: emptyCwdDir }),
       null,
     )
     const explicitNodeExe = join(explicitNodeDir, 'node.exe')
@@ -832,10 +1046,13 @@ test('Windows 命令解析与 Node 垫片解包（跨平台单元测试：macOS/
       { command: explicitNodeExe, args: [entryJs] },
     )
 
-    // 2g) 含额外环境变量修改 / CD / 重定向 / 未展开变量的非平凡 .cmd 垫片必须拒绝解包
+    // 2i) 含额外环境变量修改（含在 v9.0.2 末尾行注入任意 SET）/ CD / 重定向 / 未展开变量的非平凡 .cmd 垫片必须拒绝解包
     const nonTrivialCases = [
       `@echo off\r\nSET CUSTOM_MARKER=from-shim\r\n"${explicitNodeExe}" "${entryJs}" %*\r\n`,
-      npmCmdShimContent('..\\pkg lib\\bin.js', { extraLines: ['SET CUSTOM_MARKER=from-shim'] }),
+      npmCmdShimContent('..\\pkg lib\\bin.js', { version: '8', extraLines: ['SET CUSTOM_MARKER=from-shim'] }),
+      npmCmdShimContent('..\\pkg lib\\bin.js', { version: '9', extraLines: ['SET CUSTOM_MARKER=from-shim'] }),
+      npmCmdShimContent('..\\pkg lib\\bin.js', { version: '9', execPrefix: 'set CUSTOM_MARKER=from-shim & ' }),
+      npmCmdShimContent('..\\pkg lib\\bin.js', { version: '8', execPrefix: 'set PATHEXT=.EXE & ' }),
       `@echo off\r\nCD /D "%~dp0"\r\n"${explicitNodeExe}" "${entryJs}" %*\r\n`,
       `@echo off\r\n"${explicitNodeExe}" "${entryJs}" %* > out.log\r\n`,
       `@echo off\r\n"${explicitNodeExe}" "${entryJs}" %* & echo done\r\n`,
@@ -845,13 +1062,17 @@ test('Windows 命令解析与 Node 垫片解包（跨平台单元测试：macOS/
       const p = join(spacedDir, `custom-${idx}.cmd`)
       writeFileSync(p, content)
       assert.equal(
-        resolveWindowsNodeShim(p, { env: { PATH: pathNodeDir, PATHEXT: '.COM;.EXE;.BAT;.CMD' } }),
+        resolveWindowsNodeShim(p, {
+          env: { PATH: pathNodeDir, PATHEXT: '.COM;.EXE;.BAT;.CMD' },
+          cwd: emptyCwdDir,
+        }),
         null,
         `non-trivial shim #${idx} 必须拒绝解包`,
       )
       const spec = prepareSpawn(p, ['web'], {
         platform: 'win32',
         env: { PATH: pathNodeDir, PATHEXT: '.COM;.EXE;.BAT;.CMD', ComSpec: 'cmd.exe' },
+        cwd: emptyCwdDir,
       })
       assert.equal(spec.command, 'cmd.exe')
       assert.equal(spec.options.windowsVerbatimArguments, true)
@@ -867,7 +1088,7 @@ test('Windows 命令解析与 Node 垫片解包（跨平台单元测试：macOS/
   }
 })
 
-test('Windows 批处理边界：含空格路径（npm 三件套与运行时选择 + 纯批处理 CRLF 探针 + 自定义 SET 垫片回退）、长驻 PID 与退出码传播', {
+test('Windows 批处理边界：含空格路径（npm v8/v9.0.2 三件套、cwd/NoDefaultCurrentDirectoryInExePath 优先级、纯批处理 CRLF 探针与自定义 SET 回退）、长驻 PID 与退出码传播', {
   skip: process.platform !== 'win32' ? 'Windows 批处理专项' : false,
 }, async () => {
   const root = mkdtempSync(join(tmpdir(), 'vwf-dev-plugin-win-'))
@@ -980,9 +1201,10 @@ setTimeout(() => {}, 30000);
     assert.equal(ledger.current, null, '激活登记应清空')
     await startExit
 
-    // 5) 完整 npm 三件套（`dsh` POSIX + `dsh.cmd` 真实 IF EXIST 模板 + `dsh.ps1`）实测：
-    //    5a) 同目录存在独立 `node.exe` 时优先使用 `<shimDir>\node.exe`（与调用方 process.execPath 及 PATH node 均不同）
-    //    5b) 同目录无 `node.exe` 时使用 `env.PATH` 中的独立 `node.exe`（绝非调用方 process.execPath）
+    // 5) 隔离临时 repoRoot 实测 cmd-shim@9.0.2 & cmd-shim@8.0.0 三件套（`dsh` + `dsh.cmd` + `dsh.ps1`）、
+    //    `repoRoot` 作为 spawn cwd 的优先级、以及 `NoDefaultCurrentDirectoryInExePath`（未设 / '1' / ''）与 PATHEXT 语义：
+    const { tempRepo, tempScriptPath } = createIsolatedRepoRoot(root, 'temp repo root')
+    const tempRepoNorm = realpathSync(tempRepo).toLowerCase()
     const callerExecNorm = realpathSync(process.execPath).toLowerCase()
     const pathNodeDir = join(root, 'path node runtime')
     mkdirSync(pathNodeDir, { recursive: true })
@@ -991,18 +1213,41 @@ setTimeout(() => {}, 30000);
     const pathNodeNorm = realpathSync(pathNodeExe).toLowerCase()
     assert.notEqual(pathNodeNorm, callerExecNorm, 'PATH node.exe 必须与调用方 process.execPath 不同')
 
-    const runNpmFixtureCase = async ({ caseDirName, withSiblingNode, expectedNodeNorm, label }) => {
+    const cwdNodeExe = join(tempRepo, 'node.exe')
+    createDistinctNodeExe(cwdNodeExe)
+    const cwdNodeNorm = realpathSync(cwdNodeExe).toLowerCase()
+    assert.notEqual(cwdNodeNorm, callerExecNorm, 'tempRepo\\node.exe 必须与调用方 process.execPath 不同')
+    assert.notEqual(cwdNodeNorm, pathNodeNorm, 'tempRepo\\node.exe 必须与 PATH node.exe 不同')
+
+    const pathextWithJs = '.COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC'
+    const pathextStripped = '.COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JSE;.WSF;.WSH;.MSC'
+
+    const runNpmFixtureCase = async ({
+      caseDirName,
+      version,
+      withSiblingNode,
+      noDefaultCwdValue,
+      expectedNodeNorm,
+      expectedPathext,
+      label,
+    }) => {
       const binDir = join(root, caseDirName)
       mkdirSync(binDir, { recursive: true })
       const infoFile = join(binDir, 'child info.json')
       const entryFile = join(binDir, 'npm shim dsh.cjs')
       writeFileSync(entryFile, `const fs = require('node:fs');
 const dest = ${JSON.stringify(infoFile)};
-fs.writeFileSync(dest + '.tmp', JSON.stringify({ pid: process.pid, execPath: process.execPath, args: process.argv.slice(2) }));
+fs.writeFileSync(dest + '.tmp', JSON.stringify({
+  pid: process.pid,
+  execPath: process.execPath,
+  cwd: process.cwd(),
+  pathext: process.env.PATHEXT || null,
+  args: process.argv.slice(2),
+}));
 fs.renameSync(dest + '.tmp', dest);
 setTimeout(() => {}, 30000);
 `)
-      const { posixPath } = writeNpmMultiEntryFixture(binDir, 'dsh', 'npm shim dsh.cjs')
+      const { posixPath } = writeNpmMultiEntryFixture(binDir, 'dsh', 'npm shim dsh.cjs', { version })
       let expected = expectedNodeNorm
       if (withSiblingNode) {
         const siblingNodeExe = join(binDir, 'node.exe')
@@ -1010,9 +1255,10 @@ setTimeout(() => {}, 30000);
         expected = realpathSync(siblingNodeExe).toLowerCase()
         assert.notEqual(expected, callerExecNorm, '同目录 node.exe 必须与调用方 process.execPath 不同')
         assert.notEqual(expected, pathNodeNorm, '同目录 node.exe 必须与 PATH node.exe 不同')
+        assert.notEqual(expected, cwdNodeNorm, '同目录 node.exe 必须与 tempRepo\\node.exe 不同')
       }
 
-      const caseEnv = withPrependedPath(
+      let caseEnv = withPrependedPath(
         baseEnv({
           VWF_DEV_DSH_BIN: posixPath,
           VWF_DEV_LSOF_BIN: emptyPureProbe,
@@ -1021,11 +1267,14 @@ setTimeout(() => {}, 30000);
         }),
         pathNodeDir,
       )
+      caseEnv = withEnvOverride(caseEnv, 'PATHEXT', pathextWithJs)
+      caseEnv = withEnvOverride(caseEnv, 'NoDefaultCurrentDirectoryInExePath', noDefaultCwdValue)
+
       let proc = null
       let childPid = null
       try {
         const procExit = new Promise((resolveExit) => {
-          proc = spawn(process.execPath, [scriptPath, 'start', '--task', 'loc-020-r1'], { env: caseEnv })
+          proc = spawn(process.execPath, [tempScriptPath, 'start', '--task', 'loc-020-r1'], { env: caseEnv })
           proc.once('exit', (code) => resolveExit(code ?? 1))
         })
         await waitForFile(infoFile)
@@ -1042,6 +1291,8 @@ setTimeout(() => {}, 30000);
           callerExecNorm,
           `${label}：不得静默代换为调用方 process.execPath`,
         )
+        assert.equal(realpathSync(info.cwd).toLowerCase(), tempRepoNorm, `${label}：子进程 cwd 必须为 repoRoot`)
+        assert.equal(info.pathext, expectedPathext, `${label}：子进程 PATHEXT 必须匹配垫片实际语义`)
         assert.deepEqual(info.args, ['web', '--port', TEST_PORT])
         assert.equal(
           Number(readFileSync(join(devHome, '.vwf-dev-dsh.pid'), 'utf8').trim()),
@@ -1050,7 +1301,7 @@ setTimeout(() => {}, 30000);
         )
 
         const stopCode = await new Promise((resolveStop) => {
-          const c = spawn(process.execPath, [scriptPath, 'stop', '--all'], { env: caseEnv })
+          const c = spawn(process.execPath, [tempScriptPath, 'stop', '--all'], { env: caseEnv })
           c.once('exit', (code) => resolveStop(code ?? 1))
         })
         assert.equal(stopCode, 0)
@@ -1067,17 +1318,102 @@ setTimeout(() => {}, 30000);
     }
 
     await runNpmFixtureCase({
-      caseDirName: 'npm sibling node dir',
+      caseDirName: 'npm v9 sibling node dir',
+      version: '9',
       withSiblingNode: true,
+      noDefaultCwdValue: undefined,
       expectedNodeNorm: null,
-      label: 'npm 三件套（同目录 node.exe 优先）',
+      expectedPathext: pathextStripped,
+      label: 'cmd-shim@9.0.2 三件套（同目录 node.exe 优先 + 剥离 ;.JS;）',
     })
     await runNpmFixtureCase({
-      caseDirName: 'npm path node dir',
+      caseDirName: 'npm v9 cwd node dir',
+      version: '9',
       withSiblingNode: false,
-      expectedNodeNorm: pathNodeNorm,
-      label: 'npm 三件套（无同目录 node.exe 时走 env.PATH）',
+      noDefaultCwdValue: undefined,
+      expectedNodeNorm: cwdNodeNorm,
+      expectedPathext: pathextStripped,
+      label: 'cmd-shim@9.0.2 三件套（未设 NoDefaultCurrentDirectoryInExePath → tempRepo\\node.exe + 剥离 ;.JS;）',
     })
+    await runNpmFixtureCase({
+      caseDirName: 'npm v9 nodir1 path dir',
+      version: '9',
+      withSiblingNode: false,
+      noDefaultCwdValue: '1',
+      expectedNodeNorm: pathNodeNorm,
+      expectedPathext: pathextStripped,
+      label: 'cmd-shim@9.0.2 三件套（NoDefaultCurrentDirectoryInExePath=1 → 跳过 cwd 选 PATH\\node.exe）',
+    })
+    await runNpmFixtureCase({
+      caseDirName: 'npm v9 nodir-empty path dir',
+      version: '9',
+      withSiblingNode: false,
+      noDefaultCwdValue: '',
+      expectedNodeNorm: pathNodeNorm,
+      expectedPathext: pathextStripped,
+      label: 'cmd-shim@9.0.2 三件套（NoDefaultCurrentDirectoryInExePath="" → 跳过 cwd 选 PATH\\node.exe）',
+    })
+    await runNpmFixtureCase({
+      caseDirName: 'npm v8 cwd node dir',
+      version: '8',
+      withSiblingNode: false,
+      noDefaultCwdValue: undefined,
+      expectedNodeNorm: cwdNodeNorm,
+      expectedPathext: pathextWithJs,
+      label: 'cmd-shim@8.0.0 三件套（未设 NoDefaultCurrentDirectoryInExePath → tempRepo\\node.exe + endLocal 保留原 PATHEXT）',
+    })
+    await runNpmFixtureCase({
+      caseDirName: 'npm v8 nodir-empty path dir',
+      version: '8',
+      withSiblingNode: false,
+      noDefaultCwdValue: '',
+      expectedNodeNorm: pathNodeNorm,
+      expectedPathext: pathextWithJs,
+      label: 'cmd-shim@8.0.0 三件套（NoDefaultCurrentDirectoryInExePath="" → 跳过 cwd 选 PATH\\node.exe）',
+    })
+
+    // 5b) cwd\node.cmd 阻塞 PATH\node.exe：移除 tempRepo\node.exe，放置 tempRepo\node.cmd 设置标记，
+    //     验证 dev-plugin.mjs start 必须 fail closed 回退 quoted cmd.exe，真正走 cwd\node.cmd 而非跳过直连 PATH\node.exe。
+    rmSync(cwdNodeExe, { force: true, maxRetries: 5, retryDelay: 100 })
+    const cwdBlockBinDir = join(root, 'npm cwd cmd block dir')
+    mkdirSync(cwdBlockBinDir, { recursive: true })
+    const cwdBlockOutFile = join(cwdBlockBinDir, 'cwd block out.json')
+    const cwdBlockEntry = join(cwdBlockBinDir, 'cwd block dsh.cjs')
+    writeFileSync(cwdBlockEntry, `const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(cwdBlockOutFile)}, JSON.stringify({
+  nodeCmdMarker: process.env.NODE_CMD_MARKER || null,
+  args: process.argv.slice(2),
+}));
+process.exit(0);
+`)
+    const { posixPath: cwdBlockPosix } = writeNpmMultiEntryFixture(
+      cwdBlockBinDir,
+      'dsh',
+      'cwd block dsh.cjs',
+      { version: '9' },
+    )
+    writeFileSync(
+      join(tempRepo, 'node.cmd'),
+      `@echo off\r\nSET NODE_CMD_MARKER=from-cwd-node-cmd\r\n"${pathNodeExe}" %*\r\n`,
+    )
+    let blockEnv = withPrependedPath(
+      baseEnv({
+        VWF_DEV_DSH_BIN: cwdBlockPosix,
+        VWF_DEV_LSOF_BIN: emptyPureProbe,
+        VWF_DEV_DSH_HOME: devHome,
+        VWF_PRODUCT_DSH_HOME: join(root, 'product-home'),
+      }),
+      pathNodeDir,
+    )
+    blockEnv = withEnvOverride(blockEnv, 'NoDefaultCurrentDirectoryInExePath', undefined)
+    const blockRes = spawnSync(process.execPath, [tempScriptPath, 'start', '--task', 'loc-020-r1'], {
+      encoding: 'utf8',
+      env: blockEnv,
+    })
+    assert.equal(blockRes.status, 0, blockRes.stderr)
+    const blockOut = JSON.parse(readFileSync(cwdBlockOutFile, 'utf8'))
+    assert.equal(blockOut.nodeCmdMarker, 'from-cwd-node-cmd', 'cwd\\node.cmd 必须经 cmd.exe 真实执行，绝不可跳过选 PATH\\node.exe')
+    assert.deepEqual(blockOut.args, ['web', '--port', TEST_PORT])
 
     // 6) 含自定义 SET 语义的 .cmd 垫片（即便含空格路径且旁边有同名 POSIX 文件）必须拒绝解包并保留环境变量语义
     const customMarkerFile = join(spacedDir, 'custom marker.json')

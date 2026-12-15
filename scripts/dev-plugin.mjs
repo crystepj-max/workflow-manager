@@ -26,7 +26,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import {
@@ -166,6 +166,10 @@ function getEnvValue(env, name) {
   return hasMatch ? found : env[name]
 }
 
+function hasNoDefaultCurrentDirectoryInExePath(env = process.env) {
+  return getEnvValue(env, 'NoDefaultCurrentDirectoryInExePath') !== undefined
+}
+
 function readWindowsPathExts(env = process.env) {
   const raw = getEnvValue(env, 'PATHEXT')
   const list = String(raw || '.COM;.EXE;.BAT;.CMD')
@@ -194,31 +198,10 @@ function candidateWithExt(base, ext) {
   return null
 }
 
-/**
- * 按 Windows PATHEXT / PATH 语义解析可执行命令：
- * - 无 PATHEXT 后缀时，即便同名无扩展文件（如 npm 同目录生成的 POSIX `dsh` shell 脚本）存在，
- *   仍优先按 PATHEXT 顺序匹配真实文件（跳过目录），避免误命中 POSIX 脚本绕过 `.cmd`；
- * - 已有 PATHEXT 后缀且为裸名时，按 PATH 顺序定位真实文件。
- */
-export function resolveWindowsCommand(command, { env = process.env } = {}) {
-  const raw = String(command ?? '')
-  if (!raw) return raw
-  const exts = readWindowsPathExts(env)
+function findFirstBareWindowsMatch(raw, dirs, exts, hasExplicitExt) {
   const lowerRaw = raw.toLowerCase()
-  const hasPathExt = exts.some((ext) => lowerRaw.endsWith(ext))
-
-  if (/[\\/]/.test(raw)) {
-    if (hasPathExt) return raw
-    for (const ext of exts) {
-      const hit = candidateWithExt(raw, ext)
-      if (hit) return hit
-    }
-    return raw
-  }
-
-  const pathDirs = readWindowsPathDirs(env)
-  for (const dir of pathDirs) {
-    if (hasPathExt) {
+  for (const dir of dirs) {
+    if (hasExplicitExt) {
       const candidate = join(dir, raw)
       if (isExistingFile(candidate)) return candidate
       if (process.platform !== 'win32') {
@@ -232,7 +215,36 @@ export function resolveWindowsCommand(command, { env = process.env } = {}) {
       }
     }
   }
-  return raw
+  return null
+}
+
+/**
+ * 按 Windows PATHEXT / cwd / PATH 语义解析可执行命令：
+ * - 无 PATHEXT 后缀时，即便同名无扩展文件（如 npm 同目录生成的 POSIX `dsh` shell 脚本）存在，
+ *   仍优先按 PATHEXT 顺序匹配真实文件（跳过目录），避免误命中 POSIX 脚本绕过 `.cmd`；
+ * - 裸名查找时，若未设置 `NoDefaultCurrentDirectoryInExePath` 且提供 `cwd`，按 `[cwd, ...PATH]` 顺序搜索，
+ *   若已设置 `NoDefaultCurrentDirectoryInExePath`（存在即生效，无论值是否为空）则跳过 `cwd` 仅搜 `PATH`。
+ */
+export function resolveWindowsCommand(command, { env = process.env, cwd } = {}) {
+  const raw = String(command ?? '')
+  if (!raw) return raw
+  const exts = readWindowsPathExts(env)
+  const lowerRaw = raw.toLowerCase()
+  const hasPathExt = exts.some((ext) => lowerRaw.endsWith(ext))
+
+  if (/[\\/]/.test(raw)) {
+    const base = cwd && !isAbsolute(raw) ? resolve(cwd, raw) : raw
+    if (hasPathExt) return base
+    for (const ext of exts) {
+      const hit = candidateWithExt(base, ext)
+      if (hit) return hit
+    }
+    return base
+  }
+
+  const pathDirs = readWindowsPathDirs(env)
+  const dirs = cwd && !hasNoDefaultCurrentDirectoryInExePath(env) ? [cwd, ...pathDirs] : pathDirs
+  return findFirstBareWindowsMatch(raw, dirs, exts, hasPathExt) || raw
 }
 
 function tokenizeBatchArgs(input) {
@@ -292,37 +304,58 @@ function expandShimPath(rawPath, shimDir) {
   return resolve(shimDir, normalized)
 }
 
-function envWithoutJsPathExt(env) {
+/**
+ * 精确模拟 Windows `cmd.exe` 的 `set PATHEXT=%PATHEXT:;.JS;=;%`：
+ * 大小写不敏感地把 `;.JS;` 替换为 `;`；未命中或原 env 未定义 `PATHEXT` 时原样返回。
+ */
+function applyPathextJsStrip(env) {
   const raw = getEnvValue(env, 'PATHEXT')
-  if (!raw) return env
-  const filtered = String(raw)
-    .split(';')
-    .filter((ext) => ext.trim().toLowerCase() !== '.js')
-    .join(';')
+  if (raw === undefined || raw === null) return env
+  const rawStr = String(raw)
+  const stripped = rawStr.replace(/;\.js;/gi, ';')
+  if (stripped === rawStr) return env
   const next = { ...env }
+  let preservedKey = 'PATHEXT'
   for (const key of Object.keys(next)) {
-    if (key.toLowerCase() === 'pathext') delete next[key]
+    if (key.toLowerCase() === 'pathext') {
+      preservedKey = key
+      delete next[key]
+    }
   }
-  next.PATHEXT = filtered
+  next[preservedKey] = stripped
   return next
 }
 
-function resolveNodeFromPath(rawProg, env) {
+/**
+ * 严格按 Windows `cmd.exe` 的 `NeedCurrentDirectoryForExePath` 规则解析裸 `node`：
+ * - 未设 `NoDefaultCurrentDirectoryInExePath` 且未提供 `cwd` 时无法证明等价 → 返回 `null`（fail closed）；
+ * - 未设 `NoDefaultCurrentDirectoryInExePath` 且提供 `cwd` 时按 `[cwd, ...PATH]` 搜索；
+ * - 已设 `NoDefaultCurrentDirectoryInExePath`（存在即生效）时跳过 `cwd` 仅搜 `PATH`；
+ * - 每个目录按当前有效 `PATHEXT` 顺序命中**第一个存在文件即停**：仅当该首命中为 `.exe`/`.com` 时返回，
+ *   若首命中为 `.cmd`/`.bat`/`.js` 等非直接可执行文件则返回 `null`（回退 `cmd.exe`，绝不跳过）。
+ */
+function resolveNodeFromCwdAndPath(rawProg, { env = process.env, cwd } = {}) {
   if (!/^node(?:\.(?:exe|com))?$/i.test(rawProg)) return null
-  const resolved = resolveWindowsCommand(rawProg, { env: envWithoutJsPathExt(env) })
-  if (!resolved || !/[\\/]/.test(resolved)) return null
-  if (!/\.(?:exe|com)$/i.test(resolved)) return null
-  return isExistingFile(resolved) ? resolved : null
+  const pathDirs = readWindowsPathDirs(env)
+  const hasNoDefaultCwd = hasNoDefaultCurrentDirectoryInExePath(env)
+  if (!hasNoDefaultCwd && !cwd) return null
+  const dirs = hasNoDefaultCwd ? pathDirs : [cwd, ...pathDirs]
+  const exts = readWindowsPathExts(env)
+  const hasExplicitExt = /\.(?:exe|com)$/i.test(rawProg)
+  const firstHit = findFirstBareWindowsMatch(rawProg, dirs, exts, hasExplicitExt)
+  if (!firstHit) return null
+  if (!/\.(?:exe|com)$/i.test(firstHit)) return null
+  return isExistingFile(firstHit) ? firstHit : null
 }
 
-function resolveExplicitNodeProg(rawProg, shimDir, env) {
+function resolveExplicitNodeProg(rawProg, shimDir, { env = process.env, cwd } = {}) {
   if (/^node(?:\.(?:exe|com))?$/i.test(rawProg)) {
-    return resolveNodeFromPath(rawProg, env)
+    return resolveNodeFromCwdAndPath(rawProg, { env, cwd })
   }
   if (!/[\\/]|%(?:~dp0|dp0%)/i.test(rawProg)) return null
   const expanded = expandShimPath(rawProg, shimDir)
   if (!expanded) return null
-  const resolved = resolveWindowsCommand(expanded, { env: envWithoutJsPathExt(env) })
+  const resolved = resolveWindowsCommand(expanded, { env })
   if (!isExistingFile(resolved)) return null
   if (NON_DIRECT_SCRIPT_EXT_RE.test(resolved)) return null
   const baseName = resolved.split(/[\\/]/).pop() || ''
@@ -349,7 +382,7 @@ function isPathextJsStrip(line) {
   return /^@?set\s+"?pathext=%pathext:;\.js;=;%"?$/i.test(line)
 }
 
-function parseNpmCmdShim(lines, shimDir, env) {
+function parseNpmCmdShim(lines, shimDir, { env = process.env, cwd } = {}) {
   const headerPatterns = [
     /^@?echo\s+off$/i,
     /^@?goto\s+start$/i,
@@ -365,13 +398,22 @@ function parseNpmCmdShim(lines, shimDir, env) {
     headerPatterns.every((re, idx) => re.test(lines[idx]))
   ) {
     const execLine = lines[lines.length - 1]
+    // 兼容 cmd-shim@8.x（endLocal 后直接 "%_prog%"）与 cmd-shim@9.0.2（endLocal 后先精确执行
+    // `set PATHEXT=%PATHEXT:;.JS;=;%` 再执行 "%_prog%"）；拒绝任意其他 SET/命令。
     const execMatch = execLine.match(
-      /^endlocal\s*&\s*goto\s+#_undefined_#\s+2>nul\s*\|\|\s*title\s+%comspec%\s*&\s*"%_prog%"\s+(.+)\s+%\*$/i,
+      /^endlocal\s*&\s*goto\s+#_undefined_#\s+2>nul\s*\|\|\s*title\s+%comspec%\s*&\s*(?:(set\s+"?pathext=%pathext:;\.js;=;%"?)\s*&\s*)?"%_prog%"\s+(.+)\s+%\*$/i,
     )
     if (!execMatch) return null
-    const tokens = tokenizeBatchArgs(execMatch[1])
+    const stripsPathextAfterEndlocal = Boolean(execMatch[1])
+    const tokens = tokenizeBatchArgs(execMatch[2])
     const parsedTarget = parseFlagsAndTarget(tokens, shimDir)
     if (!parsedTarget) return null
+
+    // cmd-shim@9.0.2 的 `set PATHEXT=%PATHEXT:;.JS;=;%` 在 endLocal 之后执行，
+    // 同时作用于裸 `node` 查找与子进程继承环境；cmd-shim@8.x 的 SET PATHEXT 在 SETLOCAL 内，
+    // endLocal 已恢复调用方 PATHEXT，故按调用方原 PATHEXT 查找且不改动子进程环境。
+    const effectiveEnv = stripsPathextAfterEndlocal ? applyPathextJsStrip(env) : env
+    const childEnv = effectiveEnv !== env ? effectiveEnv : undefined
 
     const middle = lines.slice(headerPatterns.length, -1)
     let runtime = null
@@ -394,17 +436,21 @@ function parseNpmCmdShim(lines, shimDir, env) {
       const siblingNode = join(shimDir, 'node.exe')
       runtime = isExistingFile(siblingNode)
         ? siblingNode
-        : resolveExplicitNodeProg(elseSet.value, shimDir, env)
+        : resolveExplicitNodeProg(elseSet.value, shimDir, { env: effectiveEnv, cwd })
     } else {
       const nonPathext = middle.filter((l) => !isPathextJsStrip(l))
       if (nonPathext.length !== 1) return null
       const progSet = parseSetAssignment(nonPathext[0])
       if (!progSet || progSet.name.toLowerCase() !== '_prog') return null
-      runtime = resolveExplicitNodeProg(progSet.value, shimDir, env)
+      runtime = resolveExplicitNodeProg(progSet.value, shimDir, { env: effectiveEnv, cwd })
     }
 
     if (!runtime) return null
-    return { command: runtime, args: [...parsedTarget.nodeFlags, parsedTarget.entryPath] }
+    return {
+      command: runtime,
+      args: [...parsedTarget.nodeFlags, parsedTarget.entryPath],
+      ...(childEnv ? { env: childEnv } : {}),
+    }
   }
 
   if (
@@ -418,6 +464,7 @@ function parseNpmCmdShim(lines, shimDir, env) {
     if (ifBody.length !== 1) return null
     const ifMatch = ifBody[0].match(/^@?"%~dp0[\\/]node\.exe"\s+(.+)\s+%\*$/i)
     if (!ifMatch) return null
+    const elseStripsPathext = elseBody.some((l) => isPathextJsStrip(l))
     const elseLaunchLines = elseBody.filter(
       (l) => !/^@?setlocal$/i.test(l) && !isPathextJsStrip(l),
     )
@@ -436,17 +483,24 @@ function parseNpmCmdShim(lines, shimDir, env) {
     }
 
     const siblingNode = join(shimDir, 'node.exe')
-    const runtime = isExistingFile(siblingNode)
-      ? siblingNode
-      : resolveNodeFromPath(elseMatch[1], env)
+    if (isExistingFile(siblingNode)) {
+      return { command: siblingNode, args: [...ifParsed.nodeFlags, ifParsed.entryPath] }
+    }
+    const effectiveEnv = elseStripsPathext ? applyPathextJsStrip(env) : env
+    const childEnv = effectiveEnv !== env ? effectiveEnv : undefined
+    const runtime = resolveNodeFromCwdAndPath(elseMatch[1], { env: effectiveEnv, cwd })
     if (!runtime) return null
-    return { command: runtime, args: [...ifParsed.nodeFlags, ifParsed.entryPath] }
+    return {
+      command: runtime,
+      args: [...ifParsed.nodeFlags, ifParsed.entryPath],
+      ...(childEnv ? { env: childEnv } : {}),
+    }
   }
 
   return null
 }
 
-function parseMinimalNodeCmdShim(lines, shimDir, env) {
+function parseMinimalNodeCmdShim(lines, shimDir, { env = process.env, cwd } = {}) {
   let launchLine = null
   let sawEndlocal = false
   for (const line of lines) {
@@ -474,17 +528,18 @@ function parseMinimalNodeCmdShim(lines, shimDir, env) {
   const [rawProg, ...restTokens] = tokens
   const parsedTarget = parseFlagsAndTarget(restTokens, shimDir)
   if (!parsedTarget) return null
-  const runtime = resolveExplicitNodeProg(rawProg, shimDir, env)
+  const runtime = resolveExplicitNodeProg(rawProg, shimDir, { env, cwd })
   if (!runtime) return null
   return { command: runtime, args: [...parsedTarget.nodeFlags, parsedTarget.entryPath] }
 }
 
 /**
- * 解析严格保持启动语义的 Windows npm / 极简 Node `.cmd` 垫片，返回 `{ command, args }`：
- * - 严格保持运行时选择顺序（`<shimDir>\node.exe` → `env.PATH` 中的 `node`，绝不静默代换调用方 `process.execPath`）；
- * - 含自定义 `SET`/目录切换/多命令/重定向或运行时不可解析时返回 `null`，交由带完整引用的 `cmd.exe` 执行以保留原批处理语义。
+ * 解析严格保持启动语义的 Windows npm / 极简 Node `.cmd` 垫片，返回 `{ command, args, env? }`：
+ * - 严格保持运行时选择顺序（`<shimDir>\node.exe` → `[cwd?, ...env.PATH]` 中的 `node`，绝不静默代换调用方 `process.execPath`）；
+ * - 含自定义 `SET`/目录切换/多命令/重定向、未传 `cwd` 且未设 `NoDefaultCurrentDirectoryInExePath`、
+ *   或运行时不可解析时返回 `null`，交由带完整引用的 `cmd.exe` 执行以保留原批处理语义。
  */
-export function resolveWindowsNodeShim(cmdPath, { env = process.env } = {}) {
+export function resolveWindowsNodeShim(cmdPath, { env = process.env, cwd } = {}) {
   if (!isExistingFile(cmdPath)) return null
   let text
   try {
@@ -499,7 +554,10 @@ export function resolveWindowsNodeShim(cmdPath, { env = process.env } = {}) {
     .filter((line) => line && !/^rem(?:\s|$)/i.test(line) && !line.startsWith('::'))
   if (lines.length === 0) return null
   const shimDir = dirname(resolve(cmdPath))
-  return parseNpmCmdShim(lines, shimDir, env) || parseMinimalNodeCmdShim(lines, shimDir, env)
+  return (
+    parseNpmCmdShim(lines, shimDir, { env, cwd }) ||
+    parseMinimalNodeCmdShim(lines, shimDir, { env, cwd })
+  )
 }
 
 /**
@@ -508,14 +566,30 @@ export function resolveWindowsNodeShim(cmdPath, { env = process.env } = {}) {
  * 2. 其他 `.cmd/.bat` → 显式经 `cmd.exe /d /s /c` + `windowsVerbatimArguments` 正确引用路径与参数，
  *    禁止裸传 `shell: true` 导致含空格路径被拆断。
  */
-export function prepareSpawn(command, args, { platform = process.platform, env = process.env } = {}) {
+export function prepareSpawn(
+  command,
+  args,
+  { platform = process.platform, env = process.env, cwd } = {},
+) {
   if (platform !== 'win32') return { command, args, options: {} }
-  const resolved = resolveWindowsCommand(command, { env })
+  const raw = String(command ?? '')
+  const bareWithoutCwd =
+    raw && !/[\\/]/.test(raw) && !hasNoDefaultCurrentDirectoryInExePath(env) && !cwd
+  const resolved = resolveWindowsCommand(raw, { env, cwd })
   if (/\.(cmd|bat)$/i.test(resolved)) {
-    const shim = resolveWindowsNodeShim(resolved, { env })
-    if (shim) return { command: shim.command, args: [...shim.args, ...args], options: {} }
+    if (!bareWithoutCwd) {
+      const shim = resolveWindowsNodeShim(resolved, { env, cwd })
+      if (shim) {
+        return {
+          command: shim.command,
+          args: [...shim.args, ...args],
+          options: shim.env ? { env: shim.env } : {},
+        }
+      }
+    }
     const quoteWin = (s) => '"' + String(s).replace(/"/g, '""') + '"'
-    const cmdLine = '"' + [quoteWin(resolved), ...args.map(quoteWin)].join(' ') + '"'
+    const targetForCmd = bareWithoutCwd ? raw : resolved
+    const cmdLine = '"' + [quoteWin(targetForCmd), ...args.map(quoteWin)].join(' ') + '"'
     return {
       command: getEnvValue(env, 'ComSpec') || 'cmd.exe',
       args: ['/d', '/s', '/c', cmdLine],
@@ -540,8 +614,12 @@ function terminateProcess(pid, signal = 'SIGTERM') {
 }
 
 function inspect(command, args) {
-  const spec = prepareSpawn(command, args)
+  const cwd = process.cwd()
+  const env = process.env
+  const spec = prepareSpawn(command, args, { env, cwd })
   const result = spawnSync(spec.command, spec.args, {
+    cwd,
+    env,
     encoding: 'utf8',
     maxBuffer: 8 * 1024 * 1024,
     windowsHide: true,
@@ -726,7 +804,7 @@ async function stopDevDsh({ signal = 'SIGTERM', waitMs = 5000 } = {}) {
 function spawnDevDsh(port) {
   mkdirSync(devHome, { recursive: true })
   const env = { ...process.env, DSH_HOME: devHome }
-  const spec = prepareSpawn(dshBin, ['web', '--port', String(port)], { env })
+  const spec = prepareSpawn(dshBin, ['web', '--port', String(port)], { env, cwd: repoRoot })
   const child = spawn(spec.command, spec.args, {
     cwd: repoRoot,
     env,
