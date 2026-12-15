@@ -1063,3 +1063,26 @@ test('WFM-73 审查 A-2：index.json 损坏时拒绝写入，且记录/索引/ru
   assert.equal(readFileSync(indexPath, 'utf-8'), brokenIndex)
   assert.equal(readFileSync(runPath, 'utf-8'), runBefore)
 })
+
+test('WFM-73 审查第 3 轮：index.json 为非对象（数组/标量/null）时拒写，记录/索引/run 均不变', () => {
+  for (const badIndex of ['[]', 'null', '"x"', '42']) {
+    const { root, runDir } = makeRunDir()
+    const chain = seedFullChain(root, runDir)
+    const indexPath = join(runDir, 'index.json')
+    const runPath = join(runDir, 'run.json')
+    writeFileSync(indexPath, badIndex)
+    const runBefore = readFileSync(runPath, 'utf-8')
+    const f = join(runDir, 'ap-bad-index-shape.json')
+    writeFileSync(f, JSON.stringify({
+      status: 'decided', assembled: chain.assembled, decision: 'accept',
+      decided_by: 'human:song', decided_at: '2099-01-01T00:00:00Z',
+      verified_branch: chain.branch, verified_head: chain.head,
+    }))
+    const r = run(['write', runDir, 'acceptance_package', f, '--produced-by', 'test-suite', '--stage', 'human_acceptance'])
+    assert.equal(r.code, 1, `索引=${badIndex} 应拒写：${r.out}`)
+    assert.match(r.out, /index\.json 结构非法/)
+    assert.equal(existsSync(join(runDir, 'acceptance_package.a1.json')), false, `索引=${badIndex} 不得留下记录`)
+    assert.equal(readFileSync(indexPath, 'utf-8'), badIndex, `索引=${badIndex} 不得被改写`)
+    assert.equal(readFileSync(runPath, 'utf-8'), runBefore, `索引=${badIndex} 不得改写 run.json`)
+  }
+})

@@ -253,12 +253,22 @@ function cmdWrite(runDir, recordType, payloadPath, flags) {
   const indexPath = join(runDir, 'index.json')
   let index = {}
   if (existsSync(indexPath)) {
+    let parsed
     try {
-      index = JSON.parse(readFileSync(indexPath, 'utf-8'))
+      parsed = JSON.parse(readFileSync(indexPath, 'utf-8'))
     } catch (e) {
       console.error(`index.json 无法解析（${e.message}）——拒绝写入，记录与运行态均保持不变`)
       process.exit(1)
     }
+    // 结构必须是「非 null 的普通对象」：数组/标量能通过 JSON.parse，但 `index[recordType] = x`
+    // 在数组上只是挂了一个非索引属性，JSON.stringify 会把它丢掉——记录照样落盘，索引却丢了这个
+    // 入口，同一 attempt 重试又被终结态保护拦住（PR #401 审查第 3 轮阻断项）。
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      const kind = parsed === null ? 'null' : Array.isArray(parsed) ? '数组' : typeof parsed
+      console.error(`index.json 结构非法（实际为 ${kind}，须为非 null 的 JSON 对象）——拒绝写入，记录与运行态均保持不变`)
+      process.exit(1)
+    }
+    index = parsed
   }
   index[recordType] = fileName
   writeFileSync(out, JSON.stringify(record, null, 2) + '\n')
