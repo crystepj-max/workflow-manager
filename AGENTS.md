@@ -95,12 +95,26 @@ Multica 是当前任务身份、状态、负责人、项目、依赖和 Agent �
 
 ### 创建并派发审核 Task
 
-每个审查轮次使用一个明确关联交付 Task 的 Multica 子 Task。Task 描述必须包含：交付 Task、仓库、PR URL、base 分支及 SHA、待审的完整 head SHA、当前交付的验收条件、审查范围和只读约束。先运行 `multica issue children <delivery-task-id> --output json`，查找同一 PR/head 是否已有审核 Task；对匹配 Task 读取 `multica issue get <review-task-id> --output json` 及其评论，确认负责人和报告，避免重复派发或重复审查。
+每个审查轮次使用一个明确关联交付 Task 的 Multica 子 Task。Task 描述必须包含：交付 Task、仓库、PR URL、base 分支及 SHA、待审的完整 head SHA、当前交付的验收条件、审查范围和只读约束。
+
+审查 Task 的唯一身份是 metadata 键 `review_identity`，取值 `github:<owner>/<repo>#<PR号>@<40位小写完整 head SHA>`（owner/repo 转小写；轮次号只做展示，不参与身份）。查重以它为准：先运行 `multica issue list --metadata "review_identity=<identity>" --include-closed --output json` 精确匹配，覆盖包括 `backlog`、`done`、`blocked`、`cancelled` 在内的所有状态（`cancelled` 默认隐藏，必须显式 `--include-closed`）；再运行 `multica issue children <delivery-task-id> --output json` 兜底核对尚未写入身份键的历史 Task；对匹配 Task 读取 `multica issue get <review-task-id> --output json` 及其评论，确认负责人和报告，避免重复派发或重复审查。
+
+派发新轮次前，先对同一 PR 的旧轮审核 Task 收尾：已发布报告的旧轮 Task 置 `done`；未发布报告且其待审 head 已不是 PR 当前 head 的旧轮 Task 置 `cancelled`，并在评论注明由哪一轮取代。同一 PR 同时最多保留一张未收尾的活动审核 Task。
 
 若当前 PR/head 尚无已完成报告：先在交付 Task 所属项目中创建一个**未指派、`backlog`** 状态的子 Task（在当前工作目录写 `./pr-review-task.md` 作为完整描述文件）：
 
 ```bash
 multica issue create --title "PR review: <delivery-key> PR #<number> round <N> (<short-head>)" --description-file ./pr-review-task.md --parent <delivery-task-id> --project <project-id> --status backlog --output json
+```
+
+创建后立即写入身份与审查 metadata（`review_identity` 必须先写，它是查重与防重的唯一依据），随后按 `review_identity` 重新查询确认全工作区唯一，再进入派发：
+
+```bash
+multica issue metadata set <review-task-id> --key review_identity --value "github:<owner>/<repo>#<number>@<full-head-sha>" --type string --output json
+multica issue metadata set <review-task-id> --key review_repo --value "<owner>/<repo>" --type string --output json
+multica issue metadata set <review-task-id> --key review_pr --value <number> --type number --output json
+multica issue metadata set <review-task-id> --key review_target_sha --value "<full-head-sha>" --type string --output json
+multica issue metadata set <review-task-id> --key review_round --value <N> --type number --output json
 ```
 
 然后读取新 Task，并扫描其评论，确认关联信息完整、尚未有人接手；之后按顺序指派并显式派发，不能把指派描述成 GitHub 强制 Gate：
@@ -120,6 +134,7 @@ multica issue status <review-task-id> todo
 - 对同一 PR 和同一完整 head SHA，只审查、发布一份报告。已有报告时不重跑；若双通道有一处缺失，只将已有报告原文补到缺少的通道，不创建重复轮次。head 改变后，旧报告不能作为当前版本的放行凭据；为新 head 建新的子 Task，保留轮次记录。
 - 结论只能是 `APPROVE`、`REQUEST_CHANGES` 或 `BLOCKED`。每条意见按以下分类：**A · 当前阻塞**：未满足当前验收、引入回归或明显不正确/不安全，必须修复；**B · 后续事项**：问题成立但属历史问题、额外增强或需扩大范围，移到独立 Task/backlog；**C · 不采纳**：偏好、收益不足、不相关或判断不成立，说明理由。
 - 每份报告在 Multica Task 和 PR 普通评论中原文一致，至少包含结论、PR URL、base SHA、reviewed head SHA、A/B/C 项及理由、审查范围/局限和必要验证。不得把普通评论称作 GitHub 正式 approval。
+- 报告在双通道发布完成后，立即为本轮审核 Task 收尾：结论为 `APPROVE` 或 `REQUEST_CHANGES` 时置 `done`，结论为 `BLOCKED` 时置 `blocked`。轮次 Task 的交付物是报告本身，发布即完成，不停留在 `in_review` 等待人工关闭；旧轮记录与报告保留可查，后续复审按新 head 另建新轮 Task。
 - 每个 PR 最多 3 轮常规报告。第三轮后若无 A 类阻塞且交付验收、必要测试和 CI 均满足，进入收口；若仍有 A 类阻塞，停止派发并呈递人工：阻塞项、已完成验证、继续审查的收益/风险及建议范围。仅人工明确授权时可追加**最后 1 轮**，总上限为 4 轮；授权必须说明理由及允许处理的阻塞/范围。Agent 不得自行追加额度，不能再申请第五轮。
 
 ### 合并前人工核对
