@@ -710,6 +710,50 @@ test('#400 launch spec 注入宿主 git 身份；无身份回退机器身份，�
   assert.equal(withoutIdentity.env.GIT_COMMITTER_EMAIL, 'workflow-node@dsh.workflow.invalid')
 })
 
+// #400 端到端：隔离 HOME（空 .gitconfig、无本地身份）下 git commit 因 Author identity unknown
+// exit 128；launch spec 注入的 git 身份（fallback 机器身份）让 commit 成功——直接解除 dev 提交
+// 失败与下游 GATE_SYNC_DIRTY 的原始场景，而不是只在 env 层断言字段存在。
+test('#400 隔离 HOME 端到端：注入 git 身份后 commit 成功，缺身份 exit 128', async () => {
+  const { buildSandboxedDshLaunchSpec } = await import('../node-isolation.mjs')
+  const root = mkdtempSync(join(fixtureRoot, 'ni-git-commit-e2e-'))
+  cleanups.push(() => { try { rmSync(root, { recursive: true, force: true }) } catch { /* ignore */ } })
+  const source = join(root, 'source')
+  const runtime = join(root, 'runtime')
+  mkdirSync(source)
+  mkdirSync(runtime)
+  const dshEntry = join(runtime, 'fake-dsh.mjs')
+  writeFileSync(dshEntry, '// placeholder\n')
+  const context = prepareNodeContext(
+    { workspace_path: root, source_path: source, resources: {} },
+    { node_id: 'dev', profile: 'dev', isolation_guarantee: ISOLATION_GUARANTEE.ENFORCED },
+  )
+  const dshHome = join(context.scratch_path, 'dsh-home')
+  mkdirSync(dshHome)
+  const spec = buildSandboxedDshLaunchSpec(context, { dsh_entry: dshEntry, runtime_roots: [runtime], dsh_home: dshHome })
+
+  // 裸仓库：本地无 user.name/email（隔离 worktree 原始场景），HOME 指向空 dshHome（无 .gitconfig）
+  const repo = mkdtempSync(join(fixtureRoot, 'no-id-repo-'))
+  cleanups.push(() => { try { rmSync(repo, { recursive: true, force: true }) } catch { /* ignore */ } })
+  git(['init', '-q', '-b', 'main', '--template='], repo)
+  writeFileSync(join(repo, 'w.txt'), 'wip\n')
+  git(['add', '-A'], repo)
+
+  // 负例：launch spec env 去掉 GIT_* 身份 → commit exit 128（Author identity unknown）。
+  // 注意 git 2.x 会从 OS 用户（gecos/hostname）自动推断身份，本机 git 2.54 实测会成功；
+  // 用 useConfigOnly 禁掉自动推断，确保负例在不同宿主上确定性复现“无身份”提交失败。
+  const noIdEnv = { ...spec.env }
+  for (const k of ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL']) delete noIdEnv[k]
+  noIdEnv.GIT_CONFIG_COUNT = '1'
+  noIdEnv.GIT_CONFIG_KEY_0 = 'user.useConfigOnly'
+  noIdEnv.GIT_CONFIG_VALUE_0 = 'true'
+  const fail = spawnSync('git', ['commit', '-q', '-m', 'no-id'], { cwd: repo, env: noIdEnv, encoding: 'utf-8' })
+  assert.notEqual(fail.status, 0, '隔离 HOME 无身份时 commit 必须失败：' + JSON.stringify(fail.stderr || ''))
+
+  // 正例：launch spec env（含 fallback 机器身份）→ commit 成功
+  const ok = spawnSync('git', ['commit', '-q', '-m', 'with-id'], { cwd: repo, env: spec.env, encoding: 'utf-8' })
+  assert.equal(ok.status, 0, '注入 git 身份后 commit 必须成功：' + JSON.stringify(ok.stderr || ''))
+})
+
 
 // 否则 symlink（/opt/homebrew/bin/node）的自身 Cellar 前缀（含 libnode）不进放行集合。
 test('#400 resolveExecutableLibraryRoots：symlink 归一 + @rpath 放行自身安装前缀', { skip: process.platform !== 'darwin' }, () => {

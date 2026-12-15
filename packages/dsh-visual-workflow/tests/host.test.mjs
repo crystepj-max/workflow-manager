@@ -380,6 +380,40 @@ test('#400 wf_run 注册参数 schema 只用 dsh-tools 白名单（blocked_edge 
   assert.deepEqual(types, ['null', 'object'], 'blocked_edge oneOf 分支应为 object 与 null')
 })
 
+// #400：真实 dsh-tools 校验（非白名单镜像）。锁定版 @deepseek-ai/dsh-tools 0.2.0-rc.2 的
+// defineTool 在注册时经 parameterSchemaSpecToJsonSchema 校验参数 schema：数组形式
+// type:['object','null'] 会被判 UNSUPPORTED_SCHEMA 拒绝（同步抛错打断工具注册），可空必须
+// 用 oneOf 表达。此测试直接调用真实 dsh-tools（parameterSchemaSpecToJsonSchema 反证 +
+// defineTool 正证 wf_run 真实参数表），防止白名单镜像与真实实现漂移。
+test('#400 真实 dsh-tools：defineTool 拒绝数组 type、接受 wf_run 的 oneOf 可空', async (t) => {
+  let defineTool, parameterSchemaSpecToJsonSchema
+  try {
+    ;({ defineTool, parameterSchemaSpecToJsonSchema } = await import('@deepseek-ai/dsh-tools'))
+  } catch {
+    t.skip('未安装 @deepseek-ai/dsh-tools，跳过真实 schema 子集校验（白名单镜像测试仍覆盖源码回归）')
+    return
+  }
+  assert.equal(typeof defineTool, 'function', 'dsh-tools 导出 defineTool')
+  assert.equal(typeof parameterSchemaSpecToJsonSchema, 'function', 'dsh-tools 导出 parameterSchemaSpecToJsonSchema')
+
+  // 反证：数组形式 type 正是本缺陷的根因形态，必须被真实 dsh-tools 拒绝（UNSUPPORTED_SCHEMA）
+  assert.throws(() => parameterSchemaSpecToJsonSchema({ x: { type: ['object', 'null'] } }), '数组形式 type 必须被 dsh-tools 拒绝（UNSUPPORTED_SCHEMA）')
+
+  const { definedTools } = env({ extra: { agents: { requireInitiator: () => ({}) } } })
+  const wfRun = definedTools.find(t => t.name === 'wf_run')
+  assert.ok(wfRun, 'wf_run 已注册')
+  assert.ok(wfRun.parameters && wfRun.parameters.blocked_edge, 'wf_run 声明 blocked_edge 参数')
+
+  // 正证：真实 defineTool 用 wf_run 的完整参数表注册（内部经 parameterSchemaSpecToJsonSchema
+  // 校验），oneOf 可空形式必须不抛——原数组形式会在此同步抛错打断工具注册。
+  assert.doesNotThrow(() => defineTool({
+    name: 'wf_run_probe', description: 'wf_run 参数表真实注册探针', parameters: wfRun.parameters,
+    output: { schema: { type: 'string' }, render: () => [] }, execute: async () => 'ok',
+  }), 'wf_run 参数表（含 blocked_edge oneOf 可空）必须能通过真实 defineTool 注册')
+  // 最小 oneOf 可空 object 形态也必须通过——排除注解字段误伤的边界
+  assert.doesNotThrow(() => parameterSchemaSpecToJsonSchema({ x: { oneOf: [{ type: 'object', additionalProperties: true }, { type: 'null' }] } }), '最小 oneOf 可空形态必须通过 dsh-tools 校验')
+})
+
 // ═══════════════════════════════════════════════════════════════════════════
 // T-IMP-07 · 异源硬规则（与校验内核 validate-core.cjs 规则 7 一致，候选二统一）
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1886,6 +1920,35 @@ test('#120 WAITING_HUMAN 占用同 taskId；decision_id 续跑接管并可读取
   const parked = await call(handlers, 'vwf.state', { runId: 'run-1' })
   assert.equal(parked.state.supersededBy, 'run-2')
   assert.equal(parked.state.control_event.user_choice, null, '挂起请求事件保持追加-only，选择不得回写覆盖')
+  settleRun(eng, events, 'run-2', 'STOPPED')
+  await p2
+})
+
+test('#400 technical_budget 续跑自动回填：decision_id 续跑无需调用方重建技术预算快照', async () => {
+  const eng = makeEngine()
+  const { handlers, events, definedTools } = engineEnv(eng)
+  const wfRun = definedTools.find((t) => t.name === 'wf_run')
+  const pkg = { why: '等人', current_state: '待拍板', options: [{ id: 'STOP' }], subsequent_effects: { STOP: '停' } }
+  const frozenBudget = {
+    policy: { max_attempts: 3, backoff_ms: [1000, 2000], attempt_timeout_ms: 3600000, run_auto_time_ms: 14400000, no_progress_repeats: 2 },
+    activations: { dev: 3 }, grants: {}, auto_ms: 1200,
+  }
+  const p1 = wfRun.execute({ templateId: 'legacy-baseline', taskId: 'issue-tb' })
+  await until(() => eng.starts.length >= 1, '首次启动')
+  events.get('workflow/start')({ id: 'run-1', meta: { name: 'x' } })
+  settleRun(eng, events, 'run-1', 'WAITING_HUMAN', {
+    decision_id: 'issue-tb:work:0',
+    reason: 'TECHNICAL_BUDGET_EXHAUSTED',
+    decision_package: pkg,
+    control_event: { record_kind: 'DECISION', decision_id: 'issue-tb:work:0', user_choice: null },
+    technical_budget: frozenBudget,
+  })
+  await p1
+  // 续跑只带 decision_id + user_choice，不重建 technical_budget：宿主必须从停机记录回填
+  const p2 = wfRun.execute({ templateId: 'legacy-baseline', taskId: 'issue-tb', decision_id: 'issue-tb:work:0', user_choice: 'STOP' })
+  await until(() => eng.starts.length >= 2, 'decision_id 续跑绕过互斥')
+  assert.deepEqual(eng.starts[1].args.technical_budget, frozenBudget, 'technical_budget 必须从停机记录自动回填，避免调用方重建嵌套快照')
+  events.get('workflow/start')({ id: 'run-2', meta: { name: 'x' } })
   settleRun(eng, events, 'run-2', 'STOPPED')
   await p2
 })

@@ -3051,6 +3051,10 @@ return {
         if (parked) {
           const emptyObj = (v) => v == null || (typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length === 0)
           if (args.blocked_edge == null && parked.blocked_edge) args.blocked_edge = parked.blocked_edge
+          // #400：LOC-031 技术预算冻结快照同样从停机记录自动回填——调用方按文档重建
+          // technical_budget（activations/grants/auto_ms/policy 嵌套对象）极易出错；丢失会
+          // 让已耗技术额度在续跑时被清零（"已耗预算不会自动清零"被破坏）或丢冻结策略。
+          if (emptyObj(args.technical_budget) && parked.technical_budget) args.technical_budget = parked.technical_budget
           if (emptyObj(args.results) && parked.results) args.results = parked.results
           if (emptyObj(args.results) && parked.node && parked.control_event && parked.control_event.triggering_node_outcome) args.results = { [parked.node]: parked.control_event.triggering_node_outcome }
           if (args.history == null && parked.history) args.history = parked.history
