@@ -379,7 +379,7 @@ export function gatherFacts(input) {
   const gitCalls = { count: 0 }
   const wrappedGit = (args, cwd) => {
     gitCalls.count += 1
-    return git(args, cwd)
+    return prev(args, cwd)
   }
   const prev = gitRunner
   gitRunner = wrappedGit
