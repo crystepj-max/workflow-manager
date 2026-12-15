@@ -288,3 +288,51 @@ test('worker control cancellation reaches upstream but does not cancel a node-sc
   assert.equal(model[0].id, route.model)
   assert.equal(disposed, false)
 })
+
+test('A2 宿主绝对路径守卫：POSIX 拒绝盘符路径，Windows 接受完整盘符路径并拒绝盘符相对路径', async () => {
+  const mkClient = ({ platform, workerPath, nodePath }) => createNodeIsolationHostClient({
+    platform,
+    workerPath,
+    resolveNode: async () => nodePath,
+    subprocess: { spawn: () => subprocessHandle().handle },
+    openModelBridge,
+  })
+  // POSIX 语义：拒绝被 POSIX 视为相对路径的盘符路径（C:\... / C:/...）与相对路径
+  for (const bad of ['C:\\node.exe', 'C:/node.exe', 'C:node.exe', 'relative/node']) {
+    await assert.rejects(
+      mkClient({ platform: 'linux', workerPath: '/w.mjs', nodePath: bad })('spawnProviderWorker', { sessionId: 'vwf-node-a2', route, context: { agent_cwd: '/ws' } }),
+      /启动路径无效/,
+    )
+    await assert.rejects(
+      mkClient({ platform: 'darwin', workerPath: bad, nodePath: '/node' })('spawnProviderWorker', { sessionId: 'vwf-node-a2', route, context: { agent_cwd: '/ws' } }),
+      /启动路径无效/,
+    )
+    await assert.rejects(
+      mkClient({ platform: 'linux', workerPath: '/w.mjs', nodePath: '/node' })('spawnProviderWorker', { sessionId: 'vwf-node-a2', route, context: { agent_cwd: bad } }),
+      /启动路径无效/,
+    )
+  }
+  // Windows 语义：接受完整盘符路径（\ 或 /）与 UNC 路径，拒绝盘符相对路径与相对路径
+  for (const [nodePath, workerPath, cwd] of [
+    ['C:\\Program Files\\nodejs\\node.exe', 'C:\\repo\\worker.mjs', 'D:\\ws\\run'],
+    ['C:/nodejs/node.exe', 'C:/repo/worker.mjs', '\\\\server\\share\\run'],
+  ]) {
+    const spawned = subprocessHandle()
+    const client = createNodeIsolationHostClient({
+      platform: 'win32',
+      workerPath,
+      resolveNode: async () => nodePath,
+      subprocess: { spawn: () => spawned.handle },
+      openModelBridge,
+    })
+    const w = await client('spawnProviderWorker', { sessionId: 'vwf-node-a2w', route, context: { agent_cwd: cwd } })
+    spawned.resolveDone({ exitCode: 0, signal: null })
+    await w.dispose()
+  }
+  for (const bad of ['C:relative', 'C:dir\\file', 'C:dir/file', 'relative/path', '\\only-backslash', '\\\\onlyhost', '//onlyhost']) {
+    await assert.rejects(
+      mkClient({ platform: 'win32', workerPath: 'C:\\w.mjs', nodePath: 'C:\\node.exe' })('spawnProviderWorker', { sessionId: 'vwf-node-a2r', route, context: { agent_cwd: bad } }),
+      /启动路径无效/,
+    )
+  }
+})

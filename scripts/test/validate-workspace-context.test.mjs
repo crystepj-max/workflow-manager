@@ -102,6 +102,7 @@ function run(repo) {
 const findRec = (out, id, kind = 'fail') =>
   out.results.find((r) => r.id === id && (kind === 'warn' ? r.ok === null : r.ok !== null))
 const details = (out, id, kind = 'fail') => (findRec(out, id, kind)?.details || []).join(' | ')
+const toPosix = (p) => String(p).replace(/\\/g, '/')
 
 test('V-3：链接工作树内运行与主检出侧结论逐项一致', () => {
   const { repo, wtA } = fixture()
@@ -136,7 +137,7 @@ test('V-3：主检出不得被当成治理区工作区（D-2/D-3/D-4）', () => 
     assert.ok(!details(fromWorktree, id).includes(needle), `${id} 仍把主检出列为违规项：${details(fromWorktree, id)}`)
   }
   // 真正的治理区违规仍须报出（修正不得把检查一并放空）
-  assert.ok(details(fromWorktree, 'D-2').includes(wtB), '治理区违规仍应报出')
+  assert.ok(details(fromWorktree, 'D-2').includes(toPosix(wtB)), '治理区违规仍应报出')
 })
 
 test('V-3：D-7 明确不再从登记册推断任务终态', () => {
@@ -155,7 +156,7 @@ test('V-4：工作树内运行仍校验该工作树自身', () => {
   const { wtB } = fixture()
   const out = run(wtB)
   assert.equal(findRec(out, 'D-2')?.ok, false, 'D-2 应报出目录名 ≠ 分支名')
-  assert.ok(details(out, 'D-2').includes(wtB), `D-2 明细应包含调用方自身所在工作树：${details(out, 'D-2')}`)
+  assert.ok(details(out, 'D-2').includes(toPosix(wtB)), `D-2 明细应包含调用方自身所在工作树：${details(out, 'D-2')}`)
 })
 
 test('V-5：外部运行时工作区（.codex/worktrees）只计警告不计失败', () => {
@@ -163,8 +164,8 @@ test('V-5：外部运行时工作区（.codex/worktrees）只计警告不计失�
   for (const target of [repo, wtA]) {
     const out = run(target)
     // C 是违规（目录名 ≠ 分支名）但属例外区：以警告形式出现，不计入失败明细
-    assert.ok(!details(out, 'D-2', 'fail').includes(wtC), 'C 不应计入 D-2 失败明细')
-    assert.ok(details(out, 'D-2', 'warn').includes(wtC), `C 应以警告形式报出：${details(out, 'D-2', 'warn')}`)
+    assert.ok(!details(out, 'D-2', 'fail').includes(toPosix(wtC)), 'C 不应计入 D-2 失败明细')
+    assert.ok(details(out, 'D-2', 'warn').includes(toPosix(wtC)), `C 应以警告形式报出：${details(out, 'D-2', 'warn')}`)
     // 治理区仍有 B 的违规 —— 例外区清单不得掩盖治理区问题
     assert.equal(findRec(out, 'D-2', 'fail').ok, false, '治理区 B 的违规应仍判失败')
   }

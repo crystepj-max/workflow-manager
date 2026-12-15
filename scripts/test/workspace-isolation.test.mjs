@@ -510,7 +510,8 @@ test('R4 符号链接不得逃出 source/scratch 根', () => {
   const outside = mkdtempSync(join(fixtureRoot, 'outside-'))
   cleanups.push(() => { try { rmSync(outside, { recursive: true, force: true }) } catch { /* ignore */ } })
   writeFileSync(join(outside, 'leaked.txt'), 'secret')
-  symlinkSync(outside, join(repo, 'output'))
+  git(['config', 'core.symlinks', 'true'], repo)
+  symlinkSync(outside, join(repo, 'output'), 'dir')
   git(['add', 'output'], repo)
   git(['commit', '-q', '-m', 'add-symlink'], repo)
   const root = workRoot()
@@ -522,7 +523,7 @@ test('R4 符号链接不得逃出 source/scratch 根', () => {
   assert.throws(() => readSourceFile(ws, join('output', 'leaked.txt')), /逃出/)
   assert.throws(() => writeSourceFile(ws, join('output', 'pwned.txt'), 'x'), /逃出/)
   writeWorkerFile(ws, 'expert-a', 'ok.md', 'in')
-  symlinkSync(outside, join(workerScratchPath(ws, 'expert-a'), 'out'))
+  symlinkSync(outside, join(workerScratchPath(ws, 'expert-a'), 'out'), 'dir')
   assert.throws(() => readWorkerFile(ws, 'expert-a', join('out', 'leaked.txt')), /逃出/)
 })
 
@@ -586,6 +587,7 @@ test('R8 Git 元数据损坏时不得接受自报 HEAD', () => {
     repository_path: repo, repository: 'org/demo', work_root: root, task_identity: 't-gitmeta',
   })
   assert.throws(() => writeSourceFile(ws, '.git', 'forged\n'), /Git 元数据/)
+  rmSync(join(ws.source_path, '.git'), { force: true })
   writeFileSync(join(ws.source_path, '.git'), 'forged\n')
   assert.throws(() => recordSourceSync(reg, 'run-gitmeta', {
     current_head: 'attacker-head', source_revision: 'attacker-head',
