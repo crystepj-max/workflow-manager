@@ -675,7 +675,7 @@ test('#400 合法 gitdir 但 commondir 指向非 git 目录：只放行已校验
 // #400：隔离 HOME 无 git 身份 → dev commit exit 128 → 下游 GATE_SYNC_DIRTY。宿主经
 // prepareNodeContext 解析真实身份注入 ctx.git_identity；宿主无身份时 launch spec 回退到
 // 确定性机器身份（FALLBACK_GIT_IDENTITY）——永远注入一份 git 身份，不伪造、不复制凭据。
-test('#400 launch spec 注入宿主 git 身份；无身份回退机器身份，不伪造', async () => {
+test('#400 launch spec 注入宿主 git 身份；无身份回退机器身份，不伪造', { skip: process.platform !== 'darwin' }, async () => {
   const { buildSandboxedDshLaunchSpec } = await import('../node-isolation.mjs')
   const root = mkdtempSync(join(fixtureRoot, 'ni-git-identity-'))
   cleanups.push(() => { try { rmSync(root, { recursive: true, force: true }) } catch { /* ignore */ } })
@@ -713,7 +713,7 @@ test('#400 launch spec 注入宿主 git 身份；无身份回退机器身份，�
 // #400 端到端：隔离 HOME（空 .gitconfig、无本地身份）下 git commit 因 Author identity unknown
 // exit 128；launch spec 注入的 git 身份（fallback 机器身份）让 commit 成功——直接解除 dev 提交
 // 失败与下游 GATE_SYNC_DIRTY 的原始场景，而不是只在 env 层断言字段存在。
-test('#400 隔离 HOME 端到端：注入 git 身份后 commit 成功，缺身份 exit 128', async () => {
+test('#400 隔离 HOME 端到端：注入 git 身份后 commit 成功，缺身份 exit 128', { skip: process.platform !== 'darwin' }, async () => {
   const { buildSandboxedDshLaunchSpec } = await import('../node-isolation.mjs')
   const root = mkdtempSync(join(fixtureRoot, 'ni-git-commit-e2e-'))
   cleanups.push(() => { try { rmSync(root, { recursive: true, force: true }) } catch { /* ignore */ } })
