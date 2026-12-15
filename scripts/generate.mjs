@@ -650,7 +650,9 @@ export function compileBlueprint(bp, opts = {}) {
     'function verifyBranchStep(id) {',
     '  const branch = WORK_BRANCH || WORK',
     '  let s = \'开工前置（强制）：确认 worktree 分支 = \' + branch + \'（git -C \' + (SOURCE || RUNDIR + \'/worktree\') + \' rev-parse --abbrev-ref HEAD）且 HEAD 一致；验证结论必须记录 verified_branch 与 verified_head。\'',
-    '  if (A.workspace_capability) s += \'候选绑定（LOC-026 强制）：在正式开始审阅/测试任何成果之前，先调用 vwf_workspace 工具（op=captureCandidate，logical_run_id=\' + TASK + \'，capability 使用运行上下文注入的 workspace_capability 令牌）获取宿主生成的候选证明，把返回的 version.content_sha256 原样写入最终回复的 candidate_sha256 字段；结束后可再次调用确认候选未变化。候选摘要由宿主实况计算，禁止自行编造或用 git rev-parse 冒充；本节点期间不得修改业务源码文件，否则候选证明失效。\'',
+    // #400：隔离节点没有 vwf_workspace 工具，不能要求模型调用 captureCandidate；候选证明由
+    // 宿主在节点启动前机械捕获并注入（提示末尾「宿主注入候选证明」段落），节点只需原样引用。
+    '  if (A.workspace_capability) s += \'候选绑定（LOC-026 强制）：候选证明由宿主在本节点启动前机械捕获并注入（见提示末尾「宿主注入候选证明」段落）；把注入的 candidate_sha256 原样写入最终回复的 candidate_sha256 字段。禁止自行编造或用 git rev-parse 冒充；本节点期间不得修改业务源码文件，否则候选证明失效。\'',
     '  return s',
     '}',
     // LOC-032（WR-012）：收口节点执行创建 PR/合并/关闭 issue 等受管理交付动作前，
@@ -724,8 +726,18 @@ export function compileBlueprint(bp, opts = {}) {
     '  const inputs = {}; for (const name of names) if (results[name] !== undefined) inputs[name] = results[name]',
     '  return text + \'\\n[wf-explore-handoff]\' + JSON.stringify({ version: \'wf-explore/1\', node_id: id, phase_id: budgetUsed, call_id: call || AWK, item_no: itemNo || null, inputs: inputs }) + \'\\n[/wf-explore-handoff]\'',
     '}',
-    // LOC-031 格式修复反馈（单源常量）：节点内格式修复与技术自环共用同一激活预算（AC-01）。
-    'const FORMAT_RETRY_FB = \'【格式要求】上一轮未返回可解析的结构化结果（运行环境只认 structured_output 等结构化通道的提交，或纯文本最终回复必须是严格符合本节点 output.schema 的裸 JSON——不认 markdown 围栏/前后缀/报告全文）。请重试：报告与产物写文件，最终回复按本节点 schema 用可解析 JSON 收尾。\'',
+    // LOC-031 格式修复反馈（单源函数）：节点内格式修复与技术自环共用同一激活预算（AC-01）。
+    // #400：反馈必须携带本节点 schema 与上一轮非法输出/失败原因，供模型针对性修复——
+    // 固定文本不含这两项时模型会重复产出同类非法格式，无法在共享预算内收敛。
+    'function formatRetryFb(stage, last) {',
+    '  const n = BYID[stage]',
+    '  const sch = n && n.output && n.output.schema',
+    '  let s = \'【格式要求】上一轮未返回可解析且符合本节点 output.schema 的结构化结果（运行环境只认 structured_output 等结构化通道的提交，或纯文本最终回复必须是严格符合本节点 output.schema 的裸 JSON——不认 markdown 围栏/前后缀/报告全文）。请重试：报告与产物写文件，最终回复按本节点 schema 用可解析 JSON 收尾。\'',
+    '  if (sch) s += \'\\n本节点 output.schema：\' + JSON.stringify(sch)',
+    '  if (last && last.failure && last.failure.detail) s += \'\\n上一轮未通过校验：\' + String(last.failure.detail)',
+    '  else if (last && last.value !== undefined) s += \'\\n上一轮返回（未通过校验）：\' + JSON.stringify(last.value)',
+    '  return s',
+    '}',
     'function outEdges(id) { return EDGES.filter(e => e.from === id) }',
     'function route(id, res, ok) {',
     '  const out = outEdges(id)',
@@ -963,13 +975,13 @@ export function compileBlueprint(bp, opts = {}) {
     '  const headOk = typeof head === \'string\' && head.trim().length > 0',
     '  const expectedBranch = WORK_BRANCH || WORK',
     '  // LOC-026：候选证明绑定——宿主注入 workspace capability 的新运行，审核/测试结论',
-    '  // 必须携带经 vwf_workspace op=captureCandidate 取得的候选摘要（模型自报仅作诊断，',
-    '  // 权威候选由宿主在 Proof 签发与集成闸门比较）；无 workspace 的旧形态保持原规则。',
+    '  // 必须携带候选摘要。隔离节点没有 vwf_workspace 工具，候选证明由宿主在节点启动前机械',
+    '  // 捕获并注入提示（模型自报仅作诊断，权威候选由宿主在 Proof 签发与集成闸门比较）。',
     '  const cand = res && res.candidate_sha256',
     '  const candOk = !A.workspace_capability || (typeof cand === \'string\' && cand.trim().length > 0)',
     '  if (res && res.verified_branch === expectedBranch && headOk && candOk) return null',
     '  let detail = stage + \' 结论校验失败：verified_branch=\' + JSON.stringify(res && res.verified_branch) + \'（应为 \' + expectedBranch + \'），verified_head=\' + JSON.stringify(head)',
-    '  if (A.workspace_capability && !candOk) detail += \'，candidate_sha256=\' + JSON.stringify(cand === undefined ? null : cand) + \'（须先经 vwf_workspace op=captureCandidate 获取宿主候选证明，禁止自报）\'',
+    '  if (A.workspace_capability && !candOk) detail += \'，candidate_sha256=\' + JSON.stringify(cand === undefined ? null : cand) + \'（须引用宿主注入的候选证明，禁止自报或编造）\'',
     '  if (ISOLATION_GUARANTEE !== \'enforced\') detail += \'，isolation_guarantee=\' + JSON.stringify(ISOLATION_GUARANTEE) + \'（强制隔离不可用，不能签发正式独立 Proof）\'',
     '  return detail',
     '}',
@@ -1044,11 +1056,14 @@ export function compileBlueprint(bp, opts = {}) {
     '    if (__gate) return { failure: { cls: \'fatal_error\', code: \'SCHEMA_PROTOCOL_BLOCKED\', detail: __gate } }',
     '    const r = await modelCall(key, nodePrompt(stage, fb), nodeCallOpts(stage, round))',
     '    if (r.stop) return r',
+    // #400：结构化结果非 null 但 validateNodeInstance 校验失败与 null 输出同属格式类
+    // 失败，必须进入格式修复重试（原实现在此直接返回 INVALID_OUTPUT，不重试）。
     '    if (r.value !== undefined) {',
     '      const coerced = coerceStructured(r.value, BYID[stage].output && BYID[stage].output.schema)',
     '      const vErr = validateNodeInstance(stage, coerced)',
-    '      if (vErr) return { failure: { cls: \'invalid_output\', code: \'INVALID_OUTPUT\', detail: vErr } }',
-    '      return { value: coerced }',
+    '      if (!vErr) return { value: coerced }',
+    '      r.failure = { cls: \'invalid_output\', code: \'INVALID_OUTPUT\', detail: vErr }',
+    '      r.value = undefined',
     '    }',
     '    const f = r.failure',
     '    if (f.cls === \'fatal_error\' || f.cls === \'timeout\') return r',
@@ -1064,7 +1079,7 @@ export function compileBlueprint(bp, opts = {}) {
     '    attEnd(stage, round, \'call\', \'failed\', (f.code ? f.code + \'：\' : \'\') + (f.detail || \'格式校验未通过，准备重试\'), { k: __k, rk: __rk })',
     '    formatUsed = true',
     '    log((BYID[stage].label || stage) + \' \' + retryLogText)',
-    '    fb = (entryFb ? entryFb + \'\\n\' : \'\') + FORMAT_RETRY_FB',
+    '    fb = (entryFb ? entryFb + \'\\n\' : \'\') + formatRetryFb(stage, r)',
     '  }',
     '}',
     'function technicalBudgetSnapshot(activationKey) {',
@@ -1267,10 +1282,25 @@ export function compileBlueprint(bp, opts = {}) {
     '  }',
     '  if (choice === \'ADD_BUDGET\') {',
     '    const blocked = A.blocked_edge',
-    '    if (!blocked || !blocked.to) return { status: \'ERROR\', detail: \'ADD_BUDGET 需要 blocked_edge\' }',
+    // #400：参数校验错误不得把逻辑运行置为 FAILED 终态——缺 blocked_edge 时回到
+    // WAITING_HUMAN（复用同一 decision_id，保留可恢复现场），供调用方修正参数后重试；
+    // 不返回 status=ERROR（引擎把 ERROR 映射为 FAILED 终态，阻断同一逻辑运行续跑）。
+    '    if (!blocked || !blocked.to) {',
+    '      const nodeId = A.entry || \'' + (bp.entry || '') + '\'',
+    '      const waiting = haltWaitingHuman(nodeId, results[nodeId], \'ESCALATED_DECISION\', A.blocked_edge || null, null, A.decision_id)',
+    '      if (waiting && waiting.status === \'WAITING_HUMAN\') { waiting.rejected_choice = choice; waiting.detail = \'ADD_BUDGET 需要 blocked_edge（自动边 { from, to }，续跑时宿主会从停机记录自动恢复，可省略）\' }',
+    '      return waiting',
+    '    }',
     '    maxRounds = maxRounds + 1',
     '    if (countsBudget(blocked)) budgetUsed++',
-    '    history.push({ round: round, stage: blocked.from || current, from: blocked.from, to: blocked.to, outcome: blocked.outcome, countRound: countsBudget(blocked), via: \'ADD_BUDGET\' })',
+    // #400：文档声明的 blocked_edge 形状为 { from, to, on }（无 outcome），按该形状重建
+    // blocked_edge 时不得把 outcome:undefined 写入 history——引擎的 plain-JSON 检查会拒绝
+    // undefined（$.history[n].outcome: undefined is not JSON data）。仅在 outcome 存在时携带；
+    // from 缺失时同样省略（缺 from 时 blocked.from 为 undefined，直接写会触发同类拒绝）。
+    '    const _addBudgetEdge = { round: round, stage: blocked.from || current, to: blocked.to, countRound: countsBudget(blocked), via: \'ADD_BUDGET\' }',
+    '    if (blocked.from !== undefined) _addBudgetEdge.from = blocked.from',
+    '    if (blocked.outcome !== undefined) _addBudgetEdge.outcome = blocked.outcome',
+    '    history.push(_addBudgetEdge)',
     '    choiceEvent = choiceControlEvent(choice, String(blocked.to))',
     '    choiceEvent.reason = \'MAX_ROUNDS_REACHED\'',
     '    choiceEvent.budget_delta = 1',

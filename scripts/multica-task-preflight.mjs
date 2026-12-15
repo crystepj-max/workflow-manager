@@ -121,6 +121,15 @@ export async function runMulticaTaskPreflight(taskId, opts = {}) {
     }
     specSource = baseRef
   }
+  // #400（issue 失败分类 1）：隔离 worktree 由已提交 baseCommit 创建（workspace-isolation.mjs
+  // materializeGit），未跟踪/未提交的 spec 不会进入 worktree。主检出现文件优先读取可能命中
+  // 未提交版本——若 base_ref 处根本没有该文件，dev 在隔离 worktree 中读不到规格基线会报
+  // NEED_REDEFINE。这里强制校验 spec 已提交到 base，未提交则给出可操作提示（先提交基线），
+  // 避免 preflight 在主检出误判 PASS 后流入 dev 再以 NEED_REDEFINE 误报。
+  if (specSource === 'worktree' && baseRef && gitShowAtBase(definition.spec_ref) === null) {
+    fail(`Multica spec_ref 存在于工作区但未提交到基线（base_ref=${baseRef}）：隔离 worktree 从已提交基线创建，未跟踪的规格/代码不会进入 worktree，dev 将读不到基线并报 NEED_REDEFINE。请先提交规格与代码基线再发起 Run。`, 'MULTICA_SPEC_NOT_COMMITTED', 'spec_ref')
+    return resultForFailures(failures, reasons)
+  }
   const specVersion = parseSpecVersion(spec, specPath)
   if (!specVersion) fail('本地规格无法解析版本号。', 'MULTICA_SPEC_VERSION_MISSING', 'spec_ref')
   else if (specVersion.toUpperCase() !== baseline.toUpperCase()) {

@@ -12,6 +12,7 @@ import {
   probeIsolationCapability, buildProbeProfile, resolveNodeCapabilities, prepareNodeContext,
   writeInZone, publishProbe, runPrivilegeProbes,
   verifyCandidateUnchanged, canIssueIndependentProof, resolveDarwinUserTempRoot, buildNodeExecutionProfile,
+  resolveGitMetaRoots, resolveExecutableLibraryRoots,
 } from '../node-isolation.mjs'
 import { WORKSPACE_MODE, createRegistry, allocateWorkspace } from '../workspace-isolation.mjs'
 
@@ -609,6 +610,116 @@ test('node-isolation-host：为已准备节点 context 生成默认拒绝策略'
   assert.match(result.profile, /dyld-support\.sb/)
   assert.match(result.profile, new RegExp(context.evidence_path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
   assert.match(result.profile, /localhost:61383/)
+})
+
+// #400：worktree 的 .git 是 gitfile，指向候选区外的 gitdir/commondir（外接卷/主仓库）。
+// git rev-parse/commit 需要读写这些目录，此前未解析进读/写根，git 命令在 Seatbelt 内被拒。
+test('#400 worktree gitfile 的 gitdir/commondir 进入节点读/写根', { skip: process.platform !== 'darwin' }, () => {
+  const repo = initRepo()
+  const ws = gitWorkspace(repo, 'run-gitdir')
+  const metaRoots = resolveGitMetaRoots(ws.source_path)
+  assert.ok(metaRoots.length >= 2, '应解析出 gitdir 与 commondir：' + JSON.stringify(metaRoots))
+  assert.ok(metaRoots.some((r) => r.includes('.git/worktrees')), 'gitdir 指向主仓库 worktrees 子目录')
+  assert.ok(metaRoots.some((r) => r.endsWith('.git') && !r.includes('.git/worktrees')), '解析出 commondir（主仓库 .git）')
+
+  // dev 可写 git 元目录（commit 需要写 gitdir/commondir）
+  const devCtx = prepareNodeContext(ws, { node_id: 'dev', profile: 'dev', isolation_guarantee: ISOLATION_GUARANTEE.ENFORCED })
+  for (const root of metaRoots) assert.ok(devCtx.writable_roots.includes(root), 'dev 可写 git 元目录：' + root)
+
+  // review 只读：profile 读根含 gitdir/commondir，但不写
+  const reviewCtx = prepareNodeContext(ws, { node_id: 'review', profile: 'review', isolation_guarantee: ISOLATION_GUARANTEE.ENFORCED })
+  const profile = buildNodeExecutionProfile(reviewCtx, { executable_paths: [process.execPath] })
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  for (const root of metaRoots) {
+    assert.match(profile, new RegExp('\\(subpath "' + esc(root) + '"\\)'), 'review profile 读根含 ' + root)
+    assert.equal(reviewCtx.writable_roots.includes(root), false, 'review 不得写 git 元目录：' + root)
+  }
+})
+
+// #400：gitfile/commondir 来自候选区，属不可信输入——必须校验目标是合法 git 元目录
+// （HEAD + objects|commondir）再纳入读/写根，否则恶意 gitfile 会把任意目录（如 ~/.ssh）
+// 挂进读根与 dev 写根构成隔离逃逸。
+test('#400 恶意 gitfile 指向非 git 目录（~/.ssh 类）不得进入读/写根', () => {
+  const root = mkdtempSync(join(fixtureRoot, 'evil-gitfile-'))
+  cleanups.push(() => { try { rmSync(root, { recursive: true, force: true }) } catch { /* ignore */ } })
+  const candidate = join(root, 'candidate')
+  const evil = join(root, 'ssh')
+  mkdirSync(candidate)
+  mkdirSync(evil)
+  writeFileSync(join(evil, 'authorized_keys'), 'ssh-rsa AAAA-fake\n')
+  writeFileSync(join(candidate, '.git'), 'gitdir: ' + evil + '\n')
+  const metaRoots = resolveGitMetaRoots(candidate)
+  assert.deepEqual(metaRoots, [], '非 git 元目录不得进读/写根：' + JSON.stringify(metaRoots))
+})
+
+test('#400 合法 gitdir 但 commondir 指向非 git 目录：只放行已校验 gitdir，不放行伪造 commondir', () => {
+  const root = mkdtempSync(join(fixtureRoot, 'evil-commondir-'))
+  cleanups.push(() => { try { rmSync(root, { recursive: true, force: true }) } catch { /* ignore */ } })
+  const candidate = join(root, 'candidate')
+  const fakeGitdir = join(root, 'fake-gitdir')
+  const evilCommon = join(root, 'evil-common')
+  mkdirSync(candidate)
+  mkdirSync(fakeGitdir)
+  mkdirSync(evilCommon)
+  // 构造一个“看起来像 worktree gitdir”的目录（HEAD + commondir），但 commondir 指向任意目录
+  writeFileSync(join(fakeGitdir, 'HEAD'), 'ref: refs/heads/main\n')
+  writeFileSync(join(fakeGitdir, 'commondir'), evilCommon + '\n')
+  writeFileSync(join(evilCommon, 'id_rsa'), 'PRIVATE-KEY\n')
+  writeFileSync(join(candidate, '.git'), 'gitdir: ' + fakeGitdir + '\n')
+  const metaRoots = resolveGitMetaRoots(candidate)
+  assert.equal(metaRoots.length, 1, 'gitdir（HEAD+commondir）被校验放行，伪造 commondir 不放行：' + JSON.stringify(metaRoots))
+  assert.ok(metaRoots[0].endsWith('fake-gitdir'), '放行的是 gitdir 本身：' + metaRoots[0])
+  assert.ok(!metaRoots.some((r) => r.endsWith('evil-common')), '伪造 commondir 不得进入读/写根')
+})
+
+// #400：隔离 HOME 无 git 身份 → dev commit exit 128 → 下游 GATE_SYNC_DIRTY。宿主经
+// prepareNodeContext 解析真实身份注入 ctx.git_identity；宿主无身份时 launch spec 回退到
+// 确定性机器身份（FALLBACK_GIT_IDENTITY）——永远注入一份 git 身份，不伪造、不复制凭据。
+test('#400 launch spec 注入宿主 git 身份；无身份回退机器身份，不伪造', async () => {
+  const { buildSandboxedDshLaunchSpec } = await import('../node-isolation.mjs')
+  const root = mkdtempSync(join(fixtureRoot, 'ni-git-identity-'))
+  cleanups.push(() => { try { rmSync(root, { recursive: true, force: true }) } catch { /* ignore */ } })
+  const source = join(root, 'source')
+  const runtime = join(root, 'runtime')
+  mkdirSync(source)
+  mkdirSync(runtime)
+  const dshEntry = join(runtime, 'fake-dsh.mjs')
+  writeFileSync(dshEntry, '// placeholder\n')
+  const context = prepareNodeContext(
+    { workspace_path: root, source_path: source, resources: {} },
+    { node_id: 'dev', profile: 'dev', isolation_guarantee: ISOLATION_GUARANTEE.ENFORCED },
+  )
+  const dshHome = join(context.scratch_path, 'dsh-home')
+  mkdirSync(dshHome)
+  const opts = { dsh_entry: dshEntry, runtime_roots: [runtime], dsh_home: dshHome }
+
+  // 有身份：注入 GIT_AUTHOR_*/GIT_COMMITTER_*
+  context.git_identity = { name: 'node-committer', email: 'commit@example.com' }
+  const withIdentity = buildSandboxedDshLaunchSpec(context, opts)
+  assert.equal(withIdentity.env.GIT_AUTHOR_NAME, 'node-committer')
+  assert.equal(withIdentity.env.GIT_AUTHOR_EMAIL, 'commit@example.com')
+  assert.equal(withIdentity.env.GIT_COMMITTER_NAME, 'node-committer')
+  assert.equal(withIdentity.env.GIT_COMMITTER_EMAIL, 'commit@example.com')
+
+  // 无身份：回退确定性机器身份（不是“伪造”，而是如实反映自动化节点提交）
+  context.git_identity = null
+  const withoutIdentity = buildSandboxedDshLaunchSpec(context, opts)
+  assert.equal(withoutIdentity.env.GIT_AUTHOR_NAME, 'DSH Workflow Node')
+  assert.equal(withoutIdentity.env.GIT_AUTHOR_EMAIL, 'workflow-node@dsh.workflow.invalid')
+  assert.equal(withoutIdentity.env.GIT_COMMITTER_NAME, 'DSH Workflow Node')
+  assert.equal(withoutIdentity.env.GIT_COMMITTER_EMAIL, 'workflow-node@dsh.workflow.invalid')
+})
+
+
+// 否则 symlink（/opt/homebrew/bin/node）的自身 Cellar 前缀（含 libnode）不进放行集合。
+test('#400 resolveExecutableLibraryRoots：symlink 归一 + @rpath 放行自身安装前缀', { skip: process.platform !== 'darwin' }, () => {
+  let realNode = null
+  try { realNode = realpathSync(process.execPath) } catch { /* ignore */ }
+  if (!realNode || !realNode.startsWith('/opt/homebrew/Cellar/')) return // 非 Homebrew 宿主不适用
+  const roots = resolveExecutableLibraryRoots(process.execPath)
+  const selfPrefix = /^\/opt\/homebrew\/Cellar\/[^/]+/.exec(realNode)
+  assert.ok(selfPrefix, '宿主 node realpath 应在 Cellar 前缀内')
+  assert.ok(roots.includes(selfPrefix[0]), 'symlink 可执行文件须 realpath 后放行自身安装前缀（含 @rpath lib）')
 })
 
 // 审查 R1 A1/R2 回归：工具链 temp 例外——写面收窄 T/ 子目录，同树只读区 deny，

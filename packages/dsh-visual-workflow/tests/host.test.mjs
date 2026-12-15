@@ -340,6 +340,46 @@ test('wf_run 在 agents 缺失时不注册（优雅降级）', async () => {
   assert.ok(!definedTools.some(t => t.name === 'wf_run'))
 })
 
+// #400：wf_run 工具入参 schema 必须能被锁定版 dsh-tools（assertObjectJsonSchema 子集）
+// 接受——数组形式 type:['object','null'] 会被 parameterSchemaSpecToJsonSchema 判
+// UNSUPPORTED_SCHEMA，可空 object 只能用 oneOf 表达。此测试走真实 defineTool 注册路径，
+// 按 dsh-tools 白名单镜像逐关键字校验，防止回归成数组 type。
+test('#400 wf_run 注册参数 schema 只用 dsh-tools 白名单（blocked_edge 用 oneOf 表达可空）', async () => {
+  const ALLOWED = new Set(['type', 'oneOf', 'properties', 'required', 'additionalProperties', 'items', 'enum', 'const', 'description', 'title', 'default', 'examples'])
+  const TYPES = new Set(['object', 'array', 'string', 'number', 'integer', 'boolean', 'null'])
+  const walk = (schema, path) => {
+    assert.ok(schema && typeof schema === 'object' && !Array.isArray(schema), path + ' 必须是对象')
+    for (const key of Object.keys(schema)) {
+      assert.ok(ALLOWED.has(key), `${path}.${key} 不在 dsh-tools 白名单内（UNSUPPORTED_SCHEMA）`)
+    }
+    if (schema.type !== undefined) {
+      assert.ok(typeof schema.type === 'string', `${path}.type 必须是单一字符串（数组形式 type 会被 dsh-tools 拒绝）`)
+      assert.ok(TYPES.has(schema.type), `${path}.type 非法枚举：${schema.type}`)
+    }
+    if (schema.oneOf !== undefined) {
+      assert.ok(Array.isArray(schema.oneOf) && schema.oneOf.length > 0, path + '.oneOf 必须是非空数组')
+      schema.oneOf.forEach((sub, i) => walk(sub, `${path}.oneOf[${i}]`))
+    }
+    if (schema.properties !== undefined) {
+      for (const [k, sub] of Object.entries(schema.properties)) walk(sub, `${path}.properties.${k}`)
+    }
+    if (schema.items !== undefined) walk(schema.items, path + '.items')
+    if (schema.additionalProperties && typeof schema.additionalProperties === 'object') walk(schema.additionalProperties, path + '.additionalProperties')
+  }
+  const { definedTools } = env({ extra: { agents: { requireInitiator: () => ({}) } } })
+  const wfRun = definedTools.find(t => t.name === 'wf_run')
+  assert.ok(wfRun, 'wf_run 已注册')
+  assert.ok(wfRun.parameters && typeof wfRun.parameters === 'object' && !Array.isArray(wfRun.parameters), 'wf_run 声明 parameters')
+  // parameters 是 { 参数名: schema } 映射；逐参数 schema 校验，而不是把参数名当作 schema 关键字。
+  for (const [name, sub] of Object.entries(wfRun.parameters)) walk(sub, 'wf_run.parameters.' + name)
+  const blockedEdge = wfRun.parameters && wfRun.parameters.blocked_edge
+  assert.ok(blockedEdge, 'wf_run 声明 blocked_edge 参数')
+  assert.equal(blockedEdge.type, undefined, 'blocked_edge 不得用数组 type 表达可空（应改用 oneOf）')
+  assert.ok(Array.isArray(blockedEdge.oneOf) && blockedEdge.oneOf.length === 2, 'blocked_edge 用 oneOf 表达 object|null')
+  const types = blockedEdge.oneOf.map((b) => b.type).sort()
+  assert.deepEqual(types, ['null', 'object'], 'blocked_edge oneOf 分支应为 object 与 null')
+})
+
 // ═══════════════════════════════════════════════════════════════════════════
 // T-IMP-07 · 异源硬规则（与校验内核 validate-core.cjs 规则 7 一致，候选二统一）
 // ═══════════════════════════════════════════════════════════════════════════

@@ -3,6 +3,7 @@ import test from 'node:test'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { execFileSync } from 'node:child_process'
 import { runMulticaTaskPreflight } from '../multica-task-preflight.mjs'
 import { readMulticaTask } from '../multica-task-source.mjs'
 
@@ -149,3 +150,33 @@ function awaitableError(f) {
   }
   throw new Error('expected Multica read to fail')
 }
+
+// #400（issue 失败分类 1）：隔离 worktree 从已提交 baseCommit 创建，未跟踪 spec 不进 worktree。
+// preflight 读工作区现文件优先可能命中未提交版本——base_ref 处无该文件时必须明确 BLOCK，
+// 避免 dev 在隔离 worktree 中读不到基线后报 NEED_REDEFINE。
+function gitRepoFixture() {
+  const f = fixture()
+  execFileSync('git', ['init', '-q', '-b', 'main', '--template='], { cwd: f.repo })
+  execFileSync('git', ['config', 'user.email', 't@t'], { cwd: f.repo })
+  execFileSync('git', ['config', 'user.name', 't'], { cwd: f.repo })
+  // 只提交一个 README，让 main 存在；fixture 写入的 spec/definition-check 保持未跟踪。
+  fs.writeFileSync(path.join(f.repo, 'README.md'), 'readme\n')
+  execFileSync('git', ['add', 'README.md'], { cwd: f.repo })
+  execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: f.repo })
+  return f
+}
+
+test('#400 spec 存在于工作区但未提交到基线 → 明确 BLOCK（不再流入 dev 报 NEED_REDEFINE）', async () => {
+  const f = gitRepoFixture()
+  const result = await runMulticaTaskPreflight(MAIN_ID, { ...opts(f), baseRef: 'main' })
+  assert.equal(result.ok, false)
+  assert.ok(result.reasons.some((reason) => reason.code === 'MULTICA_SPEC_NOT_COMMITTED'), JSON.stringify(result.reasons))
+})
+
+test('#400 spec 已提交到基线 → 工作区与 base 一致，preflight 通过', async () => {
+  const f = gitRepoFixture()
+  execFileSync('git', ['add', '-A'], { cwd: f.repo })
+  execFileSync('git', ['commit', '-q', '-m', 'add spec'], { cwd: f.repo })
+  const result = await runMulticaTaskPreflight(MAIN_ID, { ...opts(f), baseRef: 'main' })
+  assert.equal(result.ok, true, JSON.stringify(result.failures))
+})

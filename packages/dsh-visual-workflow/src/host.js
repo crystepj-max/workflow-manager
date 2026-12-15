@@ -2938,6 +2938,16 @@ return {
     const S = (d) => (d ? { type: 'string', description: d } : { type: 'string' })
     const SR = (d) => ({ type: 'string', required: true, description: d })
     const O = (d) => (d ? { type: 'object', additionalProperties: true, description: d } : { type: 'object', additionalProperties: true })
+    // #400：可空 object（blocked_edge 续跑时可由宿主自动回填，显式传 null 视为未提供，
+    // 不应被参数 schema 拒绝——原 { type: 'object' } 会拒 null，与脚本“缺参可自动恢复”矛盾。
+    // dsh-tools 0.2.0-rc.2 的 JSON Schema 子集（assertObjectJsonSchema）只允许 type 为单一
+    // 字符串枚举（object/array/string/number/integer/boolean/null），数组形式 type:['object','null']
+    // 会被 parameterSchemaSpecToJsonSchema 判为 UNSUPPORTED_SCHEMA；可空必须用 oneOf 表达。
+    const ON = (d) => {
+      const branch = { type: 'object', additionalProperties: true }
+      if (d) branch.description = d
+      return { oneOf: [branch, { type: 'null' }] }
+    }
     const textTool = (t) => dtools.define({ ...t, output: { schema: S(), render: (a, value) => [{ type: 'text', text: value }] } })
     // FIX-225：在首次 await 前抢位；交给 live 后释放，所有返回/异常由 finally 兜底。
     // release 幂等，旧调用结算时不能误删后一次新启动的占位。续跑只查占位，不抢位。
@@ -2981,7 +2991,7 @@ return {
         history: { type: 'array', description: '前次打回历史（续跑）' },
         decision_id: S('Human Decision 续跑：稳定 decision_id'),
         user_choice: S('Human Decision 续跑：Decision Result（如 STOP / USER_ACCEPTED / ADD_BUDGET）'),
-        blocked_edge: O('ADD_BUDGET 时被额度拦住的自动边 { from, to, on }'),
+        blocked_edge: ON('ADD_BUDGET 时被额度拦住的自动边 { from, to }；续跑时宿主会自动从停机记录回填，可省略（传 null 视为未提供）'),
         results: O('续跑时带回的节点结果快照'),
         model_overrides: O('#79 续跑时可更换 Provider/Model：{ 节点id | "$default": { provider, model } }；产生追加式快照修订（旧修订保留可查），仅续跑生效'),
         technical_budget: O(),

@@ -188,6 +188,92 @@ export function buildProbeProfile(insideRealPath) {
   return buildNodeExecutionProfile(ctx, { executable_paths: [process.execPath] })
 }
 
+// 沙箱内 DSH 的固定 PATH（LOC-041）：工具链解析必须与沙箱内实际 PATH 一致，
+// 否则 profile 覆盖的是宿主 which 解析出的二进制，而沙箱 PATH 命中的是另一份
+// （如宿主 nvm node vs /opt/homebrew/bin/node），导致 dyld 缺库被 Seatbelt 拒绝。
+const SANDBOX_DSH_PATH = '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+
+// 在给定 PATH 字符串内查找可执行文件（不依赖 which，与沙箱 PATH 完全同源）。
+function resolveOnPath(name, pathStr) {
+  for (const dir of String(pathStr || '').split(':')) {
+    if (!dir) continue
+    const candidate = join(dir, name)
+    if (existsSync(candidate)) return candidate
+  }
+  return null
+}
+
+// 从 candidate（业务源码/worktree）的 .git 解析 gitdir 与 commondir 绝对路径。
+// 普通仓库 .git 是目录（位于 candidate 内）；worktree 的 .git 是 gitfile，指向
+// 候选区外的 <主仓库>/.git/worktrees/<name>，commondir 指向 <主仓库>/.git。
+// #400：这些目录必须在节点读/写根中，否则 git rev-parse/commit 被 Seatbelt 拒绝。
+// 但 gitfile/commondir 内容来自候选区，属于不可信输入——无条件放行会让恶意 gitfile
+// 把任意目录（如 ~/.ssh）挂进读根与 dev 写根构成隔离逃逸；必须先校验目标是合法
+// git 元数据目录（HEAD + objects|commondir）再纳入授权根。
+function isGitMetaDir(path) {
+  try {
+    if (!lstatSync(join(path, 'HEAD')).isFile()) return false
+    return existsSync(join(path, 'objects')) || existsSync(join(path, 'commondir'))
+  } catch { return false }
+}
+
+// #400：隔离节点 HOME 是空目录（无 ~/.gitconfig），启动 env 只保留 PATH/HOME/DSH_HOME/
+// TMPDIR/LANG/LC_ALL，git commit 会因 Author identity unknown 失败（exit 128），下游
+// GATE_SYNC_DIRTY fail closed。宿主在 prepareNodeContext 解析真实 git 身份，经 launch
+// spec 注入 GIT_AUTHOR_*/GIT_COMMITTER_* 供节点 commit；宿主本身无身份时回退到确定性
+// 机器身份（见 FALLBACK_GIT_IDENTITY），保证隔离节点 commit 不因无身份失败。
+// 机器身份如实反映“自动化工作流节点”提交——不冒充 Multica 负责人或任何人类，也不复制凭据。
+const FALLBACK_GIT_IDENTITY = Object.freeze({ name: 'DSH Workflow Node', email: 'workflow-node@dsh.workflow.invalid' })
+
+export function resolveGitIdentity() {
+  const read = (key) => {
+    try {
+      const value = execFileSync('git', ['config', '--get', key], { encoding: 'utf-8' }).trim()
+      return value || null
+    } catch { return null }
+  }
+  const name = read('user.name')
+  const email = read('user.email')
+  if (!name || !email) return null
+  return { name, email }
+}
+
+export function resolveGitMetaRoots(candidatePath) {
+  if (!candidatePath) return []
+  const gitfile = join(candidatePath, '.git')
+  let gitdir = null
+  try {
+    const st = lstatSync(gitfile)
+    if (st.isDirectory()) {
+      gitdir = gitfile
+    } else if (st.isFile()) {
+      const content = readFileSync(gitfile, 'utf-8')
+      const match = /^gitdir:\s*(.+?)\s*$/m.exec(content)
+      if (match) gitdir = resolve(candidatePath, match[1].trim())
+    }
+  } catch { /* 无 .git，返回空 */ }
+  const roots = []
+  if (gitdir) {
+    let realGitdir = null
+    try { realGitdir = realpathSync(gitdir) } catch { realGitdir = resolve(gitdir) }
+    if (isGitMetaDir(realGitdir)) roots.push(realGitdir)
+    else return []
+    const commondirFile = join(realGitdir, 'commondir')
+    if (existsSync(commondirFile)) {
+      try {
+        const rel = readFileSync(commondirFile, 'utf-8').trim()
+        if (rel) {
+          const commondir = isAbsolute(rel) ? rel : resolve(realGitdir, rel)
+          let realCommon = null
+          try { realCommon = realpathSync(commondir) } catch { realCommon = resolve(commondir) }
+          if (isGitMetaDir(realCommon)) roots.push(realCommon)
+        }
+      } catch { /* 忽略 commondir 解析失败 */ }
+    }
+  }
+  return [...new Set(roots)].filter((root) => root !== resolve(candidatePath))
+}
+
 // 节点进程使用默认拒绝的 Seatbelt 策略；只开放节点能力对应的工作区、
 // 隔离 DSH Home、运行时文件和单个 loopback 模型桥端口。
 export function buildNodeExecutionProfile(ctx, options = {}) {
@@ -216,7 +302,13 @@ export function buildNodeExecutionProfile(ctx, options = {}) {
 
   const caps = resolveNodeCapabilities(ctx.profile, ctx.capabilities)
   const readRoots = []
-  if (ctx.candidate_path && (caps.candidate?.read || caps.source?.read)) readRoots.push(ctx.candidate_path)
+  if (ctx.candidate_path && (caps.candidate?.read || caps.source?.read)) {
+    readRoots.push(ctx.candidate_path)
+    // #400：worktree 的 .git 是 gitfile，指向候选区外的 gitdir/commondir（外接卷/主仓库），
+    // git rev-parse/commit 需要读取这些目录；不解析并放行会被 Seatbelt 拒绝
+    // （fatal: not a git repository / open EPERM）。
+    readRoots.push(...resolveGitMetaRoots(ctx.candidate_path))
+  }
   if (ctx.evidence_path && caps.evidence.read) readRoots.push(ctx.evidence_path)
   if (ctx.artifact_input_path) readRoots.push(ctx.artifact_input_path)
   if (ctx.scratch_path) readRoots.push(ctx.scratch_path)
@@ -323,12 +415,13 @@ export function buildSandboxedDshLaunchSpec(ctx, options = {}) {
   const nodeExecutable = normalizeProfileFiles([process.execPath], 'Node executable')[0]
   // 节点内构建/测试必需的受信工具链：git（候选区版本管理）。解析失败即 fail closed，
   // 不静默省略——省略会让节点在 Seatbelt 内因缺库崩溃而非显式报错。
+  // #400：必须按沙箱内实际 PATH 解析工具链，而不是宿主 which（宿主 nvm node 与沙箱
+  // PATH 命中的 /opt/homebrew/bin/node 不是同一二进制，profile 覆盖错对象会让 dyld
+  // 在沙箱内因缺库被拒）。
   const toolchainExecutables = []
   for (const name of ['git', 'node', 'npm']) {
-    try {
-      const resolved = execFileSync('which', [name], { encoding: 'utf-8' }).trim()
-      if (resolved.startsWith('/') && existsSync(resolved)) toolchainExecutables.push(normalizeProfileFiles([resolved], name + ' executable')[0])
-    } catch { /* 缺失工具链由节点内命令报错暴露 */ }
+    const resolved = resolveOnPath(name, SANDBOX_DSH_PATH)
+    if (resolved) toolchainExecutables.push(normalizeProfileFiles([resolved], name + ' executable')[0])
   }
   const cwdInput = requireText(ctx.agent_cwd, 'agent_cwd')
   const cwd = normalizeProfileDirectories([cwdInput], 'node cwd')[0]
@@ -352,17 +445,26 @@ export function buildSandboxedDshLaunchSpec(ctx, options = {}) {
     executable_paths: [nodeExecutable, ...toolchainExecutables],
     loopback_port: options.loopback_port,
   })
+  // #400：隔离 HOME 无 git 身份，宿主已解析真实身份（prepareNodeContext）并随上下文传入；
+  // 宿主无身份时回退到确定性机器身份——不伪造、不复制凭据。这里永远注入一份 git 身份，
+  // 否则隔离节点 commit 会因 Author identity unknown 失败（exit 128），下游 GATE_SYNC_DIRTY
+  // 只能 fail closed。
+  const gitId = (ctx.git_identity && ctx.git_identity.name && ctx.git_identity.email) ? ctx.git_identity : FALLBACK_GIT_IDENTITY
   return {
     command: sandboxExec,
     args: ['-p', profile, nodeExecutable, entryPath, ...argv],
     cwd,
     env: {
-      PATH: '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',
+      PATH: SANDBOX_DSH_PATH,
       HOME: homePath,
       DSH_HOME: homePath,
       TMPDIR: scratchPath,
       LANG: 'C',
       LC_ALL: 'C',
+      GIT_AUTHOR_NAME: gitId.name,
+      GIT_AUTHOR_EMAIL: gitId.email,
+      GIT_COMMITTER_NAME: gitId.name,
+      GIT_COMMITTER_EMAIL: gitId.email,
     },
     profile,
   }
@@ -510,12 +612,44 @@ function toolchainExceptionRules(ctx, caps, normalizedReadRoots, normalizedWrite
   return { tempRead, deny }
 }
 
-// 受信宿主解析一个可执行文件的 Homebrew dyld 依赖闭包（otool -L 递归）。
+// 受信宿主解析一个可执行文件的 dyld 依赖闭包（otool -L/-l 递归）。
 // SBPL subpath 不跟随符号链接：opt/* 一律 realpath 到真实 Cellar 前缀；
 // openssl 等配置在 etc/ 下，按真实目录放行。绝不放行整个 prefix。
+// #400：@rpath/LC_RPATH 依赖（如 node 的 @rpath/libnode.dylib）不在 otool -L 的
+// 绝对路径里，必须按二进制自身 rpath 展开并放行其真实库目录；可执行文件本体若
+// 来自 symlink 或非 Homebrew 前缀（nvm），要 realpath 归一 + 放行自身安装前缀的 lib。
 export function resolveExecutableLibraryRoots(executable) {
   const roots = new Set()
   const seen = new Set()
+  let realExe = executable
+  try { realExe = realpathSync(executable) } catch { /* 保持原样 */ }
+  const exeDir = dirname(realExe)
+
+  const rpathsOf = (binary) => {
+    try {
+      const load = execFileSync('otool', ['-l', binary], { encoding: 'utf-8' })
+      const rpaths = []
+      for (const match of load.matchAll(/LC_RPATH[\s\S]*?path\s+(\S+?)\s+\(offset/g)) rpaths.push(match[1])
+      return rpaths
+    } catch { return [] }
+  }
+  const resolveRpathLib = (binary, token) => {
+    if (!token.startsWith('@rpath/')) return null
+    const rel = token.slice('@rpath/'.length)
+    const binDir = dirname(binary)
+    for (const rp of rpathsOf(binary)) {
+      let base = rp
+      if (base === '@loader_path') base = binDir
+      else if (base.startsWith('@loader_path/')) base = join(binDir, base.slice('@loader_path/'.length))
+      else if (base === '@executable_path') base = exeDir
+      else if (base.startsWith('@executable_path/')) base = join(exeDir, base.slice('@executable_path/'.length))
+      else if (!isAbsolute(base)) base = join(binDir, base)
+      const candidate = join(base, rel)
+      if (existsSync(candidate)) return candidate
+    }
+    return null
+  }
+
   const visit = (binary) => {
     if (seen.has(binary)) return
     seen.add(binary)
@@ -525,9 +659,13 @@ export function resolveExecutableLibraryRoots(executable) {
     } catch {
       return // 非 Mach-O 或 otool 不可用：按已收集闭包放行
     }
-    for (const match of listing.matchAll(/\s(\/[\s(]+)?/g)) void match
-    for (const match of listing.matchAll(/\s(\/[^\s(]+)/g)) {
-      const path = match[1]
+    for (const match of listing.matchAll(/\s(\/[^\s(]+|@rpath\/[^\s(]+)/g)) {
+      let path = match[1]
+      if (path.startsWith('@rpath/')) {
+        const resolvedRpath = resolveRpathLib(binary, path)
+        if (!resolvedRpath) continue
+        path = resolvedRpath
+      }
       if (!path.startsWith('/opt/homebrew')) continue
       let real = path
       try { real = realpathSync(path) } catch { /* 缺失候选按原样归并 */ }
@@ -537,13 +675,13 @@ export function resolveExecutableLibraryRoots(executable) {
       roots.add('/opt/homebrew/etc/openssl@3')
       roots.add('/opt/homebrew/etc/openssl')
       roots.add('/opt/homebrew/etc/gitconfig')
-      if (path.endsWith('.dylib')) visit(real)
+      if (real.endsWith('.dylib')) visit(real)
     }
   }
-  visit(executable)
-  // @rpath 依赖（如 node 的 libnode.dylib）不出现在 otool -L：解析目标前缀由
-  // dyld 按二进制自身 rpath 展开，必须把可执行文件自己的安装前缀一并放行。
-  const selfPrefix = /^\/opt\/homebrew\/(opt|Cellar)\/[^/]+/.exec(executable)
+  visit(realExe)
+  // @rpath 依赖（如 node 的 libnode.dylib）不出现在 otool -L 的绝对路径里：解析目标
+  // 前缀由 dyld 按二进制自身 rpath 展开，必须把可执行文件自己的安装前缀一并放行。
+  const selfPrefix = /^\/opt\/homebrew\/(opt|Cellar)\/[^/]+/.exec(realExe)
   if (selfPrefix) roots.add(selfPrefix[0])
   return [...roots].sort()
 }
@@ -704,6 +842,11 @@ export function prepareNodeContext(workspace, spec) {
   if (caps.test_overlay.write && testOverlayPath) writableRoots.push(realpathSafe(testOverlayPath))
   if (caps.source.write && sourcePath) writableRoots.push(realpathSafe(sourcePath))
   if (caps.candidate.write && sourcePath) writableRoots.push(realpathSafe(sourcePath))
+  // #400：git commit 需要写 worktree 的 gitdir/commondir（gitfile 指向候选区外）；
+  // 只放行 source 树会导致 commit 在 Seatbelt 内被拒，进而下游 GATE_SYNC_DIRTY fail closed。
+  if ((caps.source.write || caps.candidate.write) && sourcePath) {
+    writableRoots.push(...resolveGitMetaRoots(sourcePath))
+  }
   if (workspace.resources) {
     if (workspace.resources.cache_dir && (profile === 'test' || profile === 'dev')) writableRoots.push(realpathSafe(workspace.resources.cache_dir))
     if (workspace.resources.tmpdir && (profile === 'test' || profile === 'dev')) writableRoots.push(realpathSafe(workspace.resources.tmpdir))
@@ -732,6 +875,9 @@ export function prepareNodeContext(workspace, spec) {
   }
   const errors = validateDef('nodeExecutionContext', ctx)
   if (errors.length) throw new Error(`nodeExecutionContext 校验失败: ${errors.join('; ')}`)
+  // #400：git 身份在 schema 之外附加（schema additionalProperties=false）；宿主侧真实环境
+  // 解析，经 launch spec 注入，隔离节点 commit 不再因无身份被拒。
+  ctx.git_identity = resolveGitIdentity()
   return ctx
 }
 

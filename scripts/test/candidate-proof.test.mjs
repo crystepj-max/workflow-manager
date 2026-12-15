@@ -270,7 +270,10 @@ const CLAIM_OK = { route: 'APPROVE', verified_branch: 'dev2/t1', verified_head: 
 
 test('编译脚本：workspace capability 存在时缺 candidate_sha256 → 技术失败并说明候选闸门', async () => {
   const { script } = compileBlueprint(verifyBp())
-  assert.ok(script.includes('captureCandidate'), 'verifyBranch 节点运行上下文必须注入候选捕获指引')
+  // #400：隔离节点没有 vwf_workspace 工具，候选证明由宿主机械捕获注入；编译脚本不再要求
+  // 模型调用 captureCandidate，而是要求节点引用宿主注入的候选证明。
+  assert.ok(script.includes('宿主注入候选证明'), 'verifyBranch 节点运行上下文必须注入宿主候选捕获指引')
+  assert.ok(!script.includes('调用 vwf_workspace 工具（op=captureCandidate'), '不得再要求隔离节点调用不存在的 vwf_workspace 工具')
   const agent = makeAgentScript({ 审核: CLAIM_OK })
   const { result } = await runGeneratedScript(script, { args: { taskId: 't1', workspace_capability: 'cap-x' }, agent })
   assert.equal(result.status, 'TECHNICAL_FAILURE')

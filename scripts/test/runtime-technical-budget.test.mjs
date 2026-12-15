@@ -127,6 +127,33 @@ test('AC-01 旧模式：技术性失败沿 failure 边重入同样共享激活�
   assert.equal(result.history[0].verdict, 'AGENT_FAILED')
 })
 
+test('#400 validateNodeInstance 校验失败也进入格式修复重试，且反馈携带 schema', async () => {
+  // 原实现在 r.value 非 null 但 validateNodeInstance 失败时直接返回 INVALID_OUTPUT（不重试）。
+  // 用自定义 agent 绕过排练厅的 schema 预校验，模拟真实引擎里“非 null 但脚本侧校验失败”的路径。
+  let evaluateCalls = 0
+  const prompts = []
+  const agent = async (prompt, opts = {}) => {
+    const label = opts.label || ''
+    prompts.push(String(prompt))
+    if (label.startsWith('intake')) return { go: 'NEXT' }
+    if (label.startsWith('execute')) return { status: 'DONE' }
+    if (label.startsWith('evaluate')) {
+      evaluateCalls += 1
+      return evaluateCalls === 1 ? { verdict: 'BOGUS', completion_type: 'x' } : { verdict: 'PASS', completion_type: 'EVALUATION_PASSED' }
+    }
+    throw new Error('unexpected label ' + label)
+  }
+  const { result } = await runGeneratedScript(compile(evaluateBp), { args: {}, agent })
+  assert.equal(result.status, 'DONE', 'validateNodeInstance 失败应重试并在下一次收敛')
+  assert.equal(evaluateCalls, 2, '首败 + 一次格式修复重试')
+  // 格式修复反馈的唯一标记是「本节点 output.schema：」（全角冒号紧随）；运行时上下文
+  // 里只有「…符合本节点 output.schema 的结构化结果」（空格+的），据此定位 evaluate 的
+  // 重试反馈，而非首个含 output.schema 字样的 intake 提示。
+  const retryPrompt = prompts.find((p) => p.includes('本节点 output.schema：'))
+  assert.ok(retryPrompt, '格式修复重试反馈须携带 schema 与未通过校验信息')
+  assert.match(retryPrompt, /verdict/, '反馈包含节点 schema 字段名')
+})
+
 // ---------- AC-02：暂时错误退避（可控时钟）、不可重试 1 次即停、超时停新调用 ----------
 
 test('AC-02 暂时错误：按 backoff_ms [1000,2000] 退避（可注入时钟验证），第 3 次成功', async () => {
