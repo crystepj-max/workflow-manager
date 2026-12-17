@@ -81,8 +81,8 @@ async function completed({ events = false, status = 'DONE' } = {}) {
   return e
 }
 
-for (const events of [false, true]) test('WFM-81 enforced：' + (events ? '逐次 attempt' : '段末扫描') + '与正式记录落盘并重启保留', async () => {
-  const e = await completed({ events })
+test('WFM-81 enforced：逐次 attempt 与正式记录落盘并重启保留', async () => {
+  const e = await completed({ events: true })
   assert.deepEqual(e.recordErrors, [])
   const lr = JSON.parse(e.fs._files.get(logicalPath('iso-ok')))
   assert.equal(lr.isolation_guarantee, 'enforced')
@@ -96,7 +96,7 @@ for (const events of [false, true]) test('WFM-81 enforced：' + (events ? '逐�
   const node = records.records.find((r) => r.record_id === 'node:iso-ok:review')
   assert.equal(node.provenance.isolation_guarantee, 'enforced')
   assert.equal(node.provenance.isolation_probe.evidence.outsideBlocked, true)
-  if (events) assert.equal(records.records.find((r) => r.record_id.startsWith('attempt:')).body.value.independent_proof_eligible, true)
+  assert.equal(records.records.find((r) => r.record_id.startsWith('attempt:')).body.value.independent_proof_eligible, true)
   const run = JSON.parse(e.fs._files.get(DSH_HOME + '/visual-workflow/runs/engine-1.json'))
   assert.equal(run.isolation_guarantee, 'enforced')
   const restarted = env({ fs: e.fs, recordsDir: e.recordsDir })
@@ -106,7 +106,18 @@ for (const events of [false, true]) test('WFM-81 enforced：' + (events ? '逐�
   assert.equal((await restarted.call('vwf.state', { runId: 'engine-1' })).state.isolation_guarantee, 'enforced')
   const stored = await restarted.call('vwf.records.list', { logical_run_id: 'iso-ok' })
   assert.equal(stored.records.find((r) => r.record_id === 'node:iso-ok:review').provenance.independent_proof_eligible, true)
-  saveFixture(events ? 'enforced-attempt' : 'enforced-scan', { logical: reloaded, run, records: stored.records })
+  saveFixture('enforced-attempt', { logical: reloaded, run, records: stored.records })
+})
+
+test('WFM-81 enforced（T6 退役）：无逐次事件不伪造 attempt 或正式记录，隔离事实照常保留', async () => {
+  const e = await completed({ events: false })
+  assert.deepEqual(e.recordErrors, [])
+  const lr = JSON.parse(e.fs._files.get(logicalPath('iso-ok')))
+  assert.equal(lr.isolation_guarantee, 'enforced')
+  assert.deepEqual(lr.node_attempts, [], '不再从段末结果扫描生成 attempt')
+  assert.equal(lr.formal_records, null, '不写 formal_records 引用')
+  const records = await e.call('vwf.records.list', { logical_run_id: 'iso-ok' })
+  assert.equal(records.found, false, 'Store 无记录')
 })
 
 test('WFM-81 unavailable：保存拒绝启动事实，看板可见，零引擎段或节点执行', async () => {
@@ -176,12 +187,15 @@ for (const failure of ['unavailable', 'route', 'engine']) test('WFM-81 再次准
 })
 
 test('WFM-81 新执行段建立才提交准备事实，旧 attempt 原样保留', async () => {
-  const first = await completed({ status: 'AWAITING_HUMAN_REVIEW' })
+  const first = await completed({ status: 'AWAITING_HUMAN_REVIEW', events: true })
   const before = (await first.call('vwf.logicalRuns.get', { logical_run_id: 'iso-ok' })).record
   const e = env({ fs: first.fs, recordsDir: first.recordsDir, engineId: 'engine-2', marker: 'next', proofQueryFails: true })
   const pending = e.wf.execute({ templateId: bp.id, taskId: 'iso-ok', entry: 'review', results: {} })
   for (let i = 0; !e.starts.length && i < 100; i++) await drain()
   assert.equal(e.starts.length, 1)
+  e.events.get('workflow/log')({ id: 'engine-2' }, '[vwf-attempt]' + JSON.stringify({ a: 's', k: 1, n: 'review', t: 'call' }))
+  e.events.get('workflow/log')({ id: 'engine-2' }, '[vwf-attempt]' + JSON.stringify({ a: 'e', k: 1, n: 'review', t: 'call', s: 'completed', o: 'PASS', q: { verdict: 'PASS' } }))
+  await drain()
   e.finish({ status: 'DONE', results: { review: { verdict: 'PASS' } } })
   await pending
   await drain()

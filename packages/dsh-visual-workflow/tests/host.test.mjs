@@ -712,66 +712,21 @@ test('自定义角色（非内置）可解析且引用被统计', async () => {
   assert.ok(u.count >= 1, `引用仍被统计（实际 ${u.count}）`)
 })
 
-test('自定义角色在产品工作区经打包快照可见且可编辑（不回写 .generated）', async () => {
-  // Codex PR#124 第二轮 P1：自定义角色在产品工作区没有 dsh/roles/legacy-role.md 时，
-  // 必须仍以「自定义」身份从 bundleRoles 模板的角色包只读回退可见。编辑时种子到工作区
-  // dsh/roles/，绝不回写 .generated（生成产物不得承载用户状态）。
+test('T6：打包角色包回退已退役，.generated 旧打包角色不再出现在角色库', async () => {
   const fs = makeFs({
     [REPO + '/.generated/demo-tpl/roles/legacy-role.md']: '打包快照正文\n',
   })
   const sub = makeSubprocess({ fs })
   const { handlers } = loadHost({ fs, subprocess: sub, sandboxPolicy })
-  // 1) 产品工作区（无 dsh/roles/legacy-role.md）→ 仍出现在自定义分组
   const r = await call(handlers, 'vwf.roles')
-  const dp = r.roles.find(x => x.id === 'legacy-role')
-  assert.ok(dp, '打包回退：迁移角色仍可见')
-  assert.equal(dp.builtin, false, '身份为自定义')
-  // 2) 详情可取
-  const d = await call(handlers, 'vwf.roles.get', { id: 'legacy-role' })
-  assert.equal(d.ok, true)
-  assert.equal(d.role.builtin, false)
-  assert.equal(d.role.content, '打包快照正文\n', '详情回退到打包快照内容')
-  // 3) 编辑 → 种子到工作区 dsh/roles/，.generated 不被改写
-  const upd = await call(handlers, 'vwf.roles.update', { id: 'legacy-role', name: 'legacy-role', content: '编辑后的新内容\n' })
-  assert.equal(upd.ok, true, JSON.stringify(upd.errors || ''))
-  assert.ok(fs._files.has(REPO + '/dsh/roles/legacy-role.md'), '种子到工作区 dsh/roles/')
-  assert.equal(fs._files.get(REPO + '/dsh/roles/legacy-role.md'), '编辑后的新内容\n', '工作区文件为编辑后内容')
-  assert.equal(fs._files.get(REPO + '/.generated/demo-tpl/roles/legacy-role.md'), '打包快照正文\n', '.generated 打包快照未被改写')
-})
-
-test('打包回退角色同名 create 被拒绝（Codex PR#124 第三轮 P2，评论 3889725486）', async () => {
-  // 迁移角色经打包快照只读回退可见时，roleNameTaken 必须把它计入唯一性校验，
-  // 避免 vwf.roles.create({name:'legacy-role'}) 静默成功创建同名工作区文件。
-  const fs = makeFs({
-    [REPO + '/.generated/demo-tpl/roles/legacy-role.md']: '打包快照正文\n',
-  })
-  const sub = makeSubprocess({ fs })
-  const { handlers } = loadHost({ fs, subprocess: sub, sandboxPolicy })
-  // 角色库列出 legacy-role（打包回退可见）
-  const r = await call(handlers, 'vwf.roles')
-  assert.ok(r.roles.find(x => x.id === 'legacy-role'), '打包回退角色可见')
-  // create 同名 → 必须拒绝
-  const dup = await call(handlers, 'vwf.roles.create', { name: 'legacy-role', content: '尝试覆盖\n' })
-  assert.equal(dup.ok, false)
-  assert.match(dup.errors[0].message, /同名角色/)
-  // 工作区未被静默写入
-  assert.ok(!fs._files.has(REPO + '/dsh/roles/legacy-role.md'), '工作区未被静默写入')
-})
-
-test('打包回退角色删除语义：给出明确提示且不被误删（Codex 第四轮 P2）', async () => {
-  // 回归：此前 vwf.roles.remove 在统计引用前就返回「自定义角色不存在」，界面上
-  // 可点删除却必然失败。打包回退角色的定义来自内置模板角色包（生成产物），
-  // 只能读取不能删除，应给出可行动的明确提示。
-  const fs = makeFs({
-    [REPO + '/.generated/demo-tpl/roles/legacy-role.md']: '打包快照正文\n',
-  })
-  const sub = makeSubprocess({ fs })
-  const { handlers } = loadHost({ fs, subprocess: sub, sandboxPolicy })
-  const rm = await call(handlers, 'vwf.roles.remove', { id: 'legacy-role' })
-  assert.equal(rm.ok, false, '打包回退角色不可删除')
-  assert.match(rm.errors[0].message, /角色包|生成产物/, '提示说明定义来源')
-  assert.ok(!/不存在/.test(rm.errors[0].message), '不再误报「自定义角色不存在」')
-  assert.equal(fs._files.get(REPO + '/.generated/demo-tpl/roles/legacy-role.md'), '打包快照正文\n', '打包快照未被改动')
+  assert.ok(!r.roles.some((x) => x.id === 'legacy-role'), '不再从打包快照读取角色')
+  const g = await call(handlers, 'vwf.roles.get', { id: 'legacy-role' })
+  assert.equal(g.ok, false, '详情不再回退打包快照')
+  // 无同名冲突后，允许用户在工作区自行创建同名自定义角色
+  const created = await call(handlers, 'vwf.roles.create', { name: 'legacy-role', content: '工作区自建正文\n' })
+  assert.equal(created.ok, true, JSON.stringify(created.errors || ''))
+  assert.ok(fs._files.has(REPO + '/dsh/roles/legacy-role.md'), '写入工作区 dsh/roles/')
+  assert.equal(fs._files.get(REPO + '/.generated/demo-tpl/roles/legacy-role.md'), '打包快照正文\n', '.generated 不被改写')
 })
 
 // ═══════════════════════════════════════════════════════════════════════════

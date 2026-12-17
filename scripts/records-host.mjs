@@ -416,6 +416,14 @@ export function recordsAttempt(input) {
               verified_head: ev.w.h === undefined ? null : ev.w.h,
               workspace: workspace || null,
               ...(input.isolation ? isolationFieldsOf(input.isolation) : {}),
+              ...(input.proof_meta && typeof input.proof_meta === 'object' ? {
+                candidate_ref: input.proof_meta.candidate_ref === undefined ? null : input.proof_meta.candidate_ref,
+                candidate_match: input.proof_meta.candidate_match === true,
+                ...(input.proof_meta.candidate_error ? { candidate_error: String(input.proof_meta.candidate_error) } : {}),
+                isolation_guarantee: input.proof_meta.isolation_guarantee || 'unknown',
+                independent_proof_eligible: input.proof_meta.independent_proof_eligible === true,
+                independent_proof_block_reason: input.proof_meta.independent_proof_block_reason || null,
+              } : {}),
             },
           },
           dependencies: pd.dependencies,
@@ -598,17 +606,37 @@ export function recordsAssertIntegration(input) {
 // 记 legacy_unverified（兼容冻结快照，不伪造绑定、不改写为已验证）；宿主捕获失败的
 // Proof（带 candidate_error / candidate_match=false）按 mismatch 拒绝，不得当 legacy 放行。
 export function recordsAssertCandidates(input) {
-  const { records_dir, logical_run_id, candidate, capture_error } = input || {}
+  const { records_dir, logical_run_id, candidate, capture_error, required_nodes } = input || {}
+  const requiredProofIds = (Array.isArray(required_nodes) ? required_nodes : [])
+    .filter((n) => typeof n === 'string' && n.length > 0)
+    .map((n) => 'proof:' + logical_run_id + ':' + n)
+  const missingResult = (ids, checks) => ({
+    ok: true,
+    pass: false,
+    code: 'GATE_PROOFS_MISSING',
+    message: '缺少必需 Proof，拒绝放行：' + ids.join(', '),
+    missing_proofs: ids,
+    checks: checks || ids.map((id) => ({ record_id: id, state: 'missing', mismatches: [] })),
+  })
   if (!candidate) {
     return { ok: false, pass: false, code: 'GATE_CANDIDATE_FAILED', message: String(capture_error || '缺少当前实况候选（candidate）'), checks: [] }
   }
-  if (!existsSync(fileOf(records_dir, logical_run_id))) return { ok: true, pass: true, checks: [] }
+  if (!existsSync(fileOf(records_dir, logical_run_id))) {
+    if (requiredProofIds.length) return missingResult(requiredProofIds)
+    return { ok: true, pass: true, checks: [] }
+  }
   const { store } = loadStore(records_dir, logical_run_id)
   const latest = new Map()
   for (const rec of allRecords(store)) {
     if (rec && rec.kind === KIND.PROOF_DECISION) latest.set(rec.record_id, rec)
   }
   const checks = []
+  const missing = []
+  for (const rid of requiredProofIds) {
+    if (latest.has(rid)) continue
+    missing.push(rid)
+    checks.push({ record_id: rid, state: 'missing', mismatches: [] })
+  }
   for (const rec of latest.values()) {
     const body = rec.body && rec.body.value
     if (!body || !body.candidate_ref) {
@@ -627,11 +655,15 @@ export function recordsAssertCandidates(input) {
     })
   }
   const bad = checks.filter((c) => c.state === 'mismatch')
+  const pass = bad.length === 0 && missing.length === 0
   return {
     ok: true,
-    pass: bad.length === 0,
-    code: 'GATE_CANDIDATE_MISMATCH',
-    message: 'Proof 候选≠实况，拒绝放行；不匹配 Proof：' + bad.map((c) => c.record_id).join(', '),
+    pass,
+    code: missing.length ? 'GATE_PROOFS_MISSING' : 'GATE_CANDIDATE_MISMATCH',
+    message: missing.length
+      ? '缺少必需 Proof，拒绝放行：' + missing.join(', ') + (bad.length ? '；另有不匹配 Proof：' + bad.map((c) => c.record_id).join(', ') : '')
+      : 'Proof 候选≠实况，拒绝放行；不匹配 Proof：' + bad.map((c) => c.record_id).join(', '),
+    missing_proofs: missing,
     checks,
   }
 }
