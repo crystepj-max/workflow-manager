@@ -159,7 +159,15 @@ function makeRuntime(opts) {
     inject: (name, fn) => { const r = fn(); if (r && r.__register) return },
     register: (o, Component) => { slotsFake.component = Component; return { __register: true } },
   }
-  const ctxFake = { get: (n) => (n === 'slots' ? slotsFake : undefined), timeout: (fn, delay) => options.kernelValidate && delay === 350 ? (fn(), () => {}) : makeTimeout(fn, delay), interval: () => () => {} }
+  state.timeouts = []
+  const ctxFake = { get: (n) => (n === 'slots' ? slotsFake : undefined), timeout: (fn, delay) => {
+    if (options.captureTimeouts) {
+      const item = { fn, delay }
+      state.timeouts.push(item)
+      return () => { const i = state.timeouts.indexOf(item); if (i >= 0) state.timeouts.splice(i, 1) }
+    }
+    return options.kernelValidate && delay === 350 ? (fn(), () => {}) : makeTimeout(fn, delay)
+  }, interval: () => () => {} }
   const closure = new Function(
     'React', 'console', 'styles', 'host', 'harness', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval',
     'fetch', 'require', 'process', 'Buffer', typeof options.patchSrc === 'function' ? options.patchSrc(src) : src,
@@ -2370,6 +2378,51 @@ test('T2c 回归：画布 ↔ JSON 页签切换后相同 DSL 不产生重复撤�
     assert.equal(undoBtn().disabled, false, '新增节点后可撤销')
     await act(async () => { undoBtn().click(); await flush(); await flush() })
     assert.equal(undoBtn().disabled, true, '撤销新增后没有重复的空撤销记录（相同 DSL 已去重）')
+  } finally {
+    await act(async () => { root.unmount() })
+    container.remove()
+  }
+})
+
+
+test('T2c 回归：合法的手动 JSON 草稿不被自动草稿去重，撤销保留用户原文', async () => {
+  const { container, root, state } = await mountPage({ captureTimeouts: true })
+  const runHistoryDebounce = async () => {
+    const due = state.timeouts.filter((x) => x.delay === 400)
+    state.timeouts = state.timeouts.filter((x) => x.delay !== 400)
+    await act(async () => {
+      for (const item of due) item.fn()
+      await flush(); await flush()
+    })
+  }
+  const setJsonValue = async (value) => {
+    const area = container.querySelector('textarea.vwf-json-edit')
+    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value').set
+    await act(async () => {
+      setter.call(area, value)
+      area.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+      await flush(); await flush()
+    })
+  }
+  try {
+    const editor = await openEditor(container)
+    const btnByText = (text) => Array.from(editor.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === text)
+    await act(async () => { btnByText('JSON').click(); await flush(); await flush() })
+    const autoText = container.querySelector('textarea.vwf-json-edit').value
+    const fourSpace = JSON.stringify(JSON.parse(autoText), null, 4)
+    assert.ok(fourSpace.includes('\n    "id"'), '构造四空格手动缩进草稿')
+    await setJsonValue(fourSpace)
+    await runHistoryDebounce()
+    const renamedFour = JSON.stringify({ ...JSON.parse(fourSpace), name: '手动改名' }, null, 4)
+    await setJsonValue(renamedFour)
+    await runHistoryDebounce()
+    const undoBtn = editor.querySelectorAll('.vwf-history-btn')[0]
+    assert.equal(undoBtn.disabled, false, '手动改名后可撤销')
+    await act(async () => { undoBtn.click(); await flush(); await flush() })
+    const afterUndo = container.querySelector('textarea.vwf-json-edit').value
+    assert.equal(afterUndo, fourSpace, '撤销仅还原名称修改，保留用户四空格 JSON 原文')
+    assert.equal(JSON.parse(afterUndo).name, '测试流', '图模型回到改名之前的名称')
+    assert.notEqual(afterUndo, autoText, '不会退回自动生成的两空格草稿')
   } finally {
     await act(async () => { root.unmount() })
     container.remove()

@@ -2834,6 +2834,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       // T2c：JSON 草稿惰性物化——画布页签隐藏时保持 null，不执行整图 JSON.stringify(wf, null, 2)；
 // 切入 JSON 页签或保存/撤销需要时才生成草稿文本（非法 JSON 现场在已物化时继续保留）。
       const [jsonDraft, setJsonDraft] = React.useState(null)
+      // T2c：区分自动生成的格式化草稿与用户手动输入的 JSON 原文；手动原文不参与紧凑语义去重
+      const [jsonAuto, setJsonAuto] = React.useState(false)
       const [jsonError, setJsonError] = React.useState(null)
       const [pendingValidation, setPendingValidation] = React.useState(null)
       const [dialogOpen, setDialogOpen] = React.useState(false)
@@ -2866,15 +2868,16 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const historyRef = React.useRef({ past: [], future: [] })
       const historyTimerRef = React.useRef(null)
       const pendingHistoryRef = React.useRef(null)
-      // 历史上限：长编辑会话防止无限增长。快照持有 DSL 引用或用户 JSON 原文（含非法现场），
-      // 去重比较时再按需生成紧凑字符串，避免每键双份深拷贝与提前整图格式化。
+      // 历史上限：长编辑会话防止无限增长。快照持有 DSL 引用或 JSON 原文（含非法现场），
+      // 自动生成的格式化草稿与 DSL 紧凑表示去重，用户手写 JSON 保留原文参与比较。
       const HISTORY_MAX = 50
       const HISTORY_DEBOUNCE_MS = 400
       const edgeSigOf = (edge) => edge ? JSON.stringify({ from: edge.from || '', to: edge.to || '', on: edge.on || '', when: edge.when || '' }) : null
       // T2c：惰性捕获——隐藏 JSON 页签时只保存 DSL 快照引用，不在每次编辑时做整图序列化；
       // 只有真实进入历史栈（debounce 落定 / 结构变更立即入栈 / undo-redo）时才按需序列化。
-      const captureBefore = (beforeDsl, beforeJson, beforeJsonError) => ({
+      const captureBefore = (beforeDsl, beforeJson, beforeJsonError, beforeJsonAuto) => ({
         json: beforeJson != null ? beforeJson : null,
+        jsonAuto: beforeJson != null && beforeJsonAuto === true,
         dsl: beforeJson != null ? null : beforeDsl,
         jsonError: beforeJsonError || null,
         selNode: selectedNodeId,
@@ -2883,11 +2886,15 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const entryJson = (entry) => {
         if (entry._json == null) {
           if (entry.json != null) {
-            // T2c：自动生成的格式化草稿与 DSL 紧凑快照按同一语义去重；非法/非图 JSON 保留原文参与比较
-            try {
-              const parsed = JSON.parse(entry.json)
-              entry._json = (parsed && Array.isArray(parsed.nodes)) ? JSON.stringify(parsed) : entry.json
-            } catch (e) { entry._json = entry.json }
+            // T2c：仅自动生成的格式化草稿与 DSL 紧凑快照按同一语义去重；用户输入原文原样参与比较
+            if (entry.jsonAuto === true) {
+              try {
+                const parsed = JSON.parse(entry.json)
+                entry._json = (parsed && Array.isArray(parsed.nodes)) ? JSON.stringify(parsed) : entry.json
+              } catch (e) { entry._json = entry.json }
+            } else {
+              entry._json = entry.json
+            }
           } else {
             entry._json = JSON.stringify(entry.dsl)
           }
@@ -2935,6 +2942,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         const text = entry.json != null ? entry.json : null
         // 草稿快照（含非法 JSON 现场）原样恢复；隐藏页签下的 DSL 快照不物化，切回 JSON 时按当前模型生成
         setJsonDraft(text !== null ? text : (tab === 'json' ? JSON.stringify(entry.dsl, null, 2) : null))
+        setJsonAuto(text !== null ? entry.jsonAuto === true : tab === 'json')
         setJsonError(entry.jsonError || null)
         setFieldErrors({})
         setInvalidNodeIds(new Set())
@@ -2972,7 +2980,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         const h = historyRef.current
         if (!h.past.length) return
         const previous = h.past.pop()
-        h.future.unshift(captureBefore(wf, jsonDraft, jsonError))
+        h.future.unshift(captureBefore(wf, jsonDraft, jsonError, jsonAuto))
         applySnapshot(previous)
         setHistoryVersion(v => v + 1)
       }
@@ -2981,7 +2989,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         const h = historyRef.current
         if (!h.future.length) return
         const next = h.future.shift()
-        h.past.push(captureBefore(wf, jsonDraft, jsonError))
+        h.past.push(captureBefore(wf, jsonDraft, jsonError, jsonAuto))
         applySnapshot(next)
         setHistoryVersion(v => v + 1)
       }
@@ -3036,7 +3044,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       // history: 'now' = 结构变更立即入栈；默认 debounce = 打字合并为一条
       const syncWorkflow = (next, opts) => {
         const mode = (opts && opts.history) || 'debounce'
-        queueHistory(captureBefore(wf, jsonDraft, jsonError), mode)
+        queueHistory(captureBefore(wf, jsonDraft, jsonError, jsonAuto), mode)
         const normalized = normalizeEntry(next)
         setFieldErrors({})
         setInvalidNodeIds(new Set())
@@ -3047,6 +3055,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         // T2c：模型已变化 → 隐藏时作废已物化的 JSON 草稿，切到 JSON 页签时再生成；
         // JSON 页签正打开时同步生成最新草稿，避免顶部名称/ID 或检查器编辑后草稿失效导致保存报错。
         setJsonDraft(tab === 'json' ? JSON.stringify(normalized, null, 2) : null)
+        setJsonAuto(tab === 'json')
         scheduleValidate(normalized)
       }
       React.useEffect(() => () => {
@@ -3179,7 +3188,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         }
         setFieldErrors({})
         setInvalidNodeIds(new Set())
-        if (r.dsl) { setWf(r.dsl); setJsonDraft(tab === 'json' ? JSON.stringify(r.dsl, null, 2) : null) }
+        if (r.dsl) { setWf(r.dsl); setJsonDraft(tab === 'json' ? JSON.stringify(r.dsl, null, 2) : null); setJsonAuto(tab === 'json') }
         props.onSaved(r.id)
       }
 
@@ -3197,6 +3206,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         if (pendingValidation.sanitized) {
           setWf(pendingValidation.sanitized)
           setJsonDraft(tab === 'json' ? JSON.stringify(pendingValidation.sanitized, null, 2) : null)
+          setJsonAuto(tab === 'json')
         }
         const first = (pendingValidation.errors || []).find(e2 => e2.nodeId || (e2.nodeIds && e2.nodeIds.length) || e2.edgeIndex !== undefined)
         if (first) {
@@ -3212,8 +3222,9 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       }
 
       const onJsonChange = (value) => {
-        queueHistory(captureBefore(wf, jsonDraft, jsonError), 'debounce')
+        queueHistory(captureBefore(wf, jsonDraft, jsonError, jsonAuto), 'debounce')
         setJsonDraft(value)
+        setJsonAuto(false)
         setJsonError(null)
         try {
           const parsed = JSON.parse(value)
@@ -3229,6 +3240,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           if (readOnlyStructure) return
           if (jsonDraft === null) {
             setJsonDraft(JSON.stringify(wf, null, 2))
+            setJsonAuto(true)
             setJsonError(null)
           }
         }
