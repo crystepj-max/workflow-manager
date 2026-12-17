@@ -1758,10 +1758,15 @@ return {
           Object.assign(row, lj)
           // #75 S-4：只读看板投影（lifecycle 已在 join；此处补预算/快照/最近结果/最近事件）
           row.dashboard = dashOf(lj.logical_run_id)
+          // T2d：行级逻辑摘要（看板列表不再逐行调 vwf.logicalRuns.get 预取）
+          const lrec = logicalRuns.get(lj.logical_run_id)
+          if (lrec && projKernel && typeof projKernel.logicalSummaryOf === 'function') row.logical_summary = projKernel.logicalSummaryOf(lrec)
         }
         return row
       })
-      out.push(...(await uiResume()).unstartedRuns(logicalRuns.values()))
+      // T2d：投影内核可选；摘要函数仅在成功加载时下传，缺失时未起段行仍列出（无 logical_summary）
+      const summaryOf = projKernel && typeof projKernel.logicalSummaryOf === 'function' ? projKernel.logicalSummaryOf : null
+      out.push(...(await uiResume()).unstartedRuns(logicalRuns.values(), summaryOf))
       if (projKernel) out.push(...projKernel.unstartedIsolationRuns(logicalRuns.values()))
       out.sort((a, b) => ((b.startedAt || 0) - (a.startedAt || 0)) || byId(b.id, a.id))
       return { runs: out }

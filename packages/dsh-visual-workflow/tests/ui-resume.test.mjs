@@ -15,6 +15,7 @@ const recordsHostSrc = readFileSync(join(here, '..', '..', '..', 'scripts', 'rec
 const RECORDS_COMMANDS = { commit: recordsCommit, list: recordsList, get: recordsGet, attempt: recordsAttempt }
 
 const require = createRequire(new URL('../package.json', import.meta.url))
+const { logicalSummaryOf } = require('../../scripts/dashboard-projection.cjs')
 const { AgentRegistry } = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-agent')))
 const { Context } = await import(pathToFileURL(require.resolve('@deepseek-ai/cordis')))
 const BLUEPRINT = {
@@ -525,8 +526,9 @@ test('不可恢复与缺入口 BLOCKED（NEEDS_REDEFINE / EVALUATION_BASELINE_RE
     resumable: true, requires_model_override: false, allow_model_override: true,
     entry_node: 'preflight', reason_code: 'PREFLIGHT_BLOCKED', blocked_reason: null,
   })
-  const unstarted = unstartedRuns([mkRec('PREFLIGHT_BLOCKED'), mkRec('PREFLIGHT_GATE_FAILED'), mkRec('NEEDS_REDEFINE')])
+  const unstarted = unstartedRuns([mkRec('PREFLIGHT_BLOCKED'), mkRec('PREFLIGHT_GATE_FAILED'), mkRec('NEEDS_REDEFINE')], logicalSummaryOf)
   assert.equal(unstarted.length, 2, '仅启动前可查受阻（含 PREFLIGHT_*）进入 unstartedRuns')
+  assert.ok(unstarted.every((r) => r.logical_summary && r.logical_summary.lifecycle_state === 'BLOCKED'), 'T2d：未开段行同样携带 logical_summary')
   // 宿主端对 NEEDS_REDEFINE 的 recovery 投影与拒绝
   const h = await env(t)
   await h.start({ status: 'BLOCKED', node: 'review', termination: { business_outcome: 'REDEF', lifecycle: 'BLOCKED', reason_code: 'NEEDS_REDEFINE', resume_node: 'review', resumable: false } })

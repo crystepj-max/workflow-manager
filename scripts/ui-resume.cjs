@@ -262,12 +262,19 @@ function config(args, parent, roleDir) {
 }
 
 // 与 WFM-81 的 isolation=unavailable 行互斥；展示未开段但可查/可恢复的启动前受阻运行（模型探针 / 机械资格门禁）。
-function unstartedRuns(records) {
-  return Array.from(records).filter(r => !r.segments.length && r.lifecycle.state === 'BLOCKED' && r.lifecycle.reason && UNSTARTED_BLOCKED_CODES.has(r.lifecycle.reason.code) && r.isolation_guarantee !== 'unavailable').map(r => ({
-    id: 'logical:' + r.logical_run_id, logical_run_id: r.logical_run_id, taskId: r.task_id,
-    workflowId: r.template_id, name: r.title, status: 'BLOCKED', logical_state: 'BLOCKED',
-    reason: r.lifecycle.reason.code, startedAt: r.created_at, segment: null, segment_count: 0, execution_not_started: true,
-  }))
+// T2d：逻辑摘要投影由宿主按需传入；投影内核缺失/加载失败时仍返回未起段行，只是不携带摘要字段，
+// 不在模块顶层强依赖 dashboard-projection.cjs（避免可选投影损坏拖垮 runs.list/history）。
+function unstartedRuns(records, summaryOf) {
+  const summaryFn = typeof summaryOf === 'function' ? summaryOf : null
+  return Array.from(records).filter(r => !r.segments.length && r.lifecycle.state === 'BLOCKED' && r.lifecycle.reason && UNSTARTED_BLOCKED_CODES.has(r.lifecycle.reason.code) && r.isolation_guarantee !== 'unavailable').map(r => {
+    const row = {
+      id: 'logical:' + r.logical_run_id, logical_run_id: r.logical_run_id, taskId: r.task_id,
+      workflowId: r.template_id, name: r.title, status: 'BLOCKED', logical_state: 'BLOCKED',
+      reason: r.lifecycle.reason.code, startedAt: r.created_at, segment: null, segment_count: 0, execution_not_started: true,
+    }
+    if (summaryFn) row.logical_summary = summaryFn(r)
+    return row
+  })
 }
 
 const cloneJson = v => JSON.parse(JSON.stringify(v))

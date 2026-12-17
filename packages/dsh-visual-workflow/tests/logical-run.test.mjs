@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 
-import { loadHost } from './helpers/load-host.mjs'
+import { loadHost, DIST_KERNEL_SEED } from './helpers/load-host.mjs'
 import { REPO, DSH_HOME, makeFs, makeIsolatedSubprocess, sandboxPolicy, USER_DIR, SKILL_ROOT } from './helpers/fake-services.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -638,6 +638,14 @@ test('#79 重启回载：逻辑运行摘要全量回载，list join 与续跑索
   assert.equal(row2.dashboard.last_outcome.outcome, 'PASS')
   assert.ok(row1.dashboard, '非活跃段行同样携带同一逻辑运行的投影')
   assert.equal(row1.dashboard.lifecycle, 'COMPLETED')
+  // T2d：runs.list 行携带行级 logical_summary（客户端看板不再逐行调 vwf.logicalRuns.get）
+  assert.ok(row2.logical_summary, '行携带 logical_summary')
+  assert.equal(typeof row2.logical_summary.title, 'string')
+  assert.equal(row2.logical_summary.lifecycle_state, 'COMPLETED')
+  assert.ok(row2.logical_summary.outcomes.includes('PASS'), 'outcomes 透出业务结果：' + JSON.stringify(row2.logical_summary.outcomes))
+  assert.ok(row2.logical_summary.rework && typeof row2.logical_summary.rework.max_attempts === 'number', 'rework 摘要存在')
+  assert.deepEqual(row1.logical_summary, row2.logical_summary, '同一逻辑运行的多段行摘要一致')
+  assert.ok(JSON.stringify(row2.logical_summary).length < 400, '单行摘要保持轻量')
   // 损坏摘要容错：跳过并留痕，不阻断其余回载
   envB.fs._files.set(LOGICAL_DIR + '/' + encodeURIComponent('broken') + '.json', '{oops')
   const envC = env({ seed: Object.fromEntries(envB.fs._files), extra: { workflowEngine: makeEngine('c-'), agents: { requireInitiator: () => ({}), currentInitiator: () => null } } })
@@ -966,4 +974,18 @@ test('FIX-226：旧形态编译输出无角色元信息时快照记为无条目�
   const rec = readLogical(fs, 'issue-roles-old')
   assert.deepEqual(rec.snapshots[0].roles.entries, [], '无角色元信息时条目为空，不编造摘要')
   assert.ok(!rec.control_events.some((e) => e.type === 'role_inline_degraded'), '无元信息不等于降级，不误报控制事件')
+})
+
+test('T2d 降级：dist/dashboard-projection.cjs 缺失时 runs.list / history 仍返回现有运行行', async () => {
+  const e = env({})
+  // 事件流已存在一个引擎运行（内存记录），但尚未加载续跑/投影内核
+  e.events.get('workflow/start')({ id: 'run-existing', meta: { name: '既有运行', description: '' } })
+  await drain()
+  e.fs._files.delete(REPO + '/packages/dsh-visual-workflow/dist/dashboard-projection.cjs')
+  const list = await call(e.handlers, 'vwf.runs.list', {})
+  const row = list.runs.find((r) => r.id === 'run-existing')
+  assert.ok(row, '投影内核缺失不影响 runs.list 返回现有运行：' + JSON.stringify(list))
+  assert.equal(row.name, '既有运行')
+  const hist = await call(e.handlers, 'vwf.runs.history', {})
+  assert.ok(hist.runs.some((r) => r.id === 'run-existing'), '投影内核缺失不影响 runs.history')
 })
