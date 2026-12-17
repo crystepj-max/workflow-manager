@@ -654,7 +654,11 @@ function makeRuntime() {
   const ctxFake = {
     get: (name) => (name === 'slots' ? slotsFake : undefined),
     timeout: (fn, delay) => makeTimeout(fn, delay),
-    interval: (fn, delay) => { runState.intervals.push({ fn, delay }); return () => {} },
+    interval: (fn, delay) => {
+      const entry = { fn, delay }
+      runState.intervals.push(entry)
+      return () => { const i = runState.intervals.indexOf(entry); if (i >= 0) runState.intervals.splice(i, 1) }
+    },
   }
   const harnessTrap = {}
   const closure = new Function('React', 'console', 'styles', 'host', 'harness', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval', 'fetch', 'require', 'process', 'Buffer', src)
@@ -666,7 +670,11 @@ const { plugin, slotsFake, state, styleText } = makeRuntime()
 plugin.apply({
   get: (n) => (n === 'slots' ? slotsFake : undefined),
   timeout: (fn, delay) => makeTimeout(fn, delay),
-  interval: (fn, delay) => { runState.intervals.push({ fn, delay }); return () => {} },
+  interval: (fn, delay) => {
+    const entry = { fn, delay }
+    runState.intervals.push(entry)
+    return () => { const i = runState.intervals.indexOf(entry); if (i >= 0) runState.intervals.splice(i, 1) }
+  },
 })
 
 // slots.inject 的回调里调用了 slots.register —— 用上面的 apply 前需要让 register 返回并设置 component
@@ -4402,25 +4410,31 @@ test('WFM-616 完整经过扇出子任务按批次分组归位（跨段与同段
   }
 })
 
-test('T2d 看板列表：行级 logical_summary 直接展示分组/标题，自动轮询与刷新均不触发 logicalRuns.get 预取', async () => {
-  // 从首次打开看板前开始计数，覆盖初始加载 + 自动轮询 + 手动刷新全链路
+test('T2d 看板列表：行级 logical_summary 直接展示分组/标题，首次挂载/自动轮询/刷新均不触发 logicalRuns.get 预取', async () => {
+  // 显式离开运行页签卸载 Dashboard，再从首次挂载前开始计数，覆盖初始加载 + 自动轮询 + 手动刷新全链路
+  await clickEl(container.querySelector('[data-vwf-nav="templates"]'), 6)
+  assert.equal(container.querySelector('[data-vwf-nav="dashboard"]').getAttribute('aria-selected'), 'false', '已离开运行页签，Dashboard 已卸载')
   runState.logicalRunsCalls.length = 0
   runState.runsListCalls = 0
+  const timersBeforeMount = new Set(runState.intervals)
   await openRunsTab()
+  assert.ok(runState.runsListCalls >= 1, '首次打开看板立即读取 vwf.runs.list：' + runState.runsListCalls)
+  assert.equal(runState.logicalRunsCalls.length, 0, '首次打开看板不逐行调用 logicalRuns.get：' + JSON.stringify(runState.logicalRunsCalls))
   // 列表行数据全部来自 runs.list 行上的 logical_summary
   assert.ok(container.textContent.includes('工作空间A'), '按摘要中的 workspace 分组：' + container.textContent.slice(0, 300))
   assert.ok(container.textContent.includes('工作流界面改版'), '标题来自摘要')
-  const timers = runState.intervals.filter((t) => t.delay === 3000)
-  assert.ok(timers.length >= 1, 'Dashboard 注册了自动轮询定时器：' + JSON.stringify(runState.intervals.map((t) => t.delay)))
-  const listBeforeAuto = runState.runsListCalls
+  // 只触发本次 Dashboard 挂载注册的自动轮询回调（旧挂载回调已由注销夹具移除）
+  const timers = runState.intervals.filter((t) => !timersBeforeMount.has(t) && t.delay === 3000)
+  assert.equal(timers.length, 1, '本次 Dashboard 挂载注册且仅注册一个自动轮询定时器：' + timers.length)
   for (let i = 0; i < 2; i++) {
+    const listBeforeRound = runState.runsListCalls
     await act(async () => {
-      for (const t of timers) t.fn()
+      timers[0].fn()
       await flush(); await flush(); await flush()
     })
+    assert.ok(runState.runsListCalls >= listBeforeRound + 1, '自动轮询第 ' + (i + 1) + ' 轮确实重新拉取 runs.list')
+    assert.equal(runState.logicalRunsCalls.length, 0, '自动轮询第 ' + (i + 1) + ' 轮不调用 logicalRuns.get：' + JSON.stringify(runState.logicalRunsCalls))
   }
-  assert.ok(runState.runsListCalls >= listBeforeAuto + 2, '自动轮询回调每轮确实重新拉取 runs.list：' + (runState.runsListCalls - listBeforeAuto))
-  assert.equal(runState.logicalRunsCalls.length, 0, '自动轮询不逐行调用 logicalRuns.get：' + JSON.stringify(runState.logicalRunsCalls))
   const listBefore = runState.runsListCalls
   const refreshBtns = () => Array.from(container.querySelectorAll('button')).filter((b) => (b.textContent || '').trim() === '刷新列表' && !b.closest('dialog'))
   await clickEl(refreshBtns()[0], 8)
