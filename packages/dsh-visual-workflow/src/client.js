@@ -4053,18 +4053,25 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       // 宿主未下发 records_version 时退回逐 tick 读取（与旧行为一致）。
       const recordsGateRef = React.useRef({ lrId: null, version: null, wsTick: null, failed: false, legacyTick: null })
       const recordsReqSeqRef = React.useRef(0)
+      const recordsInflightRef = React.useRef(null)
       const lrIdRef = React.useRef(lrId)
       lrIdRef.current = lrId
-      const fetchRecords = React.useCallback(() => {
+      const fetchRecords = React.useCallback((legacy) => {
         if (!lrId) return
         const seq = ++recordsReqSeqRef.current
         const id = lrId
+        recordsInflightRef.current = { id: id, seq: seq, legacy: legacy === true }
+        const settle = () => {
+          if (recordsInflightRef.current && recordsInflightRef.current.seq === seq) recordsInflightRef.current = null
+        }
         host.call('vwf.records.list', { logical_run_id: id }).then((r) => {
+          settle()
           // T2a：并发请求（版本 A→B）逆序返回时，只允许最新请求更新记录与失败状态
           if (seq !== recordsReqSeqRef.current || lrIdRef.current !== id) return
           if (r && r.ok) { recordsGateRef.current.failed = false; setRecs(r); setRecErr('') }
           else { recordsGateRef.current.failed = true; setRecErr(String((r && r.error) || 'unavailable')) }
         }).catch((e) => {
+          settle()
           if (seq !== recordsReqSeqRef.current || lrIdRef.current !== id) return
           recordsGateRef.current.failed = true; setRecErr(String((e && e.message) || e))
         })
@@ -4084,12 +4091,25 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         const legacyDue = legacy && gate.legacyTick !== props.tick
         const failed = gate.failed === true
         const verChanged = ver !== null && ver !== gate.version
-        if (!(idChanged || manual || legacyDue || failed || verChanged)) return
+        // 无版本载荷的后台轮询合并同一运行的在途请求：不新增调用、不推进序号，
+        // 让慢响应成功结果可以落地；手动刷新/版本变化/运行切换仍走新请求并保留顺序保护。
+        const inflight = recordsInflightRef.current
+        const legacyBusy = legacy && !manual && inflight && inflight.id === lrId && inflight.legacy === true
+        if (legacyBusy) {
+          gate.lrId = lrId
+          gate.version = ver
+          gate.wsTick = wsTick
+          gate.legacyTick = props.tick
+          return
+        }
+        // 无版本载荷的失败自动重试同样受每 tick 一次门控（下一 tick 自动重试），手动刷新不受限。
+        const autoDue = idChanged || legacyDue || (failed && !legacy) || verChanged
+        if (!(manual || autoDue)) return
         gate.lrId = lrId
         gate.version = ver
         gate.wsTick = wsTick
         gate.legacyTick = legacy ? props.tick : null
-        fetchRecords()
+        fetchRecords(legacy)
       }, [lrId, wsTick, lr, lrError, props.tick, fetchRecords])
       React.useEffect(() => {
         if (!head.id) return
