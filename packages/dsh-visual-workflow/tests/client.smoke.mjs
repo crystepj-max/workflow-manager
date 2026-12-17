@@ -159,6 +159,7 @@ const runState = {
   logicalReject: '',
   logicalDeferred: {},
   recordsFail: false,
+  recordsListCalls: [],
   controlCalls: [],
   controlFail: false,
   runs: [],
@@ -562,6 +563,7 @@ function makeRuntime() {
         return rec ? { found: true, record: rec } : { found: false, record: null }
       }
       case 'vwf.records.list': {
+        runState.recordsListCalls.push(String((args && args.logical_run_id) || ''))
         if (runState.recordsFail) return { ok: false, error: 'records-host.mjs 未找到（LOC-008 运行时集成未部署）' }
         return runState.records[String((args && args.logical_run_id) || '')] || { ok: true, found: true, logical_run_id: String((args && args.logical_run_id) || ''), records: [], attempts: [] }
       }
@@ -4352,6 +4354,60 @@ test('WFM-616 完整经过扇出子任务按批次分组归位（跨段与同段
     delete runState.states['run-g1']
     runState.logical['lr-g'] = original
     runState.records['lr-g'] = records
+  }
+})
+
+// T2a：RunDetail 按宿主 records_version 门控 vwf.records.list —— 空闲轮询不重复取记录，
+// 版本变化（外部写入 / 尾步补写）、手动刷新与失败重试仍会刷新。
+test('T2a 详情按 records_version 门控 records.list：空闲 tick 跳过、版本变化/手动刷新/失败重试触发', async () => {
+  const original = runState.logical['lr-a']
+  const callsFor = (id) => runState.recordsListCalls.filter((x) => x === id).length
+  const dashboardRefreshButton = () => {
+    const dlg = container.querySelector('dialog.vwf-editor-dialog[open]')
+    return Array.from(container.querySelectorAll('button'))
+      .find((b) => (b.textContent || '').trim() === '刷新列表' && !(dlg && dlg.contains(b)))
+  }
+  const detailRefreshButton = () => {
+    const dlg = container.querySelector('dialog.vwf-editor-dialog[open]')
+    return Array.from((dlg || container).querySelectorAll('button')).find((b) => (b.textContent || '').trim() === '刷新列表')
+  }
+  try {
+    runState.logical['lr-a'] = { ...original, records_version: 'ver-1' }
+    runState.recordsListCalls.length = 0
+    // 重新挂载运行页签，让详情预取拿到带 records_version 的新载荷（模拟新宿主上线）
+    await clickEl(container.querySelector('[data-vwf-nav="templates"]'), 4)
+    await openRunsTab()
+    await act(async () => { await flush(); await flush() })
+    const baseCount = callsFor('lr-a')
+    await openTask('T-A1')
+    await act(async () => { await flush(); await flush() })
+    assert.equal(callsFor('lr-a'), baseCount + 1, '首次打开详情恰好取一次记录')
+    // 空闲 tick（宿主刷新列表）：records_version 未变 → 不再调用 records.list
+    await clickEl(dashboardRefreshButton(), 6)
+    assert.equal(callsFor('lr-a'), baseCount + 1, '版本未变时轮询 tick 不再派生 records.list')
+    // 再次 tick 仍跳过（终态/空闲轮询稳定归零）
+    await clickEl(dashboardRefreshButton(), 6)
+    assert.equal(callsFor('lr-a'), baseCount + 1, '连续空闲 tick 不重复取记录')
+    // 宿主检测到外部写入 / 尾步补写：records_version 变化 → 触发刷新
+    runState.logical['lr-a'] = { ...runState.logical['lr-a'], records_version: 'ver-2' }
+    await clickEl(dashboardRefreshButton(), 6)
+    assert.equal(callsFor('lr-a'), baseCount + 2, 'records_version 变化触发 records.list')
+    // 手动刷新（详情内刷新按钮 → wsTick）：即使版本未变也强制重取
+    await clickEl(detailRefreshButton(), 6)
+    assert.equal(callsFor('lr-a'), baseCount + 3, '手动刷新强制重取记录')
+    // 上次记录读取失败：下一次宿主 tick 重试（无需版本变化）
+    runState.recordsFail = true
+    await clickEl(detailRefreshButton(), 6)
+    assert.ok(container.textContent.includes('暂时读不到这一步的成果内容'), '失败时展示降级说明')
+    runState.recordsFail = false
+    await clickEl(dashboardRefreshButton(), 6)
+    assert.equal(callsFor('lr-a'), baseCount + 5, '上次失败后下一次 tick 自动重试')
+    assert.ok(!container.textContent.includes('暂时读不到这一步的成果内容'), '重试成功后降级说明消失')
+    await backToList()
+  } finally {
+    runState.recordsFail = false
+    runState.logical['lr-a'] = original
+    await closeWorkspace()
   }
 })
 

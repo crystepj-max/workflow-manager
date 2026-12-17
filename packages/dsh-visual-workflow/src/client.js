@@ -4048,14 +4048,36 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           if (r && r.found && r.record) { setLr(r.record); setLrError('') } else { setLr(null); setLrError(t('rdWsNoRecord')) }
         }).catch((e) => { setLr(null); setLrError(String((e && e.message) || e)) })
       }, [lrId, wsTick])
+      // T2a：records.list 按宿主下发的 records_version 门控——仅首次加载、手动刷新（wsTick）、
+      // 上次失败重试或版本变化时才派生 records-host 子进程；终态与运行中空闲 tick 不再轮询。
+      // 宿主未下发 records_version 时退回逐 tick 读取（与旧行为一致）。
+      const recordsGateRef = React.useRef({ lrId: null, version: null, wsTick: null, failed: false })
       const fetchRecords = React.useCallback(() => {
         if (!lrId) return
         host.call('vwf.records.list', { logical_run_id: lrId }).then((r) => {
-          if (r && r.ok) { setRecs(r); setRecErr('') } else setRecErr(String((r && r.error) || 'unavailable'))
-        }).catch((e) => setRecErr(String((e && e.message) || e)))
-      }, [lrId, wsTick])
+          if (r && r.ok) { recordsGateRef.current.failed = false; setRecs(r); setRecErr('') }
+          else { recordsGateRef.current.failed = true; setRecErr(String((r && r.error) || 'unavailable')) }
+        }).catch((e) => { recordsGateRef.current.failed = true; setRecErr(String((e && e.message) || e)) })
+      }, [lrId])
       React.useEffect(() => { fetchLr() }, [fetchLr, props.tick])
-      React.useEffect(() => { fetchRecords() }, [fetchRecords, props.tick])
+      React.useEffect(() => {
+        if (!lrId) return
+        // 首次打开时等详情返回（或失败）再取记录，避免挂载瞬间连发两次 records.list
+        if (!lr && !lrError) return
+        const gate = recordsGateRef.current
+        const ver = lr && typeof lr.records_version === 'string' ? lr.records_version : null
+        const idChanged = gate.lrId !== lrId
+        const manual = gate.wsTick !== wsTick
+        // 宿主未下发 records_version（详情读取失败或旧载荷）时退回逐 tick 读取，与旧行为一致
+        const legacy = ver === null && (!!lr || !!lrError)
+        const failed = gate.failed === true
+        const verChanged = ver !== null && ver !== gate.version
+        if (!(idChanged || manual || legacy || failed || verChanged)) return
+        gate.lrId = lrId
+        gate.version = ver
+        gate.wsTick = wsTick
+        fetchRecords()
+      }, [lrId, wsTick, lr, lrError, props.tick, fetchRecords])
       React.useEffect(() => {
         if (!head.id) return
         host.call('vwf.state', { runId: head.id }).then((r) => setSnap(r && r.found ? r : null)).catch(() => {})
