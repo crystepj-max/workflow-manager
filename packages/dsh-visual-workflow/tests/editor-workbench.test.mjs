@@ -162,7 +162,7 @@ function makeRuntime(opts) {
   const ctxFake = { get: (n) => (n === 'slots' ? slotsFake : undefined), timeout: (fn, delay) => options.kernelValidate && delay === 350 ? (fn(), () => {}) : makeTimeout(fn, delay), interval: () => () => {} }
   const closure = new Function(
     'React', 'console', 'styles', 'host', 'harness', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval',
-    'fetch', 'require', 'process', 'Buffer', src,
+    'fetch', 'require', 'process', 'Buffer', typeof options.patchSrc === 'function' ? options.patchSrc(src) : src,
   )
   const plugin = closure(React, console, styles, host, {}, () => {}, () => {}, () => {}, () => {}, () => {}, () => {}, undefined, undefined)
   plugin.apply(ctxFake)
@@ -2230,3 +2230,40 @@ for (const field of ['outcomePath', 'completionPath']) {
     }
   }
 }
+
+test('T2b 布局只计算一次：Editor 透传 wbLayout，Canvas 与 StepNavigator 不重复调用 layoutGraph', async () => {
+  globalThis.__vwfLayoutCalls = 0
+  const { container } = await mountPage({
+    dsl: JSON.parse(JSON.stringify(DIAG_DSL)),
+    list: [{ id: 'wf-diag', name: '诊断与修复', description: '', builtin: false, dsl: JSON.parse(JSON.stringify(DIAG_DSL)) }],
+    patchSrc: (s) => s.replace(
+      'function layoutGraph(dsl, extraTerminals) {',
+      'function layoutGraph(dsl, extraTerminals) { globalThis.__vwfLayoutCalls = (globalThis.__vwfLayoutCalls || 0) + 1;',
+    ),
+  })
+  try {
+    const editor = await openEditor(container)
+    // 画布与步骤导航都渲染出来了，且透传路径下不重复计算
+    assert.ok(editor.querySelector('g[data-node-id="fix"]'), '画布节点正常渲染')
+    assert.ok(editor.querySelector('.vwf-wb-step[data-node-id="fix"]'), '步骤导航正常渲染')
+    // 编辑一次结构（新增节点 → 触发 wf 变化 → Editor 重新 memo 布局）
+    const addBtn = byText(editor, '新增节点')
+    assert.ok(addBtn, '存在新增节点按钮')
+    const before = globalThis.__vwfLayoutCalls
+    await act(async () => {
+      addBtn.click()
+      await flush(); await flush()
+    })
+    const delta = globalThis.__vwfLayoutCalls - before
+    assert.equal(delta, 1, '一次编辑只计算 1 次布局（旧实现 Editor + Canvas + StepNavigator 各算 1 次 = 3×）：实际 ' + delta)
+    // 仅选择节点（wf 未变）也不重新计算布局
+    await act(async () => {
+      editor.querySelector('g[data-node-id="check"]').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))
+      await flush(); await flush()
+    })
+    assert.equal(globalThis.__vwfLayoutCalls - before, 1, '仅切换选中节点不重算布局')
+    await act(async () => { byText(editor, '关闭').click(); await flush() })
+  } finally {
+    delete globalThis.__vwfLayoutCalls
+  }
+})

@@ -1078,6 +1078,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
     // readOnly = 整块只读视图（无把手/菜单/连线，也不选中）；
     // structureLocked = 仅锁结构（内置模板：仍可点选节点与连接做定位与查看，不能改结构）。
     // 两者都不渲染连线把手与右键菜单。
+    // T2b：Editor 异常导致布局为 null 时的安全空布局（画布退化为空图，不崩溃）
+    const EMPTY_LAYOUT = { pos: {}, rank: {}, seqLabels: {}, routes: new Map(), W: 400, H: 200 }
     function Canvas(props) {
       const dsl = props.dsl
       const wrapRef = React.useRef(null)
@@ -1088,9 +1090,15 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const [hoverTarget, setHoverTarget] = React.useState(null) // 拖线时鼠标指向的目标节点（高亮）
       const [menu, setMenu] = React.useState(null) // {x, y}
       const panRef = React.useRef(null)
+      // T2b：优先复用上层（Editor）已 memo 的布局；未传 layout 时保持自身计算（RunDetail 只读画布路径）。
+      // 仍无条件调用 useMemo 保持 Hooks 顺序；透传时跳过 key 序列化与 layoutGraph 重复计算。
+      const providedLayout = props.layout
+      const localLayoutKey = providedLayout === undefined
+        ? JSON.stringify({ entry: dsl.entry || '', n: (dsl.nodes || []).map(n => n.id), e: (dsl.edges || []).map(e => [e.from, e.to, e.on, e.outcome, e.countRound]), v: props.visibleTerminals || [] })
+        : ''
       const lay = React.useMemo(
-        () => layoutGraph(dsl, props.visibleTerminals || []),
-        [JSON.stringify({ entry: dsl.entry || '', n: (dsl.nodes || []).map(n => n.id), e: (dsl.edges || []).map(e => [e.from, e.to, e.on, e.outcome, e.countRound]), v: props.visibleTerminals || [] })]
+        () => (providedLayout !== undefined ? (providedLayout || EMPTY_LAYOUT) : layoutGraph(dsl, props.visibleTerminals || [])),
+        [providedLayout, localLayoutKey]
       )
       const pos = lay.pos
       const W = lay.W
@@ -1587,9 +1595,15 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
     function StepNavigator(props) {
       const dsl = props.dsl || {}
       const visibleTerminals = props.visibleTerminals || []
+      // T2b：优先复用 Editor 已 memo 的布局；未传 layout 时独立计算（保持 Hooks 顺序不变）
+      const providedLayout = props.layout
+      const localLayoutKey = providedLayout === undefined
+        ? JSON.stringify({ entry: dsl.entry || '', n: (dsl.nodes || []).map(n => n.id), e: (dsl.edges || []).map(e => [e.from, e.to, e.on, e.outcome, e.countRound]), v: visibleTerminals })
+        : ''
       const lay = React.useMemo(() => {
+        if (providedLayout !== undefined) return providedLayout
         try { return layoutGraph(dsl, visibleTerminals) } catch (e) { return null }
-      }, [JSON.stringify({ entry: dsl.entry || '', n: (dsl.nodes || []).map(n => n.id), e: (dsl.edges || []).map(e => [e.from, e.to, e.on, e.outcome, e.countRound]), v: visibleTerminals })])
+      }, [providedLayout, localLayoutKey])
       if (!lay) return h('div', { className: 'vwf-wb-steps-body' }, mutedDiv('—'))
       const seqLabels = lay.seqLabels || {}
       const rankOf = (id) => (lay.rank && lay.rank[id] != null ? lay.rank[id] : null)
@@ -3223,7 +3237,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                 h('span', { className: badgeClass }, (wf.nodes || []).length + '')
               ),
               h(StepNavigator, {
-                dsl: wf, visibleTerminals, selectedNodeId,
+                dsl: wf, visibleTerminals, selectedNodeId, layout: wbLayout,
                 onPick: pickStep,
               })
             )
@@ -3372,6 +3386,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               tab === 'canvas'
                 ? h(Canvas, {
                     dsl: wf,
+                    layout: wbLayout,
                     height: canvasHeight,
                     structureLocked: readOnlyStructure,
                     visibleTerminals,
