@@ -14,7 +14,7 @@
 //   }))
 //   t.line(runId, message)      // workflow/log 钩子：非事件行零动作
 //   t.setWs(runId, ws)          // 段启动登记 workspace（Proof 绑定；ws 可为 null）
-//   t.settle(lrec, runId, segNo) // 段收尾：Promise<{ x: 失败清单 } | null>（null=旧脚本段，走扫描回退）
+//   t.settle(lrec, runId, segNo) // 段收尾：Promise<{ x: 失败清单 } | null>（null=本段无逐次事件）
 'use strict'
 
 const LINE_TAG = '[vwf-attempt]'
@@ -47,16 +47,21 @@ module.exports = {
       const snap = snapOf(lrec)
       const pm = (snap && snap.provider_model && snap.provider_model[ev.n]) || null
       const segNo = (lrec.segments || []).length
-      const st = jobs.get(key) || { f: Promise.resolve(), x: [] }
+      const st = jobs.get(key) || { f: Promise.resolve(), x: [], nodes: [] }
       jobs.set(key, st)
-    // onLine(ev, lrec)：可选；宿主可在此挂接 resolved_inputs 等段内事实（LOC-034）
-    if (typeof deps.onLine === 'function') {
-      try { deps.onLine(ev, lrec) } catch (e) { /* 宿主 hook 失败不阻断 Store 提交 */ }
-    }
       const sync = lrec.last_gate_sync
       const explicitRefs = (ev.w && sync && sync.record_id && sync.record_revision)
         ? [{ record_id: sync.record_id, record_revision: sync.record_revision }]
         : undefined
+      // LOC-034/LOC-026（T6 迁移）：Proof 的 resolved_inputs 缺失时按段内已确认上游
+      // 节点 + 闸门同步记录回填 host_bound（等价原段末扫描 resolvedInputsFor），
+      // 不声明自己编造；已带 ri 的事件按声明原样使用。
+      const upstreamItems = st.nodes.map((up) => ({ binding: 'from_' + up, producer: String(up) }))
+      if (sync && sync.record_id && sync.record_revision) {
+        upstreamItems.push({ binding: 'sync', record_ref: { record_id: sync.record_id, record_revision: sync.record_revision }, version_ref: 'record:' + sync.record_id + '@' + sync.record_revision })
+      }
+      const resolvedInputs = ev.ri || (ev.a === 'e' && ev.w && typeof ev.w === 'object' && upstreamItems.length ? { mode: 'host_bound', items: upstreamItems } : null)
+      const isNodeCompletion = ev.a === 'e' && ev.s === 'completed' && ev.q !== undefined && ev.t !== 'item'
       const payload = {
         logical_run_id: lrec.logical_run_id,
         attempt_id: 'a' + segNo + 'k' + ev.k,
@@ -66,14 +71,24 @@ module.exports = {
         model: String((pm && pm.model) || 'default'),
         workspace: wsMap.get(key) || null,
         isolation: lrec.node_isolation && lrec.node_isolation[String(ev.n)] || null,
-        resolved_inputs: ev.ri || null,
+        resolved_inputs: resolvedInputs,
         explicit_refs: explicitRefs,
         ev,
       }
-      st.f = st.f.then(() => call('attempt', payload)).then(
+      st.f = st.f.then(async () => {
+        // LOC-026：verifyBranch 证据绑定（候选实况/隔离资格）由宿主逐次提供，随 Proof 落库
+        let proofMeta = null
+        if (ev.a === 'e' && ev.w && typeof deps.proofMetaOf === 'function') {
+          try { proofMeta = await deps.proofMetaOf(ev, lrec) } catch (e) {
+            proofMeta = { candidate_ref: null, candidate_match: false, isolation_guarantee: 'unavailable', independent_proof_eligible: false, independent_proof_block_reason: 'proof meta capture failed' }
+          }
+        }
+        return call('attempt', proofMeta ? Object.assign({}, payload, { proof_meta: proofMeta }) : payload)
+      }).then(
         (r) => { if (!r || r.ok !== true) st.x.push('a' + segNo + 'k' + ev.k + ':' + String((r && r.error) || '提交失败')) },
         (e) => { st.x.push('a' + segNo + 'k' + ev.k + ':' + String((e && e.message) || e)) },
       )
+      if (isNodeCompletion && st.nodes.indexOf(String(ev.n)) < 0) st.nodes.push(String(ev.n))
     }
 
     // Store 为逐次记录权威：把本段已确认的记录回填为节点最新索引（node_attempts 条目
@@ -89,7 +104,7 @@ module.exports = {
 
     // 段收尾：等提交链落盘（正式记录确认）→ 关闭遗留 running 的 attempt（事件丢失
     // 兜底，Store 端幂等）→ 拉取本段已确认记录回填索引。返回失败清单供 fail-closed；
-    // null = 本段无逐次提交（旧冻结脚本），调用方走段末扫描回退。
+    // null = 本段无逐次提交（如无事件旧冻结脚本）；T6 起宿主不再做段末扫描回退。
     async function settle(lrec, runId, segNo) {
       const key = String(runId || '')
       const st = jobs.get(key)

@@ -3587,6 +3587,13 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       }
       return max > 1 ? t('dashReworkCount', { n: max - 1 }) : t('dashFirstRun')
     }
+    // T2d：看板列表行直接消费 runs.list 行上的 logical_summary.rework（无需整份逻辑运行记录）
+    function reworkTextOfSummary(summary) {
+      const r = summary && summary.rework
+      if (r && r.segment_scan) return scanText()
+      const max = r ? Number(r.max_attempts) || 0 : 0
+      return max > 1 ? t('dashReworkCount', { n: max - 1 }) : t('dashFirstRun')
+    }
     function outcomeValuesOf(record) {
       const bo = (record && record.business_outcomes) || {}
       const set = new Set()
@@ -3704,12 +3711,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const [bucketFilter, setBucketFilter] = React.useState('all')
       const [resultFilter, setResultFilter] = React.useState('all')
       const [completionFilter, setCompletionFilter] = React.useState('all')
-      const [lrMap, setLrMap] = React.useState({})
-      const [lrErr, setLrErr] = React.useState({})
       const [listErr, setListErr] = React.useState('')
       const [tick, setTick] = React.useState(0)
-      const lrMapRef = React.useRef({})
-      const inFlightRef = React.useRef(new Set())
       const listScrollRef = React.useRef(null)
       const savedScrollRef = React.useRef(0)
       React.useEffect(() => {
@@ -3739,53 +3742,30 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       // 页签计数与列表筛选同源（见 attentionTaskCount）
       const attentionCount = React.useMemo(() => attentionTaskCount(allRuns), [allRuns])
       React.useEffect(() => { if (props.onAttention) props.onAttention(attentionCount) }, [attentionCount])
-      // 工作空间分组数据源：vwf.runs.list 摘要不含 workspace，按 logical_run_id 惰性补齐并缓存
-      // （规格 §11 首选：客户端缓存 + 惰性补齐，不新增 RPC）。读取失败只标注该行未知，不冒充事实。
-      const PREFETCH_LIMIT = 6
-      React.useEffect(() => {
-        let fired = 0
-        for (const task of tasks) {
-          if (fired >= PREFETCH_LIMIT) break
-          const id = task.logicalRunId
-          if (!id || lrMapRef.current[id] || lrErr[id] || inFlightRef.current.has(id)) continue
-          inFlightRef.current.add(id)
-          fired++
-          host.call('vwf.logicalRuns.get', { logical_run_id: id }).then((r) => {
-            inFlightRef.current.delete(id)
-            if (r && r.found && r.record) {
-              lrMapRef.current = Object.assign({}, lrMapRef.current, { [id]: r.record })
-              setLrMap(lrMapRef.current)
-            } else {
-              setLrErr((m) => (m[id] ? m : Object.assign({}, m, { [id]: t('rdWsNoRecord') })))
-            }
-          }).catch((e) => {
-            inFlightRef.current.delete(id)
-            setLrErr((m) => (m[id] ? m : Object.assign({}, m, { [id]: String((e && e.message) || e) })))
-          })
-        }
-      }, [tasks, lrMap, lrErr])
+      // T2d：看板分组 / 筛选所需的逻辑摘要随 vwf.runs.list 行上的 logical_summary 一并下发；
+      // 原「每行并发 vwf.logicalRuns.get（PREFETCH_LIMIT=6）」预取状态机已移除（N+1 → 0）。
       const modelOf = React.useCallback((task) => {
         const head = task.head || {}
-        const lr = task.logicalRunId ? lrMap[task.logicalRunId] : null
-        const ws = lr && lr.workspace ? lr.workspace : null
+        const summary = head.logical_summary && typeof head.logical_summary === 'object' ? head.logical_summary : null
+        const ws = summary && summary.workspace ? summary.workspace : null
         return {
           task,
           head,
-          lr,
+          summary,
           ws,
           wsId: ws ? String(ws.workspace_id || '') : '',
           wsLabel: workspaceLabelOf(ws),
-          wsPending: !!task.logicalRunId && !lr && !lrErr[task.logicalRunId],
-          wsError: task.logicalRunId && !lr ? (lrErr[task.logicalRunId] || '') : '',
-          updatedAt: (lr && lr.updated_at) || head.startedAt || head.ts || 0,
-          completionType: lr && lr.completion && lr.completion.type ? String(lr.completion.type) : '',
-          outcomes: lr ? outcomeValuesOf(lr) : [],
-          lifecycle: lr && lr.lifecycle ? String(lr.lifecycle.state || '') : '',
+          wsPending: false,
+          wsError: task.logicalRunId && !summary ? t('rdWsNoRecord') : '',
+          updatedAt: (summary && summary.updated_at) || head.startedAt || head.ts || 0,
+          completionType: summary && summary.completion_type ? String(summary.completion_type) : '',
+          outcomes: summary && Array.isArray(summary.outcomes) ? summary.outcomes : [],
+          lifecycle: summary && summary.lifecycle_state ? String(summary.lifecycle_state) : '',
           // #75 S-4：宿主只读看板投影（无逻辑运行归属的旧记录为 null，不伪造）
           dashboard: head.dashboard || null,
           bucket: runBucketOf(head.status),
         }
-      }, [lrMap, lrErr])
+      }, [])
       const models = React.useMemo(() => tasks.map(modelOf), [tasks, modelOf])
       // 空间筛选项：来自已补齐的工作空间（含未归属与未知两类显式项）
       const wsOptions = React.useMemo(() => {
@@ -3944,8 +3924,9 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             key: detailTask.key,
             task: detailTask,
             tplMap,
-            lrInitial: detailTask.logicalRunId ? lrMap[detailTask.logicalRunId] : null,
-            lrError: detailTask.logicalRunId ? (lrErr[detailTask.logicalRunId] || '') : '',
+            // 详情首屏不注入列表摘要：RunDetail 自行经 vwf.logicalRuns.get 读取完整记录（fail-closed）
+            lrInitial: null,
+            lrError: '',
             tick,
             onRefresh: refresh,
             onBack: () => setView('list'),
@@ -3994,15 +3975,15 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                 // 人工门禁位次（一次裁决一张）：并入列表后不丢这条信息
                 gi === undefined ? null : h('span', { className: accentBadgeClass }, gi === 0 ? t('dashDeciding') : t('dashQueued', { n: gi + 1 })),
                 statusBadge(m.head.status),
-                isolationBadge(m.lr || m.head),
+                isolationBadge(m.summary || m.head),
                 m.head.execution_not_started ? mutedSpan(t('isolationNotStarted')) : null,
                 // S-4：Lifecycle 以独立标签展示，不翻译为引擎技术状态
               )
             ),
-          h('p', { className: 'vwf-run-row-note' }, m.lr && m.lr.title ? String(m.lr.title) : (m.head.name || m.head.workflowId || '—')),
+          h('p', { className: 'vwf-run-row-note' }, m.summary && m.summary.title ? String(m.summary.title) : (m.head.name || m.head.workflowId || '—')),
           dashInfo ? h('small', { className: mutedSmClass }, dashInfo) : null,
           h('div', { className: rowClass, style: { justifyContent: 'space-between' } },
-            h('small', null, (m.head.name || m.head.workflowId || '—') + ' · ' + (m.lr ? reworkTextOf(m.lr) : t('dashRuntimeLabel'))),
+            h('small', null, (m.head.name || m.head.workflowId || '—') + ' · ' + (m.summary ? reworkTextOfSummary(m.summary) : t('dashRuntimeLabel'))),
             h('small', null, m.task.segmentCount > 1 ? t('dashSegment', { n: (m.head.segment || m.task.segmentCount), total: m.task.segmentCount }) + ' · ' : '')
           ),
           h('div', { className: rowClass, style: { justifyContent: 'space-between' } },
