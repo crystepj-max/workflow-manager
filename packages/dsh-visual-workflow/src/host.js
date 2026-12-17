@@ -2488,7 +2488,9 @@ return {
         // compareCandidate）；捕获/比较失败 fail closed；无 candidate_ref 的历史 Proof 记
         // legacy_unverified，不伪造绑定，仍由既有 Revision 覆盖判定约束（兼容冻结快照）。
         const candGate = async (plan) => {
-          const C = await recordsHostCall('assertCandidates', { logical_run_id: wsIdentity, candidate: plan.candidate })
+          // T6：放行前同时核验流程要求的审核/测试节点 Proof 齐全（缺逐次事件时不得空 Store 放行）；
+          // 已存在的历史 Proof（无 candidate_ref）仍按 legacy_unverified 兼容。
+          const C = await recordsHostCall('assertCandidates', { logical_run_id: wsIdentity, candidate: plan.candidate, required_nodes: verifyNodes })
           trace.candidate_checks = C.checks
           return C.pass ? null : blocked(C.code || 'GATE_CANDIDATE_FAILED', C.message || C.error)
         }

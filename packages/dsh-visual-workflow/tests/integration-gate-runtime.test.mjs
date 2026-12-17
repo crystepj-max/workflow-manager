@@ -176,7 +176,7 @@ const realRecordsHost = (dir) => (cmd, input) => {
   return fn({ ...input, records_dir: dir })
 }
 
-function env({ value, wsHost, recordsHostDir, engineCapture = null, recordsWrap = null, recordsHost: recordsHostOverride = null } = {}) {
+function env({ value, wsHost, recordsHostDir, engineCapture = null, recordsWrap = null, recordsHost: recordsHostOverride = null, emitAttempts: emitAttemptsEnabled = true } = {}) {
   const base = {
     [REPO + '/scripts/validate-core.cjs']: validatorCoreSrc,
     [REPO + '/scripts/workspace-isolation-host.mjs']: WS_HOST_STUB,
@@ -196,6 +196,7 @@ function env({ value, wsHost, recordsHostDir, engineCapture = null, recordsWrap 
   // T6：段末扫描回退退役后，结果与 Proof 唯一来源是逐次 [vwf-attempt] 事件；
   // fake 引擎按编译脚本真实格式在段建立后输出（先确认宿主已登记本段），再 resolve result。
   const emitAttempts = (spec, runId, v) => {
+    if (!emitAttemptsEnabled) return
     if (!emitEvents || !v || typeof v !== 'object' || !v.results || typeof v.results !== 'object') return
     const seed = spec.args && spec.args.results && typeof spec.args.results === 'object' ? spec.args.results : {}
     let k = 0
@@ -440,6 +441,31 @@ test('W3 目标未前进（B3/UAT-05）：直接放行，不重跑、不产生�
   assert.equal(logical.segments.length, 1)
   assert.equal(logical.workspace.resource_locks.length, 0, '快速路径不取锁')
   assert.equal(recordsList({ records_dir: recordsHostDir, logical_run_id: 'task-1' }).records.some((r) => r.record_id === integrationSyncRecordId('task-1')), false, '无同步证据记录')
+})
+
+test('T6 回归：无逐次事件、目标未前进且从未同步 → 缺少审核/测试 Proof 时集成闸门结构化阻塞', async () => {
+  const repo = initRepo()
+  const recordsHostDir = mkdtempSync(join(tmpdir(), 'vwf-gate-records-'))
+  after(() => { try { rmSync(recordsHostDir, { recursive: true, force: true }) } catch { /* ignore */ } })
+  const realWs = makeRealWsHost({ repo })
+  const { tool, fs } = env({
+    wsHost: realWs, recordsHostDir, emitAttempts: false,
+    value: () => {
+      const ws = getRunWorkspace(realWs.registry, 'task-1')
+      return { status: 'WAITING_HUMAN', node: 'uat', decision_id: 'hd-1', decision_package: hdPackage('hd-1'), results: { impl: { verdict: 'READY' }, review: { verdict: 'APPROVE', verified_branch: ws.work_branch, verified_head: ws.base_commit }, test: { verdict: 'PASS', verified_branch: ws.work_branch, verified_head: ws.base_commit }, uat: { status: 'READY_FOR_HUMAN' } }, history: [] }
+    },
+  })
+  const out = JSON.parse(await tool.execute({ templateId: 'gate-spec', taskId: 'task-1' }))
+  await drain()
+  const gate = out.integration_gate
+  assert.equal(gate.decision, 'blocked', '无 Proof 不得放行进入人工验收')
+  assert.equal(gate.blocked.code, 'GATE_PROOFS_MISSING')
+  assert.ok(gate.blocked.message.includes('proof:task-1:review'), '指名缺少的审核 Proof')
+  assert.ok(gate.blocked.message.includes('proof:task-1:test'), '指名缺少的测试 Proof')
+  assert.deepEqual((gate.candidate_checks || []).filter((c) => c.state === 'missing').map((c) => c.record_id).sort(), ['proof:task-1:review', 'proof:task-1:test'])
+  const logical = readLogical(fs, 'task-1')
+  assert.notEqual(logical.lifecycle.state, 'WAITING_HUMAN', '缺 Proof 不进入人工验收等待')
+  assert.equal(recordsList({ records_dir: recordsHostDir, logical_run_id: 'task-1' }).records.length, 0, '无逐次事件时 Store 为空，不得伪造 Proof')
 })
 
 test('W4 同步冲突（§11）：fail closed BLOCKED + 冲突清单，锁不悬挂', async () => {
