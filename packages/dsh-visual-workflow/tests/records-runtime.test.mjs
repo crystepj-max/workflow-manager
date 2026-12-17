@@ -94,37 +94,20 @@ function env({ value = RUN_VALUE, recordsHost = null, wsHost = null, seed = {}, 
 
 const readLogical = (fs, id) => JSON.parse(fs._files.get(LOGICAL_DIR + '/' + encodeURIComponent(id) + '.json'))
 
-test('W3 wf_run 收尾单一通道：逐节点 Record + verifyBranch 强制 Proof（workspace 绑定）+ 摘要互相引用', async () => {
+test('W3（T6 退役）wf_run 收尾不再做段末扫描提交：无逐次事件不伪造记录', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'vwf-records-host-'))
   const { tool, sub, fs } = env({ recordsHost: realRecordsHost(dir), wsHost: wsHostStub })
   const out = JSON.parse(await tool.execute({ templateId: 'records-spec', taskId: 'task-1' }))
   assert.equal(out.stopReason, 'completed')
   assert.equal(out.value.status, 'DONE')
   await drain()
-
-  // 提交载荷：3 个 node_result + review 的 proof（顺序与节点完成顺序一致）
-  const commitCall = sub._calls.map((a) => a.join(' ')).find((s) => s.includes('records-host.mjs') && s.includes(' commit '))
-  assert.ok(commitCall, 'wf_run 收尾发起了 records-host commit')
-  const payload = JSON.parse(sub._calls.find((a) => a.join(' ') === commitCall)[sub._calls.find((a) => a.join(' ') === commitCall).length - 1])
-  assert.equal(payload.logical_run_id, 'task-1')
-  assert.deepEqual(payload.entries.map((e) => e.type + ':' + e.record_id), [
-    'node_result:node:task-1:impl',
-    'node_result:node:task-1:review',
-    'proof:proof:task-1:review',
-    'node_result:node:task-1:closeout',
-  ], 'verifyBranch 节点在收尾强制加发 Proof')
-  const proof = payload.entries.find((e) => e.type === 'proof')
-  assert.equal(proof.body_value.verified_head, 'head-A')
-  assert.equal(proof.body_value.verified_branch, 'dev-loc-008-r1')
-  assert.equal(proof.body_value.workspace.source_path, '/tmp/ws-1/source', 'Proof 记录 workspace 绑定')
-  assert.equal(payload.entries[0].provenance.produced_by, 'vwf:runtime')
-  assert.ok(payload.entries[0].provenance.attempt >= 1)
-
-  // Store 真实落盘 + 摘要互相引用落盘
+  const hostCalls = sub._calls.map((a) => a.join(' ')).filter((s) => s.includes('records-host.mjs'))
+  assert.equal(hostCalls.length, 0, '无 [vwf-attempt] 事件时不再扫描段末结果发起 commit/attempt：' + JSON.stringify(hostCalls))
   const list = recordsList({ records_dir: dir, logical_run_id: 'task-1' })
-  assert.equal(list.record_count, 4)
+  assert.equal(list.record_count, 0, '不伪造节点/Proof 记录')
   const logical = readLogical(fs, 'task-1')
-  assert.equal(logical.formal_records.record_count, 4, '运行摘要 formal_records 引用已刷新')
+  assert.equal(logical.formal_records, null, '摘要不写虚假的 formal_records 引用')
+  assert.deepEqual(logical.node_attempts, [], '不生成 segment_scan 条目')
 })
 
 test('W1 vwf.records.list / get：重启后按 logical_run_id 查询磁盘 Store', async () => {

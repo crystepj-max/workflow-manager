@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url'
 
 import { loadHost } from './helpers/load-host.mjs'
 import { REPO, DSH_HOME, USER_DIR, SKILL_ROOT, asModelOnlyLlm, makeFs, makeIsolatedSubprocess, sandboxPolicy } from './helpers/fake-services.mjs'
-import { recordsCommit, recordsList, recordsGet, recordsAssertIntegration, recordsAssertCandidates } from '../../../scripts/records-host.mjs'
+import { recordsCommit, recordsList, recordsGet, recordsAttempt, recordsAssertIntegration, recordsAssertCandidates } from '../../../scripts/records-host.mjs'
 import {
   createRegistry, allocateWorkspace, getRunWorkspace, setLifecycle,
   recordSourceSync, computeIntegrationCheckpointFromRepo,
@@ -170,7 +170,7 @@ function makeRealWsHost({ repo, sandboxMode = false } = {}) {
 }
 
 const realRecordsHost = (dir) => (cmd, input) => {
-  const fns = { commit: recordsCommit, list: recordsList, get: recordsGet, assertIntegration: recordsAssertIntegration, assertCandidates: recordsAssertCandidates }
+  const fns = { commit: recordsCommit, list: recordsList, get: recordsGet, attempt: recordsAttempt, assertIntegration: recordsAssertIntegration, assertCandidates: recordsAssertCandidates }
   const fn = fns[cmd]
   if (!fn) throw new Error('未知 records 命令: ' + cmd)
   return fn({ ...input, records_dir: dir })
@@ -183,21 +183,56 @@ function env({ value, wsHost, recordsHostDir, engineCapture = null, recordsWrap 
     [REPO + '/scripts/records-host.mjs']: RECORDS_HOST_SRC,
     [USER_DIR + '/gate-spec.json']: JSON.stringify(BP, null, 2) + '\n',
     [SKILL_ROOT + '/gate-spec/script.mjs']: '//MOCK-SCRIPT',
+    [REPO + '/packages/dsh-visual-workflow/dist/attempt-ledger.cjs']: readFileSync(join(here, '..', '..', '..', 'scripts', 'attempt-ledger.cjs'), 'utf8'),
   }
+  let emitEvents = null
   const fs = makeFs(base)
   const recordSvc = recordsHostOverride
-    ? (cmd, input) => recordsHostOverride(cmd, input, realRecordsHost(recordsHostDir)(cmd, input))
+    ? recordsHostOverride
     : recordsWrap
       ? (cmd, input) => recordsWrap(cmd, input, realRecordsHost(recordsHostDir)(cmd, input))
       : realRecordsHost(recordsHostDir)
   const sub = makeIsolatedSubprocess({ fs, compileScript: '//MOCK-SCRIPT', recordsHost: recordSvc, wsHost: wsHost.wsHost })
+  // T6：段末扫描回退退役后，结果与 Proof 唯一来源是逐次 [vwf-attempt] 事件；
+  // fake 引擎按编译脚本真实格式在段建立后输出（先确认宿主已登记本段），再 resolve result。
+  const emitAttempts = (spec, runId, v) => {
+    if (!emitEvents || !v || typeof v !== 'object' || !v.results || typeof v.results !== 'object') return
+    const seed = spec.args && spec.args.results && typeof spec.args.results === 'object' ? spec.args.results : {}
+    let k = 0
+    for (const nodeId of Object.keys(v.results)) {
+      if (Object.prototype.hasOwnProperty.call(seed, nodeId)) continue
+      const res = v.results[nodeId]
+      if (res == null || typeof res !== 'object') continue
+      k += 1
+      emitEvents.get('workflow/log')({ id: runId }, '[vwf-attempt]' + JSON.stringify({ a: 's', k, n: nodeId, r: 0, t: 'call' }))
+      const ev = { a: 'e', k, n: nodeId, r: 0, t: 'call', s: 'completed', q: res }
+      const node = (BP.nodes || []).find((x) => x.id === nodeId)
+      const path = node && node.output && (node.output.outcomePath || node.output.completionPath)
+      if (path) {
+        const raw = path.indexOf('$.') === 0 ? path.slice(2) : path
+        let cur = res
+        for (const key of raw.split('.')) cur = cur && typeof cur === 'object' ? cur[key] : undefined
+        if (cur !== undefined) { ev.o = cur; ev.u = path }
+      }
+      if (node && node.verifyBranch) ev.w = { b: res.verified_branch, h: res.verified_head }
+      emitEvents.get('workflow/log')({ id: runId }, '[vwf-attempt]' + JSON.stringify(ev))
+    }
+  }
   const engine = {
     starts: [],
     start(spec) {
       this.starts.push(spec)
-      if (engineCapture) engineCapture(spec, this.starts.length)
-      const v = typeof value === 'function' ? value(this.starts.length, spec) : value
-      return { id: 'run-' + this.starts.length, result: Promise.resolve({ stopReason: 'completed', value: v, agentsStarted: 2 }) }
+      const n = this.starts.length
+      if (engineCapture) engineCapture(spec, n)
+      const v = typeof value === 'function' ? value(n, spec) : value
+      const runId = 'run-' + n
+      const result = new Promise((resolve) => {
+        setImmediate(() => {
+          emitAttempts(spec, runId, v)
+          resolve({ stopReason: 'completed', value: v, agentsStarted: 2 })
+        })
+      })
+      return { id: runId, result }
     },
   }
   const owner = { id: 'sess-gate', session: { id: 'sess-gate' } }
@@ -209,6 +244,7 @@ function env({ value, wsHost, recordsHostDir, engineCapture = null, recordsWrap 
       withInitiator: (_a, fn) => fn(),
     },
   })
+  emitEvents = events
   const tool = definedTools.find((t) => t.name === 'wf_run')
   return { handlers, tool, ctx, events, fs, sub, engine }
 }
@@ -722,6 +758,11 @@ test('W12 LOC-026 兼容：无 candidate_ref 的历史 Proof 记 legacy_unverifi
           delete body.candidate_match
           return { ...e, body_value: body }
         })
+      }
+      // T6：Proof 改由逐次 attempt 提交签发；模拟 LOC-026 之前的历史 Proof：移除宿主证明绑定
+      if (cmd === 'attempt' && input && typeof input === 'object' && input.proof_meta) {
+        const { proof_meta, ...rest } = input
+        input = rest
       }
       return realRecordsHost(recordsHostDir)(cmd, input)
     },
