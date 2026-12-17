@@ -2428,3 +2428,48 @@ test('T2c 回归：合法的手动 JSON 草稿不被自动草稿去重，撤销�
     container.remove()
   }
 })
+
+
+test('T2c 回归：手动压缩成单行的合法 JSON 草稿不被自动紧凑值去重，撤销保留原文', async () => {
+  const { container, root, state } = await mountPage({ captureTimeouts: true })
+  const runHistoryDebounce = async () => {
+    const due = state.timeouts.filter((x) => x.delay === 400)
+    state.timeouts = state.timeouts.filter((x) => x.delay !== 400)
+    await act(async () => {
+      for (const item of due) item.fn()
+      await flush(); await flush()
+    })
+  }
+  const setJsonValue = async (value) => {
+    const area = container.querySelector('textarea.vwf-json-edit')
+    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value').set
+    await act(async () => {
+      setter.call(area, value)
+      area.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+      await flush(); await flush()
+    })
+  }
+  try {
+    const editor = await openEditor(container)
+    const btnByText = (text) => Array.from(editor.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === text)
+    await act(async () => { btnByText('JSON').click(); await flush(); await flush() })
+    const autoText = container.querySelector('textarea.vwf-json-edit').value
+    const singleLine = JSON.stringify(JSON.parse(autoText))
+    assert.equal(singleLine.includes('\n'), false, '构造单行手动 JSON 草稿')
+    await setJsonValue(singleLine)
+    await runHistoryDebounce()
+    const renamedSingle = JSON.stringify({ ...JSON.parse(singleLine), name: '单行改名' })
+    await setJsonValue(renamedSingle)
+    await runHistoryDebounce()
+    const undoBtn = editor.querySelectorAll('.vwf-history-btn')[0]
+    assert.equal(undoBtn.disabled, false, '单行草稿改名后可撤销')
+    await act(async () => { undoBtn.click(); await flush(); await flush() })
+    const afterUndo = container.querySelector('textarea.vwf-json-edit').value
+    assert.equal(afterUndo, singleLine, '撤销仅还原名称修改，保留用户单行 JSON 原文')
+    assert.equal(JSON.parse(afterUndo).name, '测试流', '图模型回到改名之前的名称')
+    assert.notEqual(afterUndo, autoText, '不会退回自动生成的两空格草稿')
+  } finally {
+    await act(async () => { root.unmount() })
+    container.remove()
+  }
+})

@@ -2886,17 +2886,18 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const entryJson = (entry) => {
         if (entry._json == null) {
           if (entry.json != null) {
-            // T2c：仅自动生成的格式化草稿与 DSL 紧凑快照按同一语义去重；用户输入原文原样参与比较
+            // T2c：自动生成的格式化草稿与 DSL 紧凑快照归同一比较域；用户手写原文独享 manual 域，
+            // 即使单行手写文本恰好等于紧凑 JSON，也不会被自动草稿去重吞掉。
             if (entry.jsonAuto === true) {
               try {
                 const parsed = JSON.parse(entry.json)
-                entry._json = (parsed && Array.isArray(parsed.nodes)) ? JSON.stringify(parsed) : entry.json
-              } catch (e) { entry._json = entry.json }
+                entry._json = (parsed && Array.isArray(parsed.nodes)) ? 'auto:' + JSON.stringify(parsed) : 'manual:' + entry.json
+              } catch (e) { entry._json = 'manual:' + entry.json }
             } else {
-              entry._json = entry.json
+              entry._json = 'manual:' + entry.json
             }
           } else {
-            entry._json = JSON.stringify(entry.dsl)
+            entry._json = 'auto:' + JSON.stringify(entry.dsl)
           }
         }
         return entry._json
