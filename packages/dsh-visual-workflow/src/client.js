@@ -2866,7 +2866,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const historyRef = React.useRef({ past: [], future: [] })
       const historyTimerRef = React.useRef(null)
       const pendingHistoryRef = React.useRef(null)
-      // 历史上限：长编辑会话防止无限增长。快照只存 JSON 字符串，避免每键双份深拷贝。
+      // 历史上限：长编辑会话防止无限增长。快照持有 DSL 引用或用户 JSON 原文（含非法现场），
+      // 去重比较时再按需生成紧凑字符串，避免每键双份深拷贝与提前整图格式化。
       const HISTORY_MAX = 50
       const HISTORY_DEBOUNCE_MS = 400
       const edgeSigOf = (edge) => edge ? JSON.stringify({ from: edge.from || '', to: edge.to || '', on: edge.on || '', when: edge.when || '' }) : null
@@ -2880,8 +2881,17 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         selEdgeSig: edgeSigOf(selectedEdgeIndex !== null && wf.edges && wf.edges[selectedEdgeIndex] ? wf.edges[selectedEdgeIndex] : null),
       })
       const entryJson = (entry) => {
-        if (entry.json != null) return entry.json
-        if (entry._json == null) entry._json = JSON.stringify(entry.dsl)
+        if (entry._json == null) {
+          if (entry.json != null) {
+            // T2c：自动生成的格式化草稿与 DSL 紧凑快照按同一语义去重；非法/非图 JSON 保留原文参与比较
+            try {
+              const parsed = JSON.parse(entry.json)
+              entry._json = (parsed && Array.isArray(parsed.nodes)) ? JSON.stringify(parsed) : entry.json
+            } catch (e) { entry._json = entry.json }
+          } else {
+            entry._json = JSON.stringify(entry.dsl)
+          }
+        }
         return entry._json
       }
       const pushHistoryEntry = (entry) => {
@@ -3034,8 +3044,9 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         setLiveErrors([])
         setLiveWarnings([])
         setWf(normalized)
-        // T2c：模型已变化 → 作废已物化的 JSON 草稿（隐藏时不再每次编辑都序列化，切到 JSON 页签时再生成）
-        setJsonDraft(null)
+        // T2c：模型已变化 → 隐藏时作废已物化的 JSON 草稿，切到 JSON 页签时再生成；
+        // JSON 页签正打开时同步生成最新草稿，避免顶部名称/ID 或检查器编辑后草稿失效导致保存报错。
+        setJsonDraft(tab === 'json' ? JSON.stringify(normalized, null, 2) : null)
         scheduleValidate(normalized)
       }
       React.useEffect(() => () => {

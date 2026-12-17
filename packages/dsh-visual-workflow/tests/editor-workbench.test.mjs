@@ -2318,3 +2318,60 @@ test('T2c JSON 页签隐藏时惰性物化：画布编辑不做整图格式化�
     delete globalThis.__vwfPrettyCalls
   }
 })
+
+test('T2c 回归：JSON 页签打开时修改顶部名称同步草稿并可保存新名称', async () => {
+  const { container, root, state } = await mountPage({})
+  try {
+    const editor = await openEditor(container)
+    const btnByText = (text) => Array.from(editor.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === text)
+    await act(async () => { btnByText('JSON').click(); await flush(); await flush() })
+    const area = editor.querySelector('textarea.vwf-json-edit')
+    assert.ok(area && area.value.includes('测试流'), 'JSON 草稿已生成')
+    const nameInput = Array.from(editor.querySelectorAll('input')).find((i) => i.value === '测试流')
+    assert.ok(nameInput, '找到顶部名称输入')
+    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set
+    await act(async () => {
+      setter.call(nameInput, '新名称')
+      nameInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+      await flush(); await flush()
+    })
+    assert.ok(editor.querySelector('textarea.vwf-json-edit').value.includes('新名称'), '顶部改名后 JSON 草稿同步包含新名称，不置空')
+    await act(async () => { btnByText('保存工作流').click(); await flush(); await flush(); await flush() })
+    assert.equal(state.saved.length, 1, '保存未被草稿失效阻断，发出保存 RPC')
+    assert.equal(state.saved[0].name, '新名称', '保存载荷使用最新名称')
+  } finally {
+    await act(async () => { root.unmount() })
+    container.remove()
+  }
+})
+
+test('T2c 回归：画布 ↔ JSON 页签切换后相同 DSL 不产生重复撤销记录', async () => {
+  const { container, root } = await mountPage({})
+  try {
+    const editor = await openEditor(container)
+    const btnByText = (text) => Array.from(editor.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === text)
+    const nameInput = () => Array.from(editor.querySelectorAll('input')).find((i) => i.value === '测试流' || i.value === '临时名')
+    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set
+    const typeName = async (value) => {
+      await act(async () => {
+        setter.call(nameInput(), value)
+        nameInput().dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+        await flush(); await flush()
+      })
+    }
+    // 画布改名再改回原值（产生一条内容等于原值的待入栈记录）
+    await typeName('临时名')
+    await typeName('测试流')
+    // 切到 JSON 再切回画布：自动生成的格式化草稿与紧凑 DSL 快照必须按同一语义去重
+    await act(async () => { btnByText('JSON').click(); await flush(); await flush() })
+    await act(async () => { btnByText('画布').click(); await flush(); await flush() })
+    await act(async () => { byText(editor, '新增节点').click(); await flush(); await flush() })
+    const undoBtn = () => editor.querySelectorAll('.vwf-history-btn')[0]
+    assert.equal(undoBtn().disabled, false, '新增节点后可撤销')
+    await act(async () => { undoBtn().click(); await flush(); await flush() })
+    assert.equal(undoBtn().disabled, true, '撤销新增后没有重复的空撤销记录（相同 DSL 已去重）')
+  } finally {
+    await act(async () => { root.unmount() })
+    container.remove()
+  }
+})
