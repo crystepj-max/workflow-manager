@@ -159,6 +159,7 @@ const runState = {
   logicalReject: '',
   logicalDeferred: {},
   recordsFail: false,
+  recordsHandler: null,
   recordsListCalls: [],
   controlCalls: [],
   controlFail: false,
@@ -564,6 +565,7 @@ function makeRuntime() {
       }
       case 'vwf.records.list': {
         runState.recordsListCalls.push(String((args && args.logical_run_id) || ''))
+        if (runState.recordsHandler) return runState.recordsHandler(args)
         if (runState.recordsFail) return { ok: false, error: 'records-host.mjs 未找到（LOC-008 运行时集成未部署）' }
         return runState.records[String((args && args.logical_run_id) || '')] || { ok: true, found: true, logical_run_id: String((args && args.logical_run_id) || ''), records: [], attempts: [] }
       }
@@ -4406,6 +4408,93 @@ test('T2a 详情按 records_version 门控 records.list：空闲 tick 跳过、�
     await backToList()
   } finally {
     runState.recordsFail = false
+    runState.logical['lr-a'] = original
+    await closeWorkspace()
+  }
+})
+
+test('T2a 并发逆序返回：迟到的旧版本响应不覆盖最新记录，版本稳定后不重复取', async () => {
+  const original = runState.logical['lr-a']
+  const origRecords = runState.records['lr-a']
+  const callsFor = (id) => runState.recordsListCalls.filter((x) => x === id).length
+  const dashboardRefreshButton = () => {
+    const dlg = container.querySelector('dialog.vwf-editor-dialog[open]')
+    return Array.from(container.querySelectorAll('button'))
+      .find((b) => (b.textContent || '').trim() === '刷新列表' && !(dlg && dlg.contains(b)))
+  }
+  const pending = []
+  try {
+    const oldResp = { ok: true, found: true, logical_run_id: 'lr-a', records: [logicalAttempt('lr-a', 'dev', 1, { attempt_id: 'a1k1', outcome: 'READY', result: { summary: '版本A旧成果' } })], attempts: [] }
+    const newResp = { ok: true, found: true, logical_run_id: 'lr-a', records: [logicalAttempt('lr-a', 'dev', 2, { attempt_id: 'a2k1', outcome: 'READY', result: { summary: '版本B最新成果' } })], attempts: [] }
+    runState.logical['lr-a'] = { ...original, records_version: 'ver-A' }
+    runState.recordsHandler = () => new Promise((resolve) => pending.push(resolve))
+    runState.recordsListCalls.length = 0
+    await clickEl(container.querySelector('[data-vwf-nav="templates"]'), 4)
+    await openRunsTab()
+    await act(async () => { await flush(); await flush() })
+    await openTask('T-A1')
+    await act(async () => { await flush(); await flush() })
+    const nodeDev = () => nodeDirRows().find((r) => (r.textContent || '').includes('实现'))
+    await clickEl(nodeDev())
+    assert.equal(pending.length, 1, '首次打开详情发出请求 A')
+    const beforeB = callsFor('lr-a')
+    runState.logical['lr-a'] = { ...runState.logical['lr-a'], records_version: 'ver-B' }
+    await clickEl(dashboardRefreshButton(), 6)
+    await act(async () => { await flush(); await flush() })
+    assert.equal(pending.length, 2, '版本 A→B 发出请求 B')
+    // B 先返回（最新）
+    await act(async () => { pending[1](newResp); await flush(); await flush() })
+    await clickEl(nodeDev())
+    assert.ok(container.querySelector('.vwf-tab-panel').textContent.includes('版本B最新成果'), '最新版本 B 已展示')
+    // A 迟到返回（旧），不得覆盖 B
+    await act(async () => { pending[0](oldResp); await flush(); await flush() })
+    await clickEl(nodeDev())
+    assert.ok(container.querySelector('.vwf-tab-panel').textContent.includes('版本B最新成果'), '迟到的旧响应 A 不能覆盖 B')
+    assert.ok(!container.querySelector('.vwf-tab-panel').textContent.includes('版本A旧成果'), '旧记录不得回写')
+    // 版本稳定在 B 后，后续 tick 不应再次触发 records.list
+    await clickEl(dashboardRefreshButton(), 6)
+    await clickEl(dashboardRefreshButton(), 6)
+    assert.equal(callsFor('lr-a'), beforeB + 1, '版本稳定后 tick 不重复取记录')
+    await backToList()
+  } finally {
+    for (const r of pending) r({ ok: true, found: true, logical_run_id: 'lr-a', records: [], attempts: [] })
+    runState.recordsHandler = null
+    runState.logical['lr-a'] = original
+    runState.records['lr-a'] = origRecords
+    await closeWorkspace()
+  }
+})
+
+test('T2a 旧载荷无 records_version：每个轮询 tick 只读取一次 records.list（不再一次 tick 两次）', async () => {
+  const original = runState.logical['lr-a']
+  const callsFor = (id) => runState.recordsListCalls.filter((x) => x === id).length
+  const dashboardRefreshButton = () => {
+    const dlg = container.querySelector('dialog.vwf-editor-dialog[open]')
+    return Array.from(container.querySelectorAll('button'))
+      .find((b) => (b.textContent || '').trim() === '刷新列表' && !(dlg && dlg.contains(b)))
+  }
+  try {
+    const legacyRecord = { ...original }
+    delete legacyRecord.records_version
+    runState.logical['lr-a'] = legacyRecord
+    runState.recordsHandler = null
+    runState.recordsListCalls.length = 0
+    await clickEl(container.querySelector('[data-vwf-nav="templates"]'), 4)
+    await openRunsTab()
+    await act(async () => { await flush(); await flush() })
+    await openTask('T-A1')
+    await act(async () => { await flush(); await flush() })
+    const afterOpen = callsFor('lr-a')
+    assert.equal(afterOpen, 1, '旧载荷首次打开详情只取一次记录')
+    await clickEl(dashboardRefreshButton(), 6)
+    await act(async () => { await flush(); await flush() })
+    assert.equal(callsFor('lr-a'), afterOpen + 1, '旧载荷单个轮询 tick 只触发一次 records.list')
+    await clickEl(dashboardRefreshButton(), 6)
+    await act(async () => { await flush(); await flush() })
+    assert.equal(callsFor('lr-a'), afterOpen + 2, '旧载荷连续 tick 每 tick 恰好一次')
+    await backToList()
+  } finally {
+    runState.recordsHandler = null
     runState.logical['lr-a'] = original
     await closeWorkspace()
   }

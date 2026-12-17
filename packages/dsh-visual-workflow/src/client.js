@@ -4051,13 +4051,23 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       // T2a：records.list 按宿主下发的 records_version 门控——仅首次加载、手动刷新（wsTick）、
       // 上次失败重试或版本变化时才派生 records-host 子进程；终态与运行中空闲 tick 不再轮询。
       // 宿主未下发 records_version 时退回逐 tick 读取（与旧行为一致）。
-      const recordsGateRef = React.useRef({ lrId: null, version: null, wsTick: null, failed: false })
+      const recordsGateRef = React.useRef({ lrId: null, version: null, wsTick: null, failed: false, legacyTick: null })
+      const recordsReqSeqRef = React.useRef(0)
+      const lrIdRef = React.useRef(lrId)
+      lrIdRef.current = lrId
       const fetchRecords = React.useCallback(() => {
         if (!lrId) return
-        host.call('vwf.records.list', { logical_run_id: lrId }).then((r) => {
+        const seq = ++recordsReqSeqRef.current
+        const id = lrId
+        host.call('vwf.records.list', { logical_run_id: id }).then((r) => {
+          // T2a：并发请求（版本 A→B）逆序返回时，只允许最新请求更新记录与失败状态
+          if (seq !== recordsReqSeqRef.current || lrIdRef.current !== id) return
           if (r && r.ok) { recordsGateRef.current.failed = false; setRecs(r); setRecErr('') }
           else { recordsGateRef.current.failed = true; setRecErr(String((r && r.error) || 'unavailable')) }
-        }).catch((e) => { recordsGateRef.current.failed = true; setRecErr(String((e && e.message) || e)) })
+        }).catch((e) => {
+          if (seq !== recordsReqSeqRef.current || lrIdRef.current !== id) return
+          recordsGateRef.current.failed = true; setRecErr(String((e && e.message) || e))
+        })
       }, [lrId])
       React.useEffect(() => { fetchLr() }, [fetchLr, props.tick])
       React.useEffect(() => {
@@ -4068,14 +4078,17 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         const ver = lr && typeof lr.records_version === 'string' ? lr.records_version : null
         const idChanged = gate.lrId !== lrId
         const manual = gate.wsTick !== wsTick
-        // 宿主未下发 records_version（详情读取失败或旧载荷）时退回逐 tick 读取，与旧行为一致
+        // 宿主未下发 records_version（详情读取失败或旧载荷）时退回逐 tick 读取，与旧行为一致；
+        // 同一 tick 内详情返回的新对象不再重复触发，保证每个轮询 tick 最多一次。
         const legacy = ver === null && (!!lr || !!lrError)
+        const legacyDue = legacy && gate.legacyTick !== props.tick
         const failed = gate.failed === true
         const verChanged = ver !== null && ver !== gate.version
-        if (!(idChanged || manual || legacy || failed || verChanged)) return
+        if (!(idChanged || manual || legacyDue || failed || verChanged)) return
         gate.lrId = lrId
         gate.version = ver
         gate.wsTick = wsTick
+        gate.legacyTick = legacy ? props.tick : null
         fetchRecords()
       }, [lrId, wsTick, lr, lrError, props.tick, fetchRecords])
       React.useEffect(() => {

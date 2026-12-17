@@ -253,3 +253,26 @@ test('T2a records_version：fs.stat 缺 version 时回退为进程内文本长�
   fs._files.set(recFile, 'abcdeg')
   assert.notEqual(await read(), a, '同长度不同内容也能感知变化')
 })
+
+test('T2a records_version：探测异常（EIO）省略字段，不伪装成持续缺失', async () => {
+  const okRecordsHost = () => ({ ok: true, record_count: 0, committed: [] })
+  const { tool, handlers, fs } = env({ recordsHost: okRecordsHost, wsHost: wsHostStub })
+  await tool.execute({ templateId: 'records-spec', taskId: 'task-eio' })
+  await drain()
+  const read = async () => (await handlers.get('vwf.logicalRuns.get')({ logical_run_id: 'task-eio' })).record
+  const origStat = fs.stat.bind(fs)
+  fs.stat = async () => { const e = new Error('EIO: i/o failure'); e.code = 'EIO'; throw e }
+  const r1 = await read()
+  assert.equal(Object.hasOwn(r1, 'records_version'), false, 'stat 抛 EIO 时省略 records_version，让客户端降级读取')
+  // 文件存在但缺 version、读取文本也 EIO：同样省略，不能返回 missing
+  fs.stat = async () => ({ type: 'file' })
+  const origRead = fs.readText.bind(fs)
+  fs.readText = async () => { const e = new Error('EIO: read failure'); e.code = 'EIO'; throw e }
+  const r2 = await read()
+  assert.equal(Object.hasOwn(r2, 'records_version'), false, 'readText 抛 EIO 时省略 records_version')
+  // 确认真正不存在仍返回 missing
+  fs.stat = origStat; fs.readText = origRead
+  fs._files.set(DSH_HOME + '/visual-workflow/records/' + encodeURIComponent('task-eio') + '.json', '{"records":[]}')
+  fs.stat = async () => undefined
+  assert.equal((await read()).records_version, 'missing', '确认路径不存在才返回 missing')
+})
