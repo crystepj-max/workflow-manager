@@ -1802,6 +1802,9 @@ return {
           Object.assign(row, lj)
           // #75 S-4：只读看板投影（lifecycle 已在 join；此处补预算/快照/最近结果/最近事件）
           row.dashboard = dashOf(lj.logical_run_id)
+          // T2d：行级逻辑摘要（看板列表不再逐行调 vwf.logicalRuns.get 预取）
+          const lrec = logicalRuns.get(lj.logical_run_id)
+          if (lrec && projKernel && typeof projKernel.logicalSummaryOf === 'function') row.logical_summary = projKernel.logicalSummaryOf(lrec)
         }
         return row
       })

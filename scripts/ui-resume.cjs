@@ -1,6 +1,7 @@
 // WFM-67：界面续跑边界。身份仅取原 Run 的冻结配置；执行复用宿主 wf_run。
 // 不启动模型、不签发 Proof、不猜测或创建 Agent。每个插件加载实例有自己的提交锁。
 'use strict'
+const { logicalSummaryOf } = require('./dashboard-projection.cjs')
 
 const pending = new Map()
 const foreground = new Map()
@@ -267,6 +268,7 @@ function unstartedRuns(records) {
     id: 'logical:' + r.logical_run_id, logical_run_id: r.logical_run_id, taskId: r.task_id,
     workflowId: r.template_id, name: r.title, status: 'BLOCKED', logical_state: 'BLOCKED',
     reason: r.lifecycle.reason.code, startedAt: r.created_at, segment: null, segment_count: 0, execution_not_started: true,
+    logical_summary: logicalSummaryOf(r),
   }))
 }
 

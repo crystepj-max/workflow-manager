@@ -114,7 +114,25 @@ function makeRuntime(opts) {
         return { roles: ROLES }
       case 'vwf.runs.list':
         // #75 S-4：看板行挂载级样本（options.s4Runs 注入，行为真实 RPC 同形状）
-        return { runs: (options.s4Runs || []).map((r) => ({ ...r })) }
+        // T2d：行级 logical_summary 随 runs.list 下发（从 options.s4Lr 派生，同宿主口径）
+        return {
+          runs: (options.s4Runs || []).map((r) => {
+            const rec = options.s4Lr && r.logical_run_id ? options.s4Lr[r.logical_run_id] : null
+            if (!rec) return { ...r }
+            const ws = rec.workspace || null
+            return {
+              ...r,
+              logical_summary: {
+                title: rec.title || '', updated_at: rec.updated_at || null,
+                lifecycle_state: rec.lifecycle && rec.lifecycle.state ? String(rec.lifecycle.state) : '',
+                completion_type: rec.completion && rec.completion.type ? String(rec.completion.type) : '',
+                outcomes: [], isolation_guarantee: rec.isolation_guarantee || 'unknown',
+                workspace: ws ? { workspace_id: ws.workspace_id || null, workspace_path: ws.workspace_path || null, source_path: ws.source_path || null, mode: ws.mode || ws.workspace_mode || null } : null,
+                rework: { max_attempts: 0, segment_scan: false },
+              },
+            }
+          }),
+        }
       case 'vwf.logicalRuns.get':
         if (options.s4Lr && options.s4Lr[args.logical_run_id]) return { found: true, record: JSON.parse(JSON.stringify(options.s4Lr[args.logical_run_id])) }
         return { found: false, record: null }

@@ -162,6 +162,43 @@ const runState = {
   controlCalls: [],
   controlFail: false,
   runs: [],
+  logicalRunsCalls: [],
+  runsListCalls: 0,
+}
+// T2d 夹具：与宿主 logicalSummaryOf 同口径，从完整逻辑运行记录派生行级摘要（runs.list 行携带）
+function testLogicalSummaryOf(rec) {
+  if (!rec) return null
+  const ws = rec.workspace && typeof rec.workspace === 'object' ? rec.workspace : null
+  const outcomes = []
+  const bo = rec.business_outcomes || {}
+  for (const k of Object.keys(bo)) {
+    const v = bo[k] && bo[k].outcome
+    if (v === undefined || v === null) continue
+    const s = String(v)
+    if (outcomes.indexOf(s) < 0) outcomes.push(s)
+  }
+  outcomes.sort()
+  let maxAttempts = 0
+  let segmentScan = false
+  const counts = new Map()
+  for (const a of rec.node_attempts || []) {
+    if (!a) continue
+    if (a.evidence_source === 'segment_scan') { segmentScan = true; break }
+    if (!a.node) continue
+    const n = (counts.get(a.node) || 0) + 1
+    counts.set(a.node, n)
+    if (n > maxAttempts) maxAttempts = n
+  }
+  return {
+    title: rec.title || '',
+    updated_at: rec.updated_at || null,
+    lifecycle_state: rec.lifecycle && rec.lifecycle.state ? String(rec.lifecycle.state) : '',
+    completion_type: rec.completion && rec.completion.type ? String(rec.completion.type) : '',
+    outcomes,
+    isolation_guarantee: rec.isolation_guarantee || 'unknown',
+    workspace: ws ? { workspace_id: ws.workspace_id || null, workspace_path: ws.workspace_path || null, source_path: ws.source_path || null, mode: ws.mode || ws.workspace_mode || null } : null,
+    rework: { max_attempts: maxAttempts, segment_scan: segmentScan },
+  }
 }
 
 // ── Logical Run lr-a：两段 + 返工（实现 2 次 / 检查退回 1 次）──
@@ -551,10 +588,19 @@ function makeRuntime() {
           ],
           cached: false,
         }
-      case 'vwf.runs.list':
-        return { runs: runState.runs }
+      case 'vwf.runs.list': {
+        runState.runsListCalls += 1
+        return {
+          runs: runState.runs.map((r) => {
+            if (r.logical_summary) return r
+            const rec = r.logical_run_id ? runState.logical[r.logical_run_id] : null
+            return rec ? Object.assign({}, r, { logical_summary: testLogicalSummaryOf(rec) }) : r
+          }),
+        }
+      }
       case 'vwf.logicalRuns.get': {
         const id = String((args && args.logical_run_id) || '')
+        runState.logicalRunsCalls.push(id)
         if (runState.logicalDeferred[id]) return runState.logicalDeferred[id]
         if (runState.logicalReject === id) return Promise.reject(new Error('rpc timeout'))
         if (runState.logicalUnavailable === id) return { found: false, record: null }
@@ -4353,6 +4399,25 @@ test('WFM-616 完整经过扇出子任务按批次分组归位（跨段与同段
     runState.logical['lr-g'] = original
     runState.records['lr-g'] = records
   }
+})
+
+test('T2d 看板列表：行级 logical_summary 直接展示分组/标题，刷新不再触发 logicalRuns.get 预取', async () => {
+  await openRunsTab()
+  // 列表行数据全部来自 runs.list 行上的 logical_summary
+  assert.ok(container.textContent.includes('工作空间A'), '按摘要中的 workspace 分组：' + container.textContent.slice(0, 300))
+  assert.ok(container.textContent.includes('工作流界面改版'), '标题来自摘要')
+  // 稳定后清零计数：Dashboard 的列表刷新（多轮轮询）不得再产生 logicalRuns.get
+  runState.logicalRunsCalls.length = 0
+  const listBefore = runState.runsListCalls
+  const refreshBtns = () => Array.from(container.querySelectorAll('button')).filter((b) => (b.textContent || '').trim() === '刷新列表' && !b.closest('dialog'))
+  await clickEl(refreshBtns()[0], 8)
+  await clickEl(refreshBtns()[0], 8)
+  assert.ok(runState.runsListCalls >= listBefore + 2, '列表刷新确实重新拉取 runs.list：' + (runState.runsListCalls - listBefore))
+  assert.equal(runState.logicalRunsCalls.length, 0, '看板列表刷新/分组不再逐行调用 logicalRuns.get：' + JSON.stringify(runState.logicalRunsCalls))
+  // 打开详情才由 RunDetail 自己读取完整逻辑记录（与列表摘要解耦）
+  await openTask('T-A1')
+  assert.ok(runState.logicalRunsCalls.includes('lr-a'), '打开详情后 RunDetail 读取完整逻辑记录')
+  await backToList()
 })
 
 test('清理：卸载冒烟测试根节点', async () => {
