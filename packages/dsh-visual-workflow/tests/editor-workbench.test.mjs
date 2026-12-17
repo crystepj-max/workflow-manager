@@ -2267,3 +2267,54 @@ test('T2b 布局只计算一次：Editor 透传 wbLayout，Canvas 与 StepNaviga
     delete globalThis.__vwfLayoutCalls
   }
 })
+
+test('T2c JSON 页签隐藏时惰性物化：画布编辑不做整图格式化序列化，切入页签按需生成且非法现场保留', async () => {
+  globalThis.__vwfPrettyCalls = 0
+  const countPretty = (s) => 'const JSON = { parse: globalThis.JSON.parse,'
+    + ' stringify: (v, r, space) => {'
+    + ' if (space === 2 && v && typeof v === "object" && Array.isArray(v.nodes)) globalThis.__vwfPrettyCalls = (globalThis.__vwfPrettyCalls || 0) + 1;'
+    + ' return globalThis.JSON.stringify(v, r, space); } };\n' + s
+  const { container } = await mountPage({
+    dsl: JSON.parse(JSON.stringify(DIAG_DSL)),
+    list: [{ id: 'wf-diag', name: '诊断与修复', description: '', builtin: false, dsl: JSON.parse(JSON.stringify(DIAG_DSL)) }],
+    patchSrc: countPretty,
+  })
+  const jsonTab = () => Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'JSON')
+  const canvasTab = () => Array.from(container.querySelectorAll('button')).find((b) => b.textContent === '画布')
+  const jsonArea = () => container.querySelector('textarea.vwf-json-edit')
+  try {
+    const editor = await openEditor(container)
+    assert.equal(globalThis.__vwfPrettyCalls, 0, '打开编辑器停在画布页签：不得为隐藏的 JSON 页签物化整图')
+    // 画布侧连续结构编辑：每次都不应做 JSON.stringify(wf, null, 2)
+    await act(async () => { byText(editor, '新增节点').click(); await flush(); await flush() })
+    await act(async () => { byText(editor, '新增节点').click(); await flush(); await flush() })
+    assert.equal(globalThis.__vwfPrettyCalls, 0, '画布页签编辑期间隐藏 JSON 页签不序列化整图')
+    // 切入 JSON 页签：才按需物化，内容为当前最新结构
+    await act(async () => { jsonTab().click(); await flush(); await flush() })
+    assert.ok(globalThis.__vwfPrettyCalls >= 1, '切入 JSON 页签时按需生成草稿')
+    const firstText = jsonArea().value
+    assert.ok(firstText.includes('\n'), 'JSON 草稿为可读格式（缩进 2）')
+    assert.equal(JSON.parse(firstText).nodes.length, DIAG_DSL.nodes.length + 2, '草稿包含画布新增的节点')
+    // 切回画布继续编辑：草稿作废且不重新序列化；再切回 JSON 得到最新内容
+    await act(async () => { canvasTab().click(); await flush() })
+    const callsAfterFirstMaterialize = globalThis.__vwfPrettyCalls
+    await act(async () => { byText(editor, '新增节点').click(); await flush(); await flush() })
+    assert.equal(globalThis.__vwfPrettyCalls, callsAfterFirstMaterialize, '画布编辑不因旧草稿作废而立即重新序列化')
+    await act(async () => { jsonTab().click(); await flush(); await flush() })
+    assert.equal(JSON.parse(jsonArea().value).nodes.length, DIAG_DSL.nodes.length + 3, '再次切入 JSON 页签反映最新节点数')
+    // 非法 JSON 现场：JSON → 画布 → JSON（画布无编辑）必须原样保留
+    await act(async () => {
+      const textarea = jsonArea()
+      const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value').set
+      setter.call(textarea, '{"nodes":')
+      textarea.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+      await flush(); await flush()
+    })
+    await act(async () => { canvasTab().click(); await flush(); await flush() })
+    await act(async () => { jsonTab().click(); await flush(); await flush() })
+    assert.equal(jsonArea().value, '{"nodes":', '无画布编辑时非法 JSON 现场保留')
+    await act(async () => { byText(editor, '关闭').click(); await flush() })
+  } finally {
+    delete globalThis.__vwfPrettyCalls
+  }
+})

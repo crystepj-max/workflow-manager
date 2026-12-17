@@ -2831,7 +2831,9 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const [visibleTerminals, setVisibleTerminals] = React.useState([])
       const [fieldErrors, setFieldErrors] = React.useState({})
       const [invalidNodeIds, setInvalidNodeIds] = React.useState(new Set())
-      const [jsonDraft, setJsonDraft] = React.useState(() => JSON.stringify(wf, null, 2))
+      // T2c：JSON 草稿惰性物化——画布页签隐藏时保持 null，不执行整图 JSON.stringify(wf, null, 2)；
+// 切入 JSON 页签或保存/撤销需要时才生成草稿文本（非法 JSON 现场在已物化时继续保留）。
+      const [jsonDraft, setJsonDraft] = React.useState(null)
       const [jsonError, setJsonError] = React.useState(null)
       const [pendingValidation, setPendingValidation] = React.useState(null)
       const [dialogOpen, setDialogOpen] = React.useState(false)
@@ -2868,16 +2870,24 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const HISTORY_MAX = 50
       const HISTORY_DEBOUNCE_MS = 400
       const edgeSigOf = (edge) => edge ? JSON.stringify({ from: edge.from || '', to: edge.to || '', on: edge.on || '', when: edge.when || '' }) : null
+      // T2c：惰性捕获——隐藏 JSON 页签时只保存 DSL 快照引用，不在每次编辑时做整图序列化；
+      // 只有真实进入历史栈（debounce 落定 / 结构变更立即入栈 / undo-redo）时才按需序列化。
       const captureBefore = (beforeDsl, beforeJson, beforeJsonError) => ({
-        json: beforeJson != null ? beforeJson : JSON.stringify(beforeDsl),
+        json: beforeJson != null ? beforeJson : null,
+        dsl: beforeJson != null ? null : beforeDsl,
         jsonError: beforeJsonError || null,
         selNode: selectedNodeId,
         selEdgeSig: edgeSigOf(selectedEdgeIndex !== null && wf.edges && wf.edges[selectedEdgeIndex] ? wf.edges[selectedEdgeIndex] : null),
       })
+      const entryJson = (entry) => {
+        if (entry.json != null) return entry.json
+        if (entry._json == null) entry._json = JSON.stringify(entry.dsl)
+        return entry._json
+      }
       const pushHistoryEntry = (entry) => {
         const h = historyRef.current
         const prev = h.past[h.past.length - 1]
-        if (prev && prev.json === entry.json && prev.jsonError === entry.jsonError) return
+        if (prev && prev.jsonError === entry.jsonError && entryJson(prev) === entryJson(entry)) return
         if (h.past.length >= HISTORY_MAX) h.past.shift()
         h.past.push(entry)
         h.future = []
@@ -2912,18 +2922,25 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         }, HISTORY_DEBOUNCE_MS)
       }
       const applySnapshot = (entry) => {
-        setJsonDraft(entry.json)
+        const text = entry.json != null ? entry.json : null
+        // 草稿快照（含非法 JSON 现场）原样恢复；隐藏页签下的 DSL 快照不物化，切回 JSON 时按当前模型生成
+        setJsonDraft(text !== null ? text : (tab === 'json' ? JSON.stringify(entry.dsl, null, 2) : null))
         setJsonError(entry.jsonError || null)
         setFieldErrors({})
         setInvalidNodeIds(new Set())
         setLiveErrors([])
         setLiveWarnings([])
-        let parsed
-        try { parsed = JSON.parse(entry.json) } catch (e) {
-          // 非法 JSON 中间态：只恢复草稿文案，图模型保持当前合法态（与编辑时一致）
-          return
+        let snapshot
+        if (text !== null) {
+          let parsed
+          try { parsed = JSON.parse(text) } catch (e) {
+            // 非法 JSON 中间态：只恢复草稿文案，图模型保持当前合法态（与编辑时一致）
+            return
+          }
+          snapshot = normalizeEntry(parsed)
+        } else {
+          snapshot = normalizeEntry(entry.dsl)
         }
-        const snapshot = normalizeEntry(parsed)
         setWf(snapshot)
         const nodeStillExists = !!entry.selNode && (snapshot.nodes || []).some(n => n.id === entry.selNode)
         if (nodeStillExists) {
@@ -3017,7 +3034,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         setLiveErrors([])
         setLiveWarnings([])
         setWf(normalized)
-        setJsonDraft(JSON.stringify(normalized, null, 2))
+        // T2c：模型已变化 → 作废已物化的 JSON 草稿（隐藏时不再每次编辑都序列化，切到 JSON 页签时再生成）
+        setJsonDraft(null)
         scheduleValidate(normalized)
       }
       React.useEffect(() => () => {
@@ -3122,7 +3140,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         let toSave = wf
         if (tab === 'json') {
           let parsed = null
-          try { parsed = JSON.parse(jsonDraft) } catch (e) { parsed = null }
+          try { parsed = JSON.parse(jsonDraft || '') } catch (e) { parsed = null }
           if (!parsed || !Array.isArray(parsed.nodes)) {
             setJsonError(t('outputSchemaInvalid'))
             return
@@ -3150,7 +3168,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         }
         setFieldErrors({})
         setInvalidNodeIds(new Set())
-        if (r.dsl) { setWf(r.dsl); setJsonDraft(JSON.stringify(r.dsl, null, 2)) }
+        if (r.dsl) { setWf(r.dsl); setJsonDraft(tab === 'json' ? JSON.stringify(r.dsl, null, 2) : null) }
         props.onSaved(r.id)
       }
 
@@ -3167,7 +3185,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         setInvalidNodeIds(invalid)
         if (pendingValidation.sanitized) {
           setWf(pendingValidation.sanitized)
-          setJsonDraft(JSON.stringify(pendingValidation.sanitized, null, 2))
+          setJsonDraft(tab === 'json' ? JSON.stringify(pendingValidation.sanitized, null, 2) : null)
         }
         const first = (pendingValidation.errors || []).find(e2 => e2.nodeId || (e2.nodeIds && e2.nodeIds.length) || e2.edgeIndex !== undefined)
         if (first) {
@@ -3193,6 +3211,17 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             setWf(next)
           }
         } catch (e) { /* 保留草稿，保存时报错 */ }
+      }
+      // T2c：切入 JSON 页签时才物化草稿；已有草稿（含非法 JSON 现场）在未编辑画布时原样保留
+      const switchTab = (next) => {
+        if (next === 'json') {
+          if (readOnlyStructure) return
+          if (jsonDraft === null) {
+            setJsonDraft(JSON.stringify(wf, null, 2))
+            setJsonError(null)
+          }
+        }
+        setTab(next)
       }
 
       return h('div', null,
@@ -3326,11 +3355,11 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                     h('button', { className: 'vwf-btn sm ghost vwf-history-btn', disabled: !canRedo, title: t('redo'), onClick: redo }, '↷')
                   ),
                   h('div', { className: rowClass, style: { gap: 2 } },
-                    h('button', { className: smallButtonClass + (tab === 'canvas' ? ' primary' : ''), onClick: () => setTab('canvas') }, t('canvas')),
+                    h('button', { className: smallButtonClass + (tab === 'canvas' ? ' primary' : ''), onClick: () => switchTab('canvas') }, t('canvas')),
                     h('button', {
                       className: smallButtonClass + (tab === 'json' ? ' primary' : ''),
                       disabled: readOnlyStructure, title: readOnlyStructure ? t('wbBuiltinStructureReadonly') : '',
-                      onClick: () => { if (!readOnlyStructure) setTab('json') },
+                      onClick: () => switchTab('json'),
                     }, 'JSON')
                   ),
                   h('button', {
