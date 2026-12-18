@@ -308,6 +308,40 @@ return {
       if (fs === undefined) return false
       try { const info = await fs.stat(await fs.resolve(path)); return !!(info && info.type === 'file') } catch (e) { return false }
     }
+    // T2a：records 文件版本令牌（路径口径与 scripts/records-host.mjs fileOf 一致）。
+    // 真实 fs 的 version 含 dev/inode/size/mtimeNs/ctimeNs，天然覆盖外部进程原子替换与宿主重启；
+    // 仅在缺失 version 时退化为进程内读文本的长度+哈希；文件不存在返回稳定哨兵 'missing'。
+    function recordsFileOf(dir, id) { return dir + '/' + encodeURIComponent(String(id)) + '.json' }
+    function recordsTextVersion(text) {
+      let h = 2166136261 >>> 0
+      for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0 }
+      return 't:' + text.length + ':' + h.toString(16)
+    }
+    function isNotFoundError(e) {
+      const code = String((e && e.code) || '')
+      const msg = String((e && e.message) || e || '')
+      return code === 'ENOENT' || code === 'ENOTDIR' || /^(ENOENT|ENOTDIR)\b/.test(msg)
+    }
+    // 只有确认文件/路径不存在时才返回稳定哨兵 'missing'；其他无法确定的情况（如 EIO）
+    // 返回 null，调用方省略该字段，让客户端按旧行为逐 tick 降级读取，避免把异常当成持续缺失而漏刷。
+    async function recordsVersionOf(id) {
+      let d = null
+      if (fs !== undefined) { try { d = await homeDirs() } catch (e) { return null } }
+      if (!d) return null
+      try {
+        const target = await fs.resolve(recordsFileOf(d.recordsDir, id))
+        let info
+        try { info = await fs.stat(target) } catch (e) { return isNotFoundError(e) ? 'missing' : null }
+        if (!info) return 'missing'
+        if (info.type !== 'file') return null
+        if (typeof info.version === 'string' && info.version) {
+          return typeof info.size === 'number' ? info.version + ':' + info.size : info.version
+        }
+        try {
+          return recordsTextVersion(await fs.readText(target))
+        } catch (e) { return isNotFoundError(e) ? 'missing' : null }
+      } catch (e) { return isNotFoundError(e) ? 'missing' : null }
+    }
 
     // ── 内核与资产加载：唯一来源 = 插件 dist/ ────────────────────────────────
     // 静态 bundle 可直接注入已加载模块（__VWF_KERNELS__，真 import，零 eval）；动态闭包
@@ -726,7 +760,8 @@ return {
       label: '逻辑运行摘要',
       dirKey: 'logicalRunsDir',
       touch: (rec) => { rec.updated_at = Date.now() },
-      serialize: (rec) => logicalRunPayload(rec),
+      // 落盘摘要不携带瞬时 records_version（该字段只随 RPC 读取载荷下发）
+      serialize: async (rec) => (await proj()).logicalRunPayload(rec),
     })
     const logicalRuns = logicalStore.records
     const logicalRunByEngineRun = new Map() // 引擎运行 id → logical_run_id（段反查，看板 join 用）
@@ -939,7 +974,12 @@ return {
       return null
     }
     async function logicalRunPayload(rec) {
-      return (await proj()).logicalRunPayload(rec)
+      const payload = (await proj()).logicalRunPayload(rec)
+      // T2a：客户端按该版本令牌决定是否调用 vwf.records.list（免去每 3 秒派生 records-host 子进程）
+      // 版本无法确定（null）时省略字段，客户端沿用旧载荷降级读取，不把探测异常当成持续缺失。
+      const recVersion = await recordsVersionOf(rec.logical_run_id)
+      if (recVersion !== null) payload.records_version = recVersion
+      return payload
     }
     // 队列实现收敛于 logicalStore（LOC-004）；保留原函数名作为薄委托，11 个调用点零改动
     function requestLogicalPersist(id) { logicalStore.persist(id) }

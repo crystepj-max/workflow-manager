@@ -180,3 +180,82 @@ test('W5b artifacts.ingest：records host 不可用时 legacy 行为不受影响
   assert.equal(res.formalRecords.length, 1)
   assert.equal(res.store_committed, null)
 })
+
+// T2a：客户端按 records_version 门控 vwf.records.list（免每个 3 秒 tick 派生 records-host 子进程）。
+test('T2a vwf.logicalRuns.get 下发 records_version：缺失哨兵 → 出现 → 变化 → 同版本稳定（含 host 重启）', async () => {
+  const okRecordsHost = () => ({ ok: true, record_count: 0, committed: [] })
+  const { tool, handlers, fs } = env({ recordsHost: okRecordsHost, wsHost: wsHostStub })
+  const out = JSON.parse(await tool.execute({ templateId: 'records-spec', taskId: 'task-ver' }))
+  assert.equal(out.stopReason, 'completed')
+  await drain()
+  const recFile = DSH_HOME + '/visual-workflow/records/' + encodeURIComponent('task-ver') + '.json'
+  assert.equal(fs._files.has(recFile), false)
+  const read = (h) => h.get('vwf.logicalRuns.get')({ logical_run_id: 'task-ver' }).then((r) => r.record)
+  assert.equal((await read(handlers)).records_version, 'missing', '文件不存在时返回稳定哨兵')
+  assert.equal(Object.hasOwn(readLogical(fs, 'task-ver'), 'records_version'), false, '落盘摘要不写入瞬时的 records_version')
+  assert.equal((await read(handlers)).records_version, 'missing', '文件未出现前哨兵保持稳定')
+  fs._files.set(recFile, '{"records":[]}')
+  const r2 = await read(handlers)
+  assert.equal(r2.records_version, 'v' + '{"records":[]}'.length, '文件出现后版本来自 fs.stat().version')
+  assert.equal((await read(handlers)).records_version, r2.records_version, '未变化时版本稳定（空闲 tick 不触发刷新）')
+  fs._files.set(recFile, '{"records":[{"n":1}]}')
+  const r3 = await read(handlers)
+  assert.notEqual(r3.records_version, r2.records_version, '外部进程写入后版本变化')
+  // host 重启：同一磁盘文件返回同一版本（不漏更也不重复刷新），后续写入仍能感知
+  const restarted = loadHost({
+    fs,
+    subprocess: makeIsolatedSubprocess({ fs, compileScript: '//MOCK-SCRIPT', recordsHost: okRecordsHost, wsHost: wsHostStub }),
+    sandboxPolicy,
+    workflowEngine: { start: () => ({ id: 'run-restart', result: Promise.resolve({ stopReason: 'completed', value: RUN_VALUE, agentsStarted: 0 }) }) },
+    agents: { requireInitiator: () => ({}) },
+  })
+  const rr = await restarted.handlers.get('vwf.logicalRuns.get')({ logical_run_id: 'task-ver' })
+  assert.equal(rr.record.records_version, r3.records_version, 'host 重启后版本令牌与重启前一致')
+  fs._files.set(recFile, '{"records":[{"n":2}],"x":1}')
+  const rr2 = await restarted.handlers.get('vwf.logicalRuns.get')({ logical_run_id: 'task-ver' })
+  assert.notEqual(rr2.record.records_version, r3.records_version, '重启后磁盘文件变化仍能触发版本变化')
+})
+
+test('T2a records_version：fs.stat 缺 version 时回退为进程内文本长度+哈希', async () => {
+  const okRecordsHost = () => ({ ok: true, record_count: 0, committed: [] })
+  const { tool, handlers, fs } = env({ recordsHost: okRecordsHost, wsHost: wsHostStub })
+  await tool.execute({ templateId: 'records-spec', taskId: 'task-fb' })
+  await drain()
+  const origStat = fs.stat.bind(fs)
+  fs.stat = async (t) => {
+    const info = await origStat(t)
+    return info && info.type === 'file' ? { type: 'file' } : info
+  }
+  const recFile = DSH_HOME + '/visual-workflow/records/' + encodeURIComponent('task-fb') + '.json'
+  const read = async () => (await handlers.get('vwf.logicalRuns.get')({ logical_run_id: 'task-fb' })).record.records_version
+  assert.equal(await read(), 'missing')
+  fs._files.set(recFile, 'abcdef')
+  const a = await read()
+  assert.match(a, /^t:6:/, '缺 version 时用长度+纯 JS 哈希作为令牌：' + a)
+  assert.equal(await read(), a, '同内容版本稳定')
+  fs._files.set(recFile, 'abcdeg')
+  assert.notEqual(await read(), a, '同长度不同内容也能感知变化')
+})
+
+test('T2a records_version：探测异常（EIO）省略字段，不伪装成持续缺失', async () => {
+  const okRecordsHost = () => ({ ok: true, record_count: 0, committed: [] })
+  const { tool, handlers, fs } = env({ recordsHost: okRecordsHost, wsHost: wsHostStub })
+  await tool.execute({ templateId: 'records-spec', taskId: 'task-eio' })
+  await drain()
+  const read = async () => (await handlers.get('vwf.logicalRuns.get')({ logical_run_id: 'task-eio' })).record
+  const origStat = fs.stat.bind(fs)
+  fs.stat = async () => { const e = new Error('EIO: i/o failure'); e.code = 'EIO'; throw e }
+  const r1 = await read()
+  assert.equal(Object.hasOwn(r1, 'records_version'), false, 'stat 抛 EIO 时省略 records_version，让客户端降级读取')
+  // 文件存在但缺 version、读取文本也 EIO：同样省略，不能返回 missing
+  fs.stat = async () => ({ type: 'file' })
+  const origRead = fs.readText.bind(fs)
+  fs.readText = async () => { const e = new Error('EIO: read failure'); e.code = 'EIO'; throw e }
+  const r2 = await read()
+  assert.equal(Object.hasOwn(r2, 'records_version'), false, 'readText 抛 EIO 时省略 records_version')
+  // 确认真正不存在仍返回 missing
+  fs.stat = origStat; fs.readText = origRead
+  fs._files.set(DSH_HOME + '/visual-workflow/records/' + encodeURIComponent('task-eio') + '.json', '{"records":[]}')
+  fs.stat = async () => undefined
+  assert.equal((await read()).records_version, 'missing', '确认路径不存在才返回 missing')
+})
