@@ -530,7 +530,8 @@ test('④ 签收后：主干前进不再判红（死锁解除），detail 说明
     base_ref: 'main', base_commit: base, work_branch: 'dev-r1', current_head: head,
     stage: 'human_acceptance', attempt: 1,
   }
-  const env = (t, stage, payload) => ({ record_type: t, record_version: 'v0.1.8', created_at: '2026-08-31T00:00:00Z', produced_by: 'x', run: { ...run, stage }, payload })
+  // ⑨ 要求 review/test 与 dev 异源：produced_by 不能相同
+  const env = (t, stage, payload, producedBy = 'x') => ({ record_type: t, record_version: 'v0.1.8', created_at: '2026-08-31T00:00:00Z', produced_by: producedBy, run: { ...run, stage }, payload })
   const records = {
     'requirements_baseline.json': env('requirements_baseline', 'requirements', {
       goal: 'g', scope: { include: [], exclude: [] }, acceptance: ['A'], gaps: [], status: 'confirmed',
@@ -972,3 +973,102 @@ function isTreeAtRevisionForTest(cwd, rev, path) {
     return execFileSync('git', ['cat-file', '-t', `${rev}:${path}`], { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() === 'tree'
   } catch { return false }
 }
+
+// —— WFM-73：调用方显式指定时点（timepoint）与注入待写记录 ——
+// 背景：写入路径必须注入「本轮待写 decided payload」才能让 ⑫⑬⑭ 生效；但注入 decided 会被
+// 自动分流当成「已签收」→ ④ 转快照口径 → 签收那一刻失去实况校验。故引擎须允许调用方指定时点。
+function buildSignoffFixture() {
+  const root = makeGitRepo()
+  const base = commitFiles(root, { 'keep.mjs': 'k' }, 'base')
+  const head = commitFiles(root, { 'keep.mjs': 'k2' }, 'dev work')
+  // target 前进到另一个提交（与 base 不同）：签收前口径必须判红，签收后口径不因普通前进判红
+  const target = commitFiles(root, { 'unrelated.mjs': 'u' }, 'main moves on')
+  const runDir = join(root, '.agent-runs', 'r1')
+  mkdirSync(runDir, { recursive: true })
+  const run = {
+    run_id: 'r1', issue_or_task_identity: '#1', workspace_id: 'w', repository: 'r',
+    base_ref: 'main', base_commit: base, work_branch: 'dev-r1', current_head: head,
+    stage: 'human_acceptance', attempt: 1,
+  }
+  // ⑨ 要求 review/test 与 dev 异源：produced_by 不能相同
+  const env = (t, stage, payload, producedBy = 'x') => ({ record_type: t, record_version: 'v0.1.8', created_at: '2026-08-31T00:00:00Z', produced_by: producedBy, run: { ...run, stage }, payload })
+  const records = {
+    'requirements_baseline.json': env('requirements_baseline', 'requirements', {
+      goal: 'g', scope: { include: [], exclude: [] }, acceptance: ['A'], gaps: [], status: 'confirmed',
+      outcome: 'baseline_ready', baseline_revision: 'v1', human_confirmation: { confirmed_by: 'h', confirmed_at: '2026-08-31T00:00:00Z' },
+    }),
+    'design_package.json': env('design_package', 'design', { summary: 's', outcome: 'package_ready', decision_required: false }),
+    'dev_handoff.json': env('dev_handoff', 'dev', {
+      summary: 's', outcome: 'handoff_ready', changes: [{ area: 'keep.mjs' }], self_check: [{ check: 'c', result: 'pass' }],
+    }, 'dev:1'),
+    'review_proof.a1.json': env('review_proof', 'review', { verdict: 'approve', findings: [], verified_branch: 'dev-r1', verified_head: head, independent_session: true }, 'review:1'),
+    'test_proof.a1.json': env('test_proof', 'test', {
+      verdict: 'pass', acceptance_mapping: [{ acceptance_item: 'A', result: 'pass' }],
+      findings: [], verified_branch: 'dev-r1', verified_head: head, independent_session: true,
+    }, 'test:1'),
+  }
+  const assembled = {
+    requirements_baseline_ref: 'requirements_baseline.json',
+    design_package_ref: 'design_package.json',
+    dev_handoff_ref: 'dev_handoff.json',
+    review_proof_ref: 'review_proof.a1.json',
+    test_proof_ref: 'test_proof.a1.json',
+    integration_checkpoint: { target_ref: 'main', target_head_at_check: base, target_advanced: false, proofs_state: 'still_valid' },
+  }
+  // 盘上留 awaiting_decision（签收动作发生前磁盘的常态）
+  records['acceptance_package.a1.json'] = env('acceptance_package', 'human_acceptance', { status: 'awaiting_decision', assembled })
+  writeFileSync(join(runDir, 'run.json'), JSON.stringify(run, null, 2))
+  writeFileSync(join(runDir, 'index.json'), JSON.stringify({ acceptance_package: 'acceptance_package.a1.json' }, null, 2))
+  for (const [f, rec] of Object.entries(records)) writeFileSync(join(runDir, f), JSON.stringify(rec, null, 2))
+  // 本轮待写的 decided 验收包（尚未落盘）
+  const pending = env('acceptance_package', 'human_acceptance', {
+    status: 'decided', decision: 'accept', decided_by: 'human:u', decided_at: '2099-01-01T00:00:00Z',
+    verified_branch: 'dev-r1', verified_head: head, assembled,
+  })
+  return { root, runDir, run, head, target, base, pending, records }
+}
+
+test('WFM-73：注入待写 decided + timepoint=live → 仍按实况判（checkpoint 过期判红）', () => {
+  const { runDir, head, target, pending } = buildSignoffFixture()
+  const live = { head, branch: 'dev-r1', targetHead: target }
+  // 自动分流（既有默认）会因 status=decided 走快照 → 本条不判红（这就是必须显式指定时点的原因）
+  const auto = verifyEvidenceChain(runDir, { live, acceptancePackage: pending })
+  assert.equal(auto.ok, true, '默认自动分流对注入的 decided 包按快照判定')
+
+  // 调用方显式要 live → 必须按实况判，target 已前进即判红
+  const forced = verifyEvidenceChain(runDir, { live, acceptancePackage: pending, timepoint: 'live' })
+  const c4 = forced.checks.find(c => c.id === '④')
+  assert.equal(c4.ok, false)
+  assert.match(c4.detail, /checkpoint 过期/)
+  assert.equal(forced.ok, false)
+})
+
+test('WFM-73：注入 decided + timepoint=snapshot → 收口口径（普通前进不判红）', () => {
+  const { runDir, head, target, pending } = buildSignoffFixture()
+  const r = verifyEvidenceChain(runDir, { live: { head, branch: 'dev-r1', targetHead: target }, acceptancePackage: pending, timepoint: 'snapshot' })
+  const c4 = r.checks.find(c => c.id === '④')
+  assert.equal(c4.ok, true, JSON.stringify(c4))
+  assert.match(c4.detail, /按签收时点快照判定/)
+})
+
+test('WFM-73：注入 runState 后不再因盘上 run.json 落后而误报', () => {
+  const { runDir, run, head, target, pending } = buildSignoffFixture()
+  // 盘上 run.json 的 current_head 仍是 head；注入一份「已刷新到实况」的 run
+  const moved = commitFiles(join(runDir, '..', '..'), { 'keep.mjs': 'k3' }, 'work after last record')
+  const refreshed = { ...run, current_head: moved }
+  const stale = verifyEvidenceChain(runDir, { live: { head: moved, branch: 'dev-r1', targetHead: target }, acceptancePackage: pending, timepoint: 'live', runState: run })
+  assert.match(stale.checks.find(c => c.id === '④').detail, /run\.json current_head/)
+  // runState 注入后，落后判定以注入值为准（proof 仍绑旧 head，④ 仍红，但理由不再是 run.json 落后）
+  const injected = verifyEvidenceChain(runDir, { live: { head: moved, branch: 'dev-r1', targetHead: target }, acceptancePackage: pending, timepoint: 'live', runState: refreshed })
+  const detail = injected.checks.find(c => c.id === '④').detail
+  assert.doesNotMatch(detail, /run\.json current_head/)
+  assert.match(detail, /≠ 实况/)
+})
+
+test('WFM-73：timepoint 非法值 → 显式失败，不静默按默认判', () => {
+  const { runDir } = buildSignoffFixture()
+  const r = verifyEvidenceChain(runDir, { timepoint: 'whenever' })
+  assert.equal(r.ok, false)
+  assert.equal(r.checks[0].id, 'chain')
+  assert.match(r.checks[0].detail, /未知 timepoint/)
+})
