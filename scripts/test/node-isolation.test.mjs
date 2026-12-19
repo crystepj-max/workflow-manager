@@ -612,64 +612,42 @@ test('node-isolation-host：为已准备节点 context 生成默认拒绝策略'
   assert.match(result.profile, /localhost:61383/)
 })
 
-// #400：worktree 的 .git 是 gitfile，指向候选区外的 gitdir/commondir（外接卷/主仓库）。
-// git rev-parse/commit 需要读写这些目录，此前未解析进读/写根，git 命令在 Seatbelt 内被拒。
-test('#400 worktree gitfile 的 gitdir/commondir 进入节点读/写根', { skip: process.platform !== 'darwin' }, () => {
-  const repo = initRepo()
-  const ws = gitWorkspace(repo, 'run-gitdir')
-  const metaRoots = resolveGitMetaRoots(ws.source_path)
-  assert.ok(metaRoots.length >= 2, '应解析出 gitdir 与 commondir：' + JSON.stringify(metaRoots))
-  assert.ok(metaRoots.some((r) => r.includes('.git/worktrees')), 'gitdir 指向主仓库 worktrees 子目录')
-  assert.ok(metaRoots.some((r) => r.endsWith('.git') && !r.includes('.git/worktrees')), '解析出 commondir（主仓库 .git）')
-
-  // dev 可写 git 元目录（commit 需要写 gitdir/commondir）
-  const devCtx = prepareNodeContext(ws, { node_id: 'dev', profile: 'dev', isolation_guarantee: ISOLATION_GUARANTEE.ENFORCED })
-  for (const root of metaRoots) assert.ok(devCtx.writable_roots.includes(root), 'dev 可写 git 元目录：' + root)
-
-  // review 只读：profile 读根含 gitdir/commondir，但不写
-  const reviewCtx = prepareNodeContext(ws, { node_id: 'review', profile: 'review', isolation_guarantee: ISOLATION_GUARANTEE.ENFORCED })
-  const profile = buildNodeExecutionProfile(reviewCtx, { executable_paths: [process.execPath] })
-  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  for (const root of metaRoots) {
-    assert.match(profile, new RegExp('\\(subpath "' + esc(root) + '"\\)'), 'review profile 读根含 ' + root)
-    assert.equal(reviewCtx.writable_roots.includes(root), false, 'review 不得写 git 元目录：' + root)
+test('#400 仅宿主登记的 worktree 获得 Git 读根，dev 和 review 均不得写外部元数据', () => {
+  const ws = gitWorkspace(initRepo(), 'run-gitdir')
+  const roots = resolveGitMetaRoots(ws)
+  assert.equal(roots.length, 2)
+  assert.equal(roots[0], realpathSync(git(['rev-parse', '--absolute-git-dir'], ws.source_path)))
+  for (const role of ['dev', 'review']) {
+    const ctx = prepareNodeContext(ws, { node_id: role, profile: role, isolation_guarantee: ISOLATION_GUARANTEE.ENFORCED })
+    assert.deepEqual(ctx.git_read_roots, roots)
+    assert.ok(roots.every(root => !ctx.writable_roots.some(write => root === write || root.startsWith(write + '/'))))
+    if (process.platform === 'darwin') {
+      const profile = buildNodeExecutionProfile(ctx, { executable_paths: [process.execPath] })
+      for (const root of roots) {
+        assert.ok(profile.includes(`(allow file-read* (subpath "${root}"))`))
+        assert.ok(!profile.includes(`(allow file-write* (subpath "${root}"))`))
+      }
+    }
   }
 })
 
-// #400：gitfile/commondir 来自候选区，属不可信输入——必须校验目标是合法 git 元目录
-// （HEAD + objects|commondir）再纳入读/写根，否则恶意 gitfile 会把任意目录（如 ~/.ssh）
-// 挂进读根与 dev 写根构成隔离逃逸。
-test('#400 恶意 gitfile 指向非 git 目录（~/.ssh 类）不得进入读/写根', () => {
-  const root = mkdtempSync(join(fixtureRoot, 'evil-gitfile-'))
-  cleanups.push(() => { try { rmSync(root, { recursive: true, force: true }) } catch { /* ignore */ } })
-  const candidate = join(root, 'candidate')
-  const evil = join(root, 'ssh')
-  mkdirSync(candidate)
-  mkdirSync(evil)
-  writeFileSync(join(evil, 'authorized_keys'), 'ssh-rsa AAAA-fake\n')
-  writeFileSync(join(candidate, '.git'), 'gitdir: ' + evil + '\n')
-  const metaRoots = resolveGitMetaRoots(candidate)
-  assert.deepEqual(metaRoots, [], '非 git 元目录不得进读/写根：' + JSON.stringify(metaRoots))
+test('#400 候选 gitfile 不得授权另一个已登记的 worktree', () => {
+  const repo = initRepo()
+  const a = gitWorkspace(repo, 'run-git-a')
+  const b = gitWorkspace(repo, 'run-git-b')
+  const foreign = readFileSync(join(b.source_path, '.git'), 'utf8')
+  assert.equal(resolveGitMetaRoots(a).length, 2)
+  writeFileSync(join(a.source_path, '.git'), foreign)
+  assert.deepEqual(resolveGitMetaRoots(a), [])
+  assert.equal(resolveGitMetaRoots(b).length, 2)
 })
 
-test('#400 合法 gitdir 但 commondir 指向非 git 目录：只放行已校验 gitdir，不放行伪造 commondir', () => {
-  const root = mkdtempSync(join(fixtureRoot, 'evil-commondir-'))
-  cleanups.push(() => { try { rmSync(root, { recursive: true, force: true }) } catch { /* ignore */ } })
-  const candidate = join(root, 'candidate')
-  const fakeGitdir = join(root, 'fake-gitdir')
-  const evilCommon = join(root, 'evil-common')
-  mkdirSync(candidate)
-  mkdirSync(fakeGitdir)
-  mkdirSync(evilCommon)
-  // 构造一个“看起来像 worktree gitdir”的目录（HEAD + commondir），但 commondir 指向任意目录
-  writeFileSync(join(fakeGitdir, 'HEAD'), 'ref: refs/heads/main\n')
-  writeFileSync(join(fakeGitdir, 'commondir'), evilCommon + '\n')
-  writeFileSync(join(evilCommon, 'id_rsa'), 'PRIVATE-KEY\n')
-  writeFileSync(join(candidate, '.git'), 'gitdir: ' + fakeGitdir + '\n')
-  const metaRoots = resolveGitMetaRoots(candidate)
-  assert.equal(metaRoots.length, 1, 'gitdir（HEAD+commondir）被校验放行，伪造 commondir 不放行：' + JSON.stringify(metaRoots))
-  assert.ok(metaRoots[0].endsWith('fake-gitdir'), '放行的是 gitdir 本身：' + metaRoots[0])
-  assert.ok(!metaRoots.some((r) => r.endsWith('evil-common')), '伪造 commondir 不得进入读/写根')
+test('#400 候选 commondir 不得授权另一个合法仓库', () => {
+  const ws = gitWorkspace(initRepo(), 'run-git-common')
+  const [admin] = resolveGitMetaRoots(ws)
+  const other = initRepo()
+  writeFileSync(join(admin, 'commondir'), join(other, '.git') + '\n')
+  assert.deepEqual(resolveGitMetaRoots(ws), [])
 })
 
 // #400：隔离 HOME 无 git 身份 → dev commit exit 128 → 下游 GATE_SYNC_DIRTY。宿主经

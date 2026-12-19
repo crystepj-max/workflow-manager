@@ -7,7 +7,7 @@ import {
   enforceWrite, enforceRead, writeInZone, readInZone,
   publishProbe, runPrivilegeProbes, verifyCandidateUnchanged, canIssueIndependentProof,
 } from './node-isolation.mjs'
-import { getRunWorkspace, captureCandidate } from './workspace-isolation.mjs'
+import { getRunWorkspace, captureRunCandidate } from './workspace-isolation.mjs'
 import { loadRegistryFromWorkRoot } from './workspace-isolation-host-helpers.mjs'
 import { createProviderRoutes } from './node-provider-routes.mjs'
 import { prepareNodeArtifacts, publishNodeArtifacts, failNodeArtifacts, constructionPreflightReport } from './node-artifacts.mjs'
@@ -74,7 +74,7 @@ try {
       // （fail closed：节点无候选证明会被 claimError 拒绝，不会静默放行）。
       if (node && node.verifyBranch && !ctx.candidate_sha256) {
         try {
-          const cand = captureCandidate(ws)
+          const cand = captureRunCandidate(ws)
           if (cand && cand.version && typeof cand.version.content_sha256 === 'string' && cand.version.content_sha256) {
             ctx.candidate_sha256 = cand.version.content_sha256
           }

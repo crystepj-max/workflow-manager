@@ -153,7 +153,7 @@ return {
       if (!PREFLIGHT_GATE) return { ok: false, detail: 'construction-preflight-gate 脚本不可用' }
       const argv = [PREFLIGHT_GATE, '--host-json']
       for (const [name, value] of [['--multica-task-id', opts.multicaTaskId], ['--multica-profile', opts.multicaProfile],
-        ['--multica-workspace-id', opts.multicaWorkspaceId], ['--repo', opts.repo], ['--run-baseline', opts.runBaseline], ['--base-ref', opts.baseBranch]]) {
+        ['--multica-workspace-id', opts.multicaWorkspaceId], ['--repo', opts.repo], ['--run-baseline', opts.runBaseline], ['--base-ref', opts.baseCommit]]) {
         if (typeof value === 'string' && value.trim()) argv.push(name, value)
       }
       const r = await runNode(argv, { cwd: opts.repo || CODE_ROOT, maxBytes: 256 * 1024 })
@@ -167,7 +167,17 @@ return {
         return { ok: false, detail: 'construction-preflight-gate 输出解析失败：' + errMsg(e) }
       }
     }
-    async function prepareConstructionQualification(rec, args, dsl, baseBranch) {
+    const isFullGitCommit = value => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value)
+    async function resolveConstructionBase(repo, baseBranch) {
+      const r = await runNode(['-e', "process.stdout.write(require('node:child_process').execFileSync('git',['rev-parse','--verify','--end-of-options',process.argv[1]+'^{commit}'],{encoding:'utf8',stdio:['ignore','pipe','pipe']}))", '--', baseBranch], { cwd: repo })
+      const commit = r.ok ? r.stdout.trim() : null
+      if (!isFullGitCommit(commit)) throw new Error('无法在施工仓库解析 Git 基线 ' + baseBranch + '；请确认该引用已在本地指向提交。')
+      return commit
+    }
+    function workspaceMatchesConstructionBase(ws, repo, baseBranch, baseCommit) {
+      return ws?.repository_path === repo && ws.base_ref === baseBranch && ws.base_commit === baseCommit
+    }
+    async function prepareConstructionQualification(rec, args, dsl, baseBranch, repositoryPath) {
       const qualifying = (dsl.nodes || []).find(node => node.id === 'preflight' && node.mechanical === 'construction-preflight')
       if (!qualifying && dsl.id !== 'wf-construction-full-feature') return null
       const old = rec.construction_preflight
@@ -181,7 +191,7 @@ return {
       }
       if (!qualifying) return blocked('LEGACY_MECHANICAL_SNAPSHOT', '冻结定义缺少机械资格节点，请用当前建设模板另起运行；不会把旧资格门当作模型节点。')
       if (args.results) { args.results = { ...args.results }; delete args.results.preflight }
-      const cwd = runArtifactCwd() || CODE_ROOT
+      const cwd = repositoryPath || CODE_ROOT
       if (old?.result?.route === 'PASS' && args.runDir !== undefined && (args.runDir || null) !== old.run_dir) {
         return blocked('PREFLIGHT_GATE_FAILED', '建设资格报告已绑定原运行产物目录，请去掉更换目录的参数。')
       }
@@ -193,16 +203,33 @@ return {
         return r.sha256
       }
       try {
-        // 旧记录（无 base_branch 字段）不参与复用——base 未绑定无法证明资格
-        // 对本次执行基线有效，一律重新核验，不静默沿用。
-        if (old?.result?.route === 'PASS' && old.report_sha256 && typeof old.base_branch === 'string' && old.base_branch) {
+        if (!repositoryPath) throw new Error('无法确定施工仓库，不能固定资格基线。')
+        const previousPass = old?.result?.route === 'PASS'
+        if (previousPass) {
           if (cwd !== old.cwd || binding.runDir !== old.run_dir) throw new Error('续跑产物绑定与资格签发时不一致')
-          if (baseBranch !== old.base_branch) throw new Error('资格签发基线为 ' + old.base_branch + '，本次执行基线为 ' + baseBranch + '；请重新核验资格或改回签发分支')
-          await recordReport({ expected_sha256: old.report_sha256 })
-          return { result: old.result }
+          if (old.base_branch && baseBranch !== old.base_branch) throw new Error('资格签发基线为 ' + old.base_branch + '，本次执行基线为 ' + baseBranch + '；请改回签发分支')
+          if (old.base_commit != null && !isFullGitCommit(old.base_commit)) throw new Error('已保存的资格基线提交无效。')
         }
+        const context = await wsHostCall('context', { logical_run_id: rec.logical_run_id })
+        if (!context?.ok || !Object.hasOwn(context, 'workspace')) throw new Error(context?.error || '无法读取运行工作区基线。')
+        const existing = context.workspace
+        if (!existing && (context.cleanup || rec.segments.length)) throw new Error('既有运行的工作区不可用，不能用新提交替代恢复现场。')
+        const pinned = previousPass && old.base_commit
+        let baseCommit = pinned || null
+        if (existing) {
+          baseCommit ||= existing.base_commit
+          if (!isFullGitCommit(baseCommit) || !workspaceMatchesConstructionBase(existing, repositoryPath, baseBranch, baseCommit)) {
+            throw new Error('现有工作区的仓库、基线分支或提交与建设资格不一致；未更换运行现场。')
+          }
+        }
+        if (pinned && old.report_sha256) {
+          await recordReport({ expected_sha256: old.report_sha256 })
+          return { result: old.result, baseCommit }
+        }
+        // 无提交绑定的旧资格必须在已有工作区提交重新核验；仅新运行解析当前分支。
+        baseCommit ||= await resolveConstructionBase(repositoryPath, baseBranch)
         const gateRun = await runConstructionPreflightHost({
-          repo: cwd, baseBranch,
+          repo: repositoryPath, baseCommit,
           multicaTaskId: args.multicaTaskId || frozenConfig.multicaTaskId,
           multicaProfile: args.multicaProfile || frozenConfig.multicaProfile,
           multicaWorkspaceId: args.multicaWorkspaceId || frozenConfig.multicaWorkspaceId,
@@ -215,9 +242,9 @@ return {
           route: gate.route, blockers: gate.blockers, reasons: gate.reasons, report_sha256,
         })
         const result = { route: gate.route, summary: gate.summary, blockers: gate.blockers, baseline_version: gate.baseline_version }
-        rec.construction_preflight = { result, report_sha256, cwd, run_dir: binding.runDir, base_branch: baseBranch }
+        rec.construction_preflight = { result, report_sha256, cwd, run_dir: binding.runDir, base_branch: baseBranch, base_commit: baseCommit }
         requestLogicalPersist(rec.logical_run_id)
-        return { result }
+        return { result, baseCommit }
       } catch (error) {
         return blocked('PREFLIGHT_GATE_FAILED', '未能验证或保存本次资格报告：' + errMsg(error))
       }
@@ -2388,9 +2415,17 @@ return {
       if (!taskId) return { ok: false, error: '缺少 taskId' }
       const templateId = await resolveTemplateKind(opts.templateId, opts.declaredWorkspace)
       const resourceKind = resolveResourceKind(opts.resourceKind, opts.declaredWorkspace)
-      const alloc = await wsHostCall('allocate', { logical_run_id: taskId, template_id: templateId, resource_kind: resourceKind, repository_path: projectRoot() || null, base_ref: opts.baseBranch || 'main', task_identity: taskId })
-      if (alloc.notFound) return { ok: true, notFound: true }
+      const repositoryPath = opts.repositoryPath ?? projectRoot() ?? null
+      const alloc = await wsHostCall('allocate', {
+        logical_run_id: taskId, template_id: templateId, resource_kind: resourceKind,
+        repository_path: repositoryPath, base_ref: opts.baseBranch || 'main', task_identity: taskId,
+        ...(opts.baseCommit ? { base_commit: opts.baseCommit } : {}),
+      })
+      if (alloc.notFound && !opts.baseCommit) return { ok: true, notFound: true }
       if (!alloc.ok || !alloc.workspace) return { ok: false, error: alloc.error || 'workspace 分配失败（未知原因）' }
+      if (opts.baseCommit && !workspaceMatchesConstructionBase(alloc.workspace, repositoryPath, opts.baseBranch, opts.baseCommit)) {
+        return { ok: false, error: '分配到的工作区与建设资格绑定的仓库、基线分支或提交不一致。' }
+      }
       return { ok: true, workspace: alloc.workspace, capability: capabilityFor(taskId) }
     }
     async function markWorkspaceLifecycle(taskId, lifecycle, extra, rec) {
@@ -3083,11 +3118,11 @@ return {
         const routeDsl = (isResumeLike || probeResume) && frozenDsl ? frozenDsl : v.sanitized
 
         // LOC-038：先核实建设资格、固定报告，再发送任何模型请求或分配 workspace。
-        // base 解析一次、全链统一（资格门 / workspace 分配 / 脚本参数 / 机械续跑绑定）：
-        // 显式参数 > Rev1 冻结配置 > 公开约定缺省 main。续跑沿用冻结分支时三处不再漂移。
+        // 保留分支名作集成目标；资格与 workspace 创建固定到同一提交。
         const frozenRunBase = activeSnapshot(logicalRec)?.revision === 1 ? logicalRec.snapshots[0].config?.baseBranch : (logicalRec.snapshots.find(s => s.revision === 1)?.config?.baseBranch ?? null)
-        const effectiveBase = String(args.baseBranch || frozenRunBase || 'main')
-        const qualification = await prepareConstructionQualification(logicalRec, args, v.sanitized, effectiveBase)
+        const effectiveBase = String(args.baseBranch || frozenRunBase || logicalRec.construction_preflight?.base_branch || 'main')
+        const repositoryPath = projectRoot()
+        const qualification = await prepareConstructionQualification(logicalRec, args, v.sanitized, effectiveBase, repositoryPath)
         if (qualification?.blocked) return JSON.stringify(qualification, null, 2)
         if (qualification?.result && !logicalRec.segments.length) {
           delete args.entry
@@ -3114,7 +3149,7 @@ return {
         // Codex R2 ③：派生运行按自身 logical_run_id 分配 workspace——沿用原 taskId 会让
         // #93 注册表把前任（仍注册）的 workspace 复用给派生运行，或在清理后把溯源记到
         // 旧身份下。markWorkspaceLifecycle/refreshWorkspaceContext 同步用该 ID。
-        const prepared = await prepareRunWorkspace({ taskId: wsIdentity, templateId: args.templateId || v.sanitized.id, baseBranch: effectiveBase, declaredWorkspace: v.sanitized.workspace, resourceKind: args.resource_kind })
+        const prepared = await prepareRunWorkspace({ taskId: wsIdentity, templateId: args.templateId || v.sanitized.id, baseBranch: effectiveBase, baseCommit: qualification?.baseCommit, repositoryPath, declaredWorkspace: v.sanitized.workspace, resourceKind: args.resource_kind })
         if (!prepared.ok) {
           // Codex R2 ⑥：分配失败不得留下 READY 悬挂记录（否则下次重试被误判为崩溃残留）
           logicalSetState(logicalRec, 'FAILED', logicalReason('WORKSPACE_ALLOCATE_FAILED', String(prepared.error || '')))

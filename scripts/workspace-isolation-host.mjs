@@ -14,7 +14,7 @@ import {
   recordSourceSync, workerScratchPath, assembleWorkerContext, writeWorkerFile, readWorkerFile,
   writeSourceFile, readSourceFile, buildAttemptProvenance, assertProofBinding,
   computeIntegrationCheckpointFromRepo, observeTargetHead,
-  captureCandidate, compareCandidate,
+  captureRunCandidate, compareCandidate,
   acquireLock, releaseLock, activeLockFor, cleanupWorkspace, recoverStale,
   resolveWorkspacePolicy, TEMPLATE_REGISTRY, LIFECYCLE,
 } from './workspace-isolation.mjs'
@@ -315,14 +315,12 @@ try {
       break
     }
     case 'captureCandidate': {
-      // LOC-026 候选证明：workspace 从注册表解析（A4）。范围选项缺省时由本侧取默认
-      //（排除 Run 产物目录 .agent-runs/<run_id>），保证 Proof 签发与闸门两侧捕获同口径
+      // LOC-026 候选证明：workspace 从注册表解析（A4），默认范围与节点启动和门禁一致。
       const { work_root, logical_run_id, workspace_id, options } = INPUT
       const runId = logical_run_id || workspace_id
       if (!work_root || !runId) err('缺少参数')
       const ws = resolveWorkspaceFromRegistry(work_root, runId)
-      const scope = options && Object.keys(options).length ? options : { exclude: ['.agent-runs/' + String(runId)] }
-      const candidate = captureCandidate(ws, scope)
+      const candidate = captureRunCandidate(ws, options)
       out({ ok: true, candidate })
       break
     }

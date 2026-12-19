@@ -203,19 +203,7 @@ function resolveOnPath(name, pathStr) {
   return null
 }
 
-// 从 candidate（业务源码/worktree）的 .git 解析 gitdir 与 commondir 绝对路径。
-// 普通仓库 .git 是目录（位于 candidate 内）；worktree 的 .git 是 gitfile，指向
-// 候选区外的 <主仓库>/.git/worktrees/<name>，commondir 指向 <主仓库>/.git。
-// #400：这些目录必须在节点读/写根中，否则 git rev-parse/commit 被 Seatbelt 拒绝。
-// 但 gitfile/commondir 内容来自候选区，属于不可信输入——无条件放行会让恶意 gitfile
-// 把任意目录（如 ~/.ssh）挂进读根与 dev 写根构成隔离逃逸；必须先校验目标是合法
-// git 元数据目录（HEAD + objects|commondir）再纳入授权根。
-function isGitMetaDir(path) {
-  try {
-    if (!lstatSync(join(path, 'HEAD')).isFile()) return false
-    return existsSync(join(path, 'objects')) || existsSync(join(path, 'commondir'))
-  } catch { return false }
-}
+// 外部 Git 元数据权限只为宿主登记的 linked worktree 签发，不能从候选 gitfile 单独推导。
 
 // #400：隔离节点 HOME 是空目录（无 ~/.gitconfig），启动 env 只保留 PATH/HOME/DSH_HOME/
 // TMPDIR/LANG/LC_ALL，git commit 会因 Author identity unknown 失败（exit 128），下游
@@ -238,40 +226,34 @@ export function resolveGitIdentity() {
   return { name, email }
 }
 
-export function resolveGitMetaRoots(candidatePath) {
-  if (!candidatePath) return []
-  const gitfile = join(candidatePath, '.git')
-  let gitdir = null
+export function resolveGitMetaRoots(workspace) {
+  if (workspace?.provider_id !== 'GitWorktreeWorkspace' || !workspace.source_path || !workspace.repository_path) return []
   try {
-    const st = lstatSync(gitfile)
-    if (st.isDirectory()) {
-      gitdir = gitfile
-    } else if (st.isFile()) {
-      const content = readFileSync(gitfile, 'utf-8')
-      const match = /^gitdir:\s*(.+?)\s*$/m.exec(content)
-      if (match) gitdir = resolve(candidatePath, match[1].trim())
-    }
-  } catch { /* 无 .git，返回空 */ }
-  const roots = []
-  if (gitdir) {
-    let realGitdir = null
-    try { realGitdir = realpathSync(gitdir) } catch { realGitdir = resolve(gitdir) }
-    if (isGitMetaDir(realGitdir)) roots.push(realGitdir)
-    else return []
-    const commondirFile = join(realGitdir, 'commondir')
-    if (existsSync(commondirFile)) {
-      try {
-        const rel = readFileSync(commondirFile, 'utf-8').trim()
-        if (rel) {
-          const commondir = isAbsolute(rel) ? rel : resolve(realGitdir, rel)
-          let realCommon = null
-          try { realCommon = realpathSync(commondir) } catch { realCommon = resolve(commondir) }
-          if (isGitMetaDir(realCommon)) roots.push(realCommon)
-        }
-      } catch { /* 忽略 commondir 解析失败 */ }
-    }
-  }
-  return [...new Set(roots)].filter((root) => root !== resolve(candidatePath))
+    const source = realpathSync(workspace.source_path)
+    const gitfile = join(source, '.git')
+    const git = args => execFileSync('git', args, {
+      cwd: workspace.repository_path, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    const common = realpathSync(git(['rev-parse', '--path-format=absolute', '--git-common-dir']).trim())
+    const expectedBranch = workspace.work_branch ? `branch refs/heads/${workspace.work_branch}` : 'detached'
+    const registered = git(['worktree', 'list', '--porcelain', '-z']).split('\0\0').some(record => {
+      const [path, ...fields] = record.split('\0')
+      return path?.startsWith('worktree ') && fields.includes(expectedBranch)
+        && realpathSafe(path.slice('worktree '.length)) === source
+    })
+    if (!registered || !lstatSync(gitfile).isFile()) return []
+    const pointer = /^gitdir: (.+)$/.exec(readFileSync(gitfile, 'utf8').trim())
+    if (!pointer) return []
+    const admin = realpathSync(resolve(source, pointer[1]))
+    const worktrees = join(common, 'worktrees')
+    if (dirname(admin) !== worktrees || realpathSync(worktrees) !== worktrees) return []
+    const backlink = join(admin, 'gitdir')
+    const commonLink = join(admin, 'commondir')
+    if (!lstatSync(backlink).isFile() || !lstatSync(commonLink).isFile()) return []
+    if (realpathSync(resolve(admin, readFileSync(backlink, 'utf8').trim())) !== gitfile) return []
+    if (realpathSync(resolve(admin, readFileSync(commonLink, 'utf8').trim())) !== common) return []
+    return [admin, common]
+  } catch { return [] }
 }
 
 // 节点进程使用默认拒绝的 Seatbelt 策略；只开放节点能力对应的工作区、
@@ -304,10 +286,8 @@ export function buildNodeExecutionProfile(ctx, options = {}) {
   const readRoots = []
   if (ctx.candidate_path && (caps.candidate?.read || caps.source?.read)) {
     readRoots.push(ctx.candidate_path)
-    // #400：worktree 的 .git 是 gitfile，指向候选区外的 gitdir/commondir（外接卷/主仓库），
-    // git rev-parse/commit 需要读取这些目录；不解析并放行会被 Seatbelt 拒绝
-    // （fatal: not a git repository / open EPERM）。
-    readRoots.push(...resolveGitMetaRoots(ctx.candidate_path))
+    // 只使用宿主准备上下文时校验过的 Git 读根；不在启动器重新信任候选 gitfile。
+    readRoots.push(...(ctx.git_read_roots || []))
   }
   if (ctx.evidence_path && caps.evidence.read) readRoots.push(ctx.evidence_path)
   if (ctx.artifact_input_path) readRoots.push(ctx.artifact_input_path)
@@ -842,11 +822,8 @@ export function prepareNodeContext(workspace, spec) {
   if (caps.test_overlay.write && testOverlayPath) writableRoots.push(realpathSafe(testOverlayPath))
   if (caps.source.write && sourcePath) writableRoots.push(realpathSafe(sourcePath))
   if (caps.candidate.write && sourcePath) writableRoots.push(realpathSafe(sourcePath))
-  // #400：git commit 需要写 worktree 的 gitdir/commondir（gitfile 指向候选区外）；
-  // 只放行 source 树会导致 commit 在 Seatbelt 内被拒，进而下游 GATE_SYNC_DIRTY fail closed。
-  if ((caps.source.write || caps.candidate.write) && sourcePath) {
-    writableRoots.push(...resolveGitMetaRoots(sourcePath))
-  }
+  // linked worktree 的对象、引用和管理文件均由宿主保管。节点只改源码；
+  // 未提交改动必须通过现有人工接管路径保全，不允许以写共享仓库绕开闸门。
   if (workspace.resources) {
     if (workspace.resources.cache_dir && (profile === 'test' || profile === 'dev')) writableRoots.push(realpathSafe(workspace.resources.cache_dir))
     if (workspace.resources.tmpdir && (profile === 'test' || profile === 'dev')) writableRoots.push(realpathSafe(workspace.resources.tmpdir))
@@ -878,6 +855,7 @@ export function prepareNodeContext(workspace, spec) {
   // #400：git 身份在 schema 之外附加（schema additionalProperties=false）；宿主侧真实环境
   // 解析，经 launch spec 注入，隔离节点 commit 不再因无身份被拒。
   ctx.git_identity = resolveGitIdentity()
+  if (caps.candidate.read || caps.source.read) ctx.git_read_roots = resolveGitMetaRoots(workspace)
   return ctx
 }
 
