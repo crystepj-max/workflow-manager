@@ -135,6 +135,8 @@ function makeRealWsHost({ repo, sandboxMode = false } = {}) {
           })
         case 'setLifecycle':
           return wrap(() => ({ ok: true, workspace: setLifecycle(registry, input.logical_run_id, input.lifecycle, input.extra || {}) }))
+        case 'recordSourceSync':
+          return wrap(() => ({ ok: true, workspace: recordSourceSync(registry, input.logical_run_id, input) }))
         case 'gatePlan':
           return wrap(() => planTargetSync(registry, input.logical_run_id, input.target_ref))
         case 'gateSyncEntry':
@@ -760,6 +762,42 @@ test('W11 LOC-026 旧候选 Proof 不为新成果放行：候选前进后 entry=
   assert.ok(mismatches.every((c) => c.mismatches.some((m) => m.field === 'version.content_sha256' || m.field === 'version.head')), 'mismatch 明细指出具体字段')
   const logical = readLogical(fs, 'task-1')
   assert.equal(logical.lifecycle.state, 'BLOCKED')
+})
+
+test('#400 脏阻断后同一 Run 只允许从审核重签，直到重新通过闸门', async () => {
+  const repo = initRepo()
+  const realWs = makeRealWsHost({ repo })
+  const recordsHostDir = mkdtempSync(join(tmpdir(), 'vwf-takeover-records-'))
+  after(() => rmSync(recordsHostDir, { recursive: true, force: true }))
+  const { tool, engine, fs } = env({
+    wsHost: realWs, recordsHostDir,
+    value: n => {
+      const ws = getRunWorkspace(realWs.registry, 'task-1')
+      if (n === 1) writeFileSync(join(ws.source_path, 'change.txt'), 'deliverable\n')
+      const proof = { verified_branch: ws.work_branch, verified_head: ws.current_head, candidate_sha256: captureSha(realWs, 'task-1') }
+      return { status: 'WAITING_HUMAN', node: 'uat', decision_id: 'hd-' + n, decision_package: hdPackage('hd-' + n), results: { impl: { verdict: 'READY' }, review: { verdict: 'APPROVE', ...proof }, test: { verdict: 'PASS', ...proof }, uat: { status: 'READY_FOR_HUMAN' } }, history: [] }
+    },
+  })
+  const input = { templateId: 'gate-spec', taskId: 'task-1' }
+  const first = JSON.parse(await tool.execute(input))
+  await drain()
+  assert.equal(first.value.code, 'GATE_SYNC_DIRTY')
+  assert.equal(first.value.recovery.entry, 'review')
+  assert.match(first.value.recovery_hint, /entry=review/)
+  assert.match(await tool.execute({ ...input, entry: 'uat' }), /不能直接恢复人工验收/)
+  assert.equal(JSON.parse(await tool.execute({ ...input, entry: 'review' })).code, 'GATE_SYNC_DIRTY')
+  assert.equal(engine.starts.length, 1)
+  const ws = getRunWorkspace(realWs.registry, 'task-1')
+  const head = commitInWorktree(ws, 'change.txt', 'deliverable\n', 'human takeover')
+  const resumed = JSON.parse(await tool.execute({ ...input, entry: 'review', results: { review: {}, test: {}, uat: {} } }))
+  await drain()
+  assert.equal(engine.starts[1].args.entry, 'review')
+  assert.deepEqual(Object.keys(engine.starts[1].args.results), ['impl'])
+  assert.equal(resumed.value.status, 'WAITING_HUMAN')
+  assert.equal(resumed.integration_gate.decision, 'pass')
+  const logical = readLogical(fs, 'task-1')
+  assert.equal(logical.segments.length, 2)
+  assert.ok(logical.control_events.some(e => e.type === 'integration_gate_takeover' && e.head === head))
 })
 
 test('W12 LOC-026 兼容：无 candidate_ref 的历史 Proof 记 legacy_unverified，不伪造候选绑定（AC-04/兼容）', async () => {

@@ -2919,6 +2919,30 @@ return {
           }
         }
         const knownRun = latestLogicalRunForTask(taskId)
+        const takeoverParked = runs.get(String(knownRun?.segments?.at(-1)?.run_id || ''))
+        const isTakeover = knownRun?.lifecycle?.state === 'BLOCKED' && !knownRun.terminal
+          && (knownRun.lifecycle.reason?.code === 'GATE_SYNC_DIRTY' || takeoverParked?.reason === 'GATE_SYNC_DIRTY')
+        let takeoverHead = null
+        if (isTakeover) {
+          const frozenDsl = knownRun.snapshots.find(s => s.revision === 1)?.workflow?.dsl
+          const seed = (await uiResume()).takeoverSeed(frozenDsl, takeoverParked?.recovery_seed, takeoverParked?.node)
+          if (!seed) return '错误：缺少可核验的接管现场，不能跳过审核和测试。'
+          if (args.entry !== seed.entry || isHdResume || isPauseResume || args.user_choice !== undefined || args.approved !== undefined) {
+            return '错误：请在宿主检查并提交本 Run 的工作树，然后用同一 taskId 和 entry=' + seed.entry + ' 恢复；不能直接恢复人工验收。'
+          }
+          const id = knownRun.logical_run_id
+          const plan = await wsHostCall('gatePlan', { logical_run_id: id, capability: capabilityFor(id) })
+          if (!plan?.ok || !plan.candidate?.version?.head) {
+            return JSON.stringify({ blocked: true, code: plan?.code || 'GATE_PLAN_FAILED', detail: '尚不能接管：' + (plan?.error || '找不到当前工作树的 Git HEAD'), entry: seed.entry })
+          }
+          takeoverHead = plan.candidate.version.head
+          // 只沿用宿主的上游现场；审核、测试和人工验收必须重新执行。
+          for (const [key, value] of Object.entries({ results: seed.results, history: seed.history, technical_budget: seed.technical_budget,
+            startRound: seed.round, budgetUsed: seed.budgetUsed, maxRounds: seed.maxRounds, decisionSeq: seed.decisionSeq })) {
+            if (value == null) delete args[key]
+            else args[key] = value
+          }
+        }
         const recoveryRun = knownRun && !knownRun.terminal && knownRun.lifecycle.state === 'BLOCKED'
           && ['PROBE_FAILED', 'PREFLIGHT_BLOCKED', 'PREFLIGHT_GATE_FAILED'].includes(knownRun.lifecycle.reason?.code)
         const rev1 = (isResumeLike || recoveryRun) && knownRun?.snapshots?.find((s) => s.revision === 1)
@@ -3157,7 +3181,15 @@ return {
           log('workspace allocate 失败（fail closed，拒绝启动）：' + prepared.error)
           return '错误：Run Workspace 分配失败，隔离保证无法建立，工作流拒绝启动：' + prepared.error + '（请检查仓库根可访问性、DSH Home/workspaces 目录权限与 workspace-isolation-host.mjs 是否存在）'
         }
-        const ws = prepared.workspace || null
+        let ws = prepared.workspace || null
+        if (takeoverHead) {
+          const recorded = await wsHostCall('recordSourceSync', { logical_run_id: wsIdentity, capability: capabilityFor(wsIdentity), current_head: takeoverHead })
+          if (!ws || !recorded?.ok || recorded.workspace?.workspace_id !== ws.workspace_id || recorded.workspace.current_head !== takeoverHead) {
+            return JSON.stringify({ blocked: true, code: 'GATE_TAKEOVER_UNCONFIRMED', detail: '无法确认本 Run 工作树提交，请核对工作树后重试。' })
+          }
+          ws = recorded.workspace
+          controlEvent(logicalRec, 'integration_gate_takeover', { entry: args.entry, head: takeoverHead })
+        }
         if (ws) log('workspace allocated: ' + ws.workspace_id + ' at ' + ws.workspace_path)
         else if (prepared.notFound) log('workspace 集成未部署（workspace-isolation-host.mjs 缺失）')
         const isolationProbe = ws ? await probeIsolationGuarantee() : null
@@ -3571,9 +3603,20 @@ return {
             if (gateOutcome && gateOutcome.blocked) {
               logicalSetState(logicalRec, 'BLOCKED', logicalReason(gateOutcome.code, gateOutcome.message))
               controlEvent(logicalRec, 'integration_gate', { decision: 'blocked', code: gateOutcome.code, message: gateOutcome.message, iterations: gateOutcome.trace ? gateOutcome.trace.iterations : 0, observed_head: gateOutcome.trace ? gateOutcome.trace.observed_head : null })
-              const gateNode = (value && typeof value.node === 'string' && value.node) || (v.sanitized.nodes.some((n) => n && n.id === 'uat') ? 'uat' : '')
+              const waitNode = (value && typeof value.node === 'string' && value.node) || (v.sanitized.nodes.some((n) => n && n.id === 'uat') ? 'uat' : '')
               const gateRunId = String((logicalRec.segments.at(-1) || {}).run_id || currentRunId)
-              const gateSeed = (await uiResume()).seedFromGate(gateNode, runs.get(gateRunId) || runs.get(currentRunId), value, resultsNow)
+              const recovery = await uiResume()
+              const savedSeed = recovery.seedFromGate(waitNode, runs.get(gateRunId) || runs.get(currentRunId), value, resultsNow)
+              const dirty = gateOutcome.code === 'GATE_SYNC_DIRTY'
+              const gateSeed = dirty ? recovery.takeoverSeed(v.sanitized, savedSeed, waitNode) : savedSeed
+              const gateNode = gateSeed?.entry || waitNode
+              if (dirty) {
+                gateOutcome.recovery = { entry: gateSeed?.entry || null, source_path: ws.source_path, work_branch: ws.work_branch }
+                gateOutcome.hint = gateSeed
+                  ? '请在宿主检查并提交本 Run 的工作树（保留原分支）：' + ws.source_path + '；提交后恢复同一运行（wf_run taskId=' + taskId + ' entry=' + gateSeed.entry + '），重新执行审核和测试后才可验收。'
+                  : '请保全当前工作树；缺少可核验的审核续跑现场，不可直接恢复验收。'
+                logicalSetState(logicalRec, 'BLOCKED', logicalReason(gateOutcome.code, gateOutcome.hint))
+              }
               onRun(gateRunId, (r) => { r.status = 'BLOCKED'; r.reason = gateOutcome.code; r.node = gateNode; r.decision_id = ''; r.decision_package = null; r.results = null; r.recovery_seed = gateSeed })
               if (gateRunId !== currentRunId) onRun(currentRunId, (r) => { r.decision_id = ''; r.decision_package = null; r.results = null })
             } else if (gateOutcome && gateOutcome.trace) {
@@ -3595,7 +3638,7 @@ return {
         const outStop = gateOutcome && gateOutcome.finalStop !== undefined ? gateOutcome.finalStop : result.stopReason
         // 闸门拦截：返回 BLOCKED 现场（不携带原 decision_package，杜绝 HD 续跑绕过闸门，fail-open 封堵）
         const outValue = gateOutcome && gateOutcome.blocked
-          ? { status: 'BLOCKED', code: gateOutcome.code, message: gateOutcome.message, recovery_hint: '从 uat 节点续跑同一逻辑运行（wf_run entry=uat）以重新通过集成闸门；人工决策续跑已被拒绝', integration_gate: gateOutcome.trace }
+          ? { status: 'BLOCKED', code: gateOutcome.code, message: gateOutcome.message, recovery_hint: gateOutcome.hint || '从 uat 节点续跑同一逻辑运行（wf_run entry=uat）以重新通过集成闸门；人工决策续跑已被拒绝', ...(gateOutcome.recovery ? { recovery: gateOutcome.recovery } : {}), integration_gate: gateOutcome.trace }
           : (gateOutcome && gateOutcome.finalValue !== undefined ? gateOutcome.finalValue : result.value)
         const outAgents = (result.agentsStarted || 0) + (gateOutcome && gateOutcome.trace ? gateOutcome.trace.reruns.reduce((n, r) => n + (r.agents_started || 0), 0) : 0)
         return JSON.stringify({ runId: outRunId, stopReason: outStop, value: outValue, agentsStarted: outAgents, integration_gate: gateOutcome ? gateOutcome.trace : undefined })

@@ -50,6 +50,9 @@ export function planTargetSync(registry, logicalRunId, targetRef) {
   if (dirty) {
     return { ok: false, code: 'GATE_SYNC_DIRTY', error: '工作区存在未提交改动，拒绝自动同步（不得自动吞改）', dirty: dirty.split('\n').slice(0, 20) }
   }
+  if (!ws.work_branch || git(['rev-parse', '--symbolic-full-name', 'HEAD'], ws.source_path) !== `refs/heads/${ws.work_branch}`) {
+    return { ok: false, code: 'GATE_WORK_BRANCH_MISMATCH', error: '当前工作树不在本 Run 登记的分支上，请核对并恢复原分支。' }
+  }
   const target_head = git(['rev-parse', ref], ws.repository_path)
   let integrated_before = false
   try {
