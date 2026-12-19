@@ -5,17 +5,25 @@
 // 平台直起退化摘要 / #93 工作区上下文入档
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 
-import { loadHost } from './helpers/load-host.mjs'
+import { loadHost, DIST_KERNEL_SEED } from './helpers/load-host.mjs'
 import { REPO, DSH_HOME, makeFs, makeIsolatedSubprocess, sandboxPolicy, USER_DIR, SKILL_ROOT } from './helpers/fake-services.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const RUNS_DIR = DSH_HOME + '/visual-workflow/runs'
 const LOGICAL_DIR = DSH_HOME + '/visual-workflow/logical-runs'
 const validatorCoreSrc = readFileSync(join(here, '..', '..', '..', 'scripts', 'validate-core.cjs'), 'utf8')
+import { recordsAttempt, recordsCommit, recordsList, recordsGet } from '../../../scripts/records-host.mjs'
+const DIST = REPO + '/packages/dsh-visual-workflow/dist'
+const attemptLedgerSrc = readFileSync(join(here, '..', '..', '..', 'scripts', 'attempt-ledger.cjs'), 'utf8')
+const recordsHostSrc = readFileSync(join(here, '..', '..', '..', 'scripts', 'records-host.mjs'), 'utf8')
+const RECORDS_DIR = mkdtempSync(join(tmpdir(), 'vwf-logical-run-'))
+const RECORDS_COMMANDS = { commit: recordsCommit, list: recordsList, get: recordsGet, attempt: recordsAttempt }
+const testRecordsHost = (cmd, input) => RECORDS_COMMANDS[cmd]({ ...input, records_dir: RECORDS_DIR })
 
 // 规格图：新模式探索节点（可穷举业务结果，outcomePath 指向 $.verdict）+ 旧模式
 // 收口节点。宿主层测试用假引擎注入脚本终态，业务结果提取与图路由解耦。
@@ -46,12 +54,14 @@ const logicalFiles = (fs) => [...fs._files.keys()].filter((k) => k.startsWith(LO
 function env({ seed = {}, extra = {}, subprocess = null, fs: suppliedFs = null } = {}) {
   const base = {
     [REPO + '/scripts/validate-core.cjs']: validatorCoreSrc,
+    [DIST + '/attempt-ledger.cjs']: attemptLedgerSrc,
+    [REPO + '/scripts/records-host.mjs']: recordsHostSrc,
     [USER_DIR + '/logical-run-spec.json']: JSON.stringify(SPEC_BLUEPRINT, null, 2) + '\n',
     [SKILL_ROOT + '/logical-run-spec/script.mjs']: '//MOCK-SCRIPT',
   }
   Object.assign(base, seed)
   const fs = suppliedFs || makeFs(base)
-  const sub = subprocess || makeIsolatedSubprocess({ fs, compileScript: '//MOCK-SCRIPT' })
+  const sub = subprocess || makeIsolatedSubprocess({ fs, compileScript: '//MOCK-SCRIPT', recordsHost: testRecordsHost })
   const { handlers, definedTools, events, ctx } = loadHost({ fs, subprocess: sub, sandboxPolicy, ...extra })
   return { handlers, definedTools, events, ctx, fs, sub }
 }
@@ -85,6 +95,26 @@ async function runOnce(eng, events, wfRun, args) {
 }
 
 function settleRun(eng, events, runId, scriptStatus, extra = {}) {
+  // T6：段末扫描回退退役后，业务结果与节点记录唯一来源是 [vwf-attempt] 逐次事件；
+  // 测试按脚本真实输出格式为 results 中每个节点补一条完成事件。
+  const results = extra.results && typeof extra.results === 'object' && !Array.isArray(extra.results) ? extra.results : {}
+  let k = 0
+  for (const nodeId of Object.keys(results)) {
+    const res = results[nodeId]
+    if (res == null || typeof res !== 'object') continue
+    k += 1
+    events.get('workflow/log')({ id: runId }, '[vwf-attempt]' + JSON.stringify({ a: 's', k, n: nodeId, r: 0, t: 'call' }))
+    const ev = { a: 'e', k, n: nodeId, r: 0, t: 'call', s: 'completed', q: res }
+    const node = SPEC_BLUEPRINT.nodes.find((n) => n.id === nodeId)
+    const path = node && node.output && node.output.outcomePath ? node.output.outcomePath : null
+    if (path) {
+      const raw = path.indexOf('$.') === 0 ? path.slice(2) : path
+      let cur = res
+      for (const key of raw.split('.')) cur = cur && typeof cur === 'object' ? cur[key] : undefined
+      if (cur !== undefined) { ev.o = cur; ev.u = path }
+    }
+    events.get('workflow/log')({ id: runId }, '[vwf-attempt]' + JSON.stringify(ev))
+  }
   eng.end(runId, 'completed', { status: scriptStatus, ...extra })
   events.get('workflow/end')({ id: runId }, { stopReason: 'completed' })
 }
@@ -351,7 +381,7 @@ test('#79 创建逻辑运行：稳定 logical_run_id + 快照 Rev1 冻结 + 第 
   assert.equal(rec.segments[0].status, 'DONE')
   // 节点实际记录（Rev1 / p1/m1）+ 业务结果（outcomePath 提取）
   const exp = rec.node_attempts.find((a) => a.node === 'explore')
-  assert.equal(exp.snapshot_revision, 1)
+  assert.equal(String(exp.snapshot_revision), '1')
   assert.equal(exp.provider, 'p1')
   assert.equal(exp.model, 'm1')
   assert.equal(rec.business_outcomes.explore.outcome, 'PASS', '业务结果按 outcomePath 提取并与 Lifecycle 分别持久化')
@@ -386,7 +416,7 @@ test('#79 跨人工决策同一逻辑运行：WAITING_HUMAN 结构化 reason →
   assert.equal(eng.starts[1].args.decision_id, 'd1')
   events.get('workflow/start')({ id: 'run-2', meta: { name: 'x' } })
   settleRun(eng, events, 'run-2', 'DONE', {
-    results: { explore: { verdict: 'PASS' }, closeout: { result: 'final' } },
+    results: { closeout: { result: 'final' } },
     completion: { type: 'EVALUATION_PASSED', node: 'closeout', path: '$.result' },
   })
   await p2
@@ -449,9 +479,9 @@ test('#79 model_overrides 续跑：追加 Rev2 不覆盖 Rev1，节点保留当�
   // 节点实际记录：段 1 explore 用 Rev1/p1/m1；段 2 closeout 用 Rev2/p1/m1
   const exp = rec.node_attempts.find((a) => a.node === 'explore')
   const clo = rec.node_attempts.find((a) => a.node === 'closeout')
-  assert.equal(exp.snapshot_revision, 1)
+  assert.equal(String(exp.snapshot_revision), '1')
   assert.deepEqual({ provider: exp.provider, model: exp.model }, { provider: 'p1', model: 'm1' })
-  assert.equal(clo.snapshot_revision, 2)
+  assert.equal(String(clo.snapshot_revision), '2')
   assert.deepEqual({ provider: clo.provider, model: clo.model }, { provider: 'p1', model: 'm1' })
 })
 
@@ -608,6 +638,14 @@ test('#79 重启回载：逻辑运行摘要全量回载，list join 与续跑索
   assert.equal(row2.dashboard.last_outcome.outcome, 'PASS')
   assert.ok(row1.dashboard, '非活跃段行同样携带同一逻辑运行的投影')
   assert.equal(row1.dashboard.lifecycle, 'COMPLETED')
+  // T2d：runs.list 行携带行级 logical_summary（客户端看板不再逐行调 vwf.logicalRuns.get）
+  assert.ok(row2.logical_summary, '行携带 logical_summary')
+  assert.equal(typeof row2.logical_summary.title, 'string')
+  assert.equal(row2.logical_summary.lifecycle_state, 'COMPLETED')
+  assert.ok(row2.logical_summary.outcomes.includes('PASS'), 'outcomes 透出业务结果：' + JSON.stringify(row2.logical_summary.outcomes))
+  assert.ok(row2.logical_summary.rework && typeof row2.logical_summary.rework.max_attempts === 'number', 'rework 摘要存在')
+  assert.deepEqual(row1.logical_summary, row2.logical_summary, '同一逻辑运行的多段行摘要一致')
+  assert.ok(JSON.stringify(row2.logical_summary).length < 400, '单行摘要保持轻量')
   // 损坏摘要容错：跳过并留痕，不阻断其余回载
   envB.fs._files.set(LOGICAL_DIR + '/' + encodeURIComponent('broken') + '.json', '{oops')
   const envC = env({ seed: Object.fromEntries(envB.fs._files), extra: { workflowEngine: makeEngine('c-'), agents: { requireInitiator: () => ({}), currentInitiator: () => null } } })
@@ -936,4 +974,18 @@ test('FIX-226：旧形态编译输出无角色元信息时快照记为无条目�
   const rec = readLogical(fs, 'issue-roles-old')
   assert.deepEqual(rec.snapshots[0].roles.entries, [], '无角色元信息时条目为空，不编造摘要')
   assert.ok(!rec.control_events.some((e) => e.type === 'role_inline_degraded'), '无元信息不等于降级，不误报控制事件')
+})
+
+test('T2d 降级：dist/dashboard-projection.cjs 缺失时 runs.list / history 仍返回现有运行行', async () => {
+  const e = env({})
+  // 事件流已存在一个引擎运行（内存记录），但尚未加载续跑/投影内核
+  e.events.get('workflow/start')({ id: 'run-existing', meta: { name: '既有运行', description: '' } })
+  await drain()
+  e.fs._files.delete(REPO + '/packages/dsh-visual-workflow/dist/dashboard-projection.cjs')
+  const list = await call(e.handlers, 'vwf.runs.list', {})
+  const row = list.runs.find((r) => r.id === 'run-existing')
+  assert.ok(row, '投影内核缺失不影响 runs.list 返回现有运行：' + JSON.stringify(list))
+  assert.equal(row.name, '既有运行')
+  const hist = await call(e.handlers, 'vwf.runs.history', {})
+  assert.ok(hist.runs.some((r) => r.id === 'run-existing'), '投影内核缺失不影响 runs.history')
 })

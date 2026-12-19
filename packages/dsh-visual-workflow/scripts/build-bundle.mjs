@@ -333,6 +333,9 @@ const exploreHandoffTemplateSrc = join(repoRoot, 'templates', 'wf-explore.json')
 const nodeIsolationLauncherSrc = join(root, '..', '..', 'scripts', 'node-isolation-launcher.mjs')
 const cwfValidateSrc = join(root, '..', '..', 'scripts', 'cwf-validate.mjs')
 const nodeIsolationSchemaSrc = join(root, '..', '..', 'docs', 'design', 'node-isolation', 'schema.json')
+// WFM-79：handoff 交接包 schema 是建设证据的判定规范，随插件分发（真源跟着插件走）。
+// 任务启动时由 cwf-run-init 从本资产复制一份 run 私有副本并冻结。
+const handoffSchemaSrc = join(root, '..', '..', 'docs', 'design', 'construction-workflow', 'handoff.schema.json')
 const structuredOutputSrc = join(root, 'src', 'structured-output.mjs')
 const nodeProviderWorkerSrc = join(root, 'src', 'node-provider-worker.mjs')
 const nodeProviderProxySrc = join(root, 'src', 'node-provider-loopback-proxy.mjs')
@@ -368,6 +371,7 @@ const exploreHandoffTemplateBody = readFileSync(exploreHandoffTemplateSrc, 'utf8
 const nodeIsolationLauncherBody = readFileSync(nodeIsolationLauncherSrc, 'utf8')
 const cwfValidateBody = readFileSync(cwfValidateSrc, 'utf8')
 const nodeIsolationSchemaBody = readFileSync(nodeIsolationSchemaSrc, 'utf8')
+const handoffSchemaBody = readFileSync(handoffSchemaSrc, 'utf8')
 const outcomePresetsBody = readFileSync(outcomePresetsSrc, 'utf8')
 const dashboardProjectionBody = readFileSync(dashboardProjectionSrc, 'utf8')
 const structuredOutputBody = readFileSync(structuredOutputSrc, 'utf8')
@@ -412,6 +416,7 @@ const stamp = {
   nodeIsolationLauncher: sha256(nodeIsolationLauncherBody),
   cwfValidate: sha256(cwfValidateBody),
   nodeIsolationSchema: sha256(nodeIsolationSchemaBody),
+  handoffSchema: sha256(handoffSchemaBody),
   structuredOutput: sha256(structuredOutputBody),
   outcomePresets: sha256(outcomePresetsBody),
   dashboardProjection: sha256(dashboardProjectionBody),
@@ -450,6 +455,7 @@ const requiredArtifacts = [
   join(dist, 'node-isolation-launcher.mjs'),
   join(dist, 'cwf-validate.mjs'),
   join(dist, 'node-isolation-schema.json'),
+  join(dist, 'handoff.schema.json'),
   join(dist, 'outcome-presets.json'),
   join(dist, 'dashboard-projection.cjs'),
   join(dist, 'structured-output.mjs'),
@@ -555,6 +561,8 @@ copyFileSync(exploreHandoffTemplateSrc, join(dist, 'explore-handoff-template.jso
 copyFileSync(nodeIsolationLauncherSrc, join(dist, 'node-isolation-launcher.mjs'))
 copyFileSync(cwfValidateSrc, join(dist, 'cwf-validate.mjs'))
 copyFileSync(nodeIsolationSchemaSrc, join(dist, 'node-isolation-schema.json'))
+// WFM-79：handoff schema 随插件分发；cwf-run-init 据此建立 run 私有冻结副本
+copyFileSync(handoffSchemaSrc, join(dist, 'handoff.schema.json'))
 copyFileSync(outcomePresetsSrc, join(dist, 'outcome-presets.json'))
 // #75 S-4：看板只读投影内核随 dist 分发（loadDist 加载，同目录无额外引用）
 copyFileSync(dashboardProjectionSrc, join(dist, 'dashboard-projection.cjs'))

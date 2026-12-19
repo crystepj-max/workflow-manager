@@ -308,6 +308,40 @@ return {
       if (fs === undefined) return false
       try { const info = await fs.stat(await fs.resolve(path)); return !!(info && info.type === 'file') } catch (e) { return false }
     }
+    // T2a：records 文件版本令牌（路径口径与 scripts/records-host.mjs fileOf 一致）。
+    // 真实 fs 的 version 含 dev/inode/size/mtimeNs/ctimeNs，天然覆盖外部进程原子替换与宿主重启；
+    // 仅在缺失 version 时退化为进程内读文本的长度+哈希；文件不存在返回稳定哨兵 'missing'。
+    function recordsFileOf(dir, id) { return dir + '/' + encodeURIComponent(String(id)) + '.json' }
+    function recordsTextVersion(text) {
+      let h = 2166136261 >>> 0
+      for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0 }
+      return 't:' + text.length + ':' + h.toString(16)
+    }
+    function isNotFoundError(e) {
+      const code = String((e && e.code) || '')
+      const msg = String((e && e.message) || e || '')
+      return code === 'ENOENT' || code === 'ENOTDIR' || /^(ENOENT|ENOTDIR)\b/.test(msg)
+    }
+    // 只有确认文件/路径不存在时才返回稳定哨兵 'missing'；其他无法确定的情况（如 EIO）
+    // 返回 null，调用方省略该字段，让客户端按旧行为逐 tick 降级读取，避免把异常当成持续缺失而漏刷。
+    async function recordsVersionOf(id) {
+      let d = null
+      if (fs !== undefined) { try { d = await homeDirs() } catch (e) { return null } }
+      if (!d) return null
+      try {
+        const target = await fs.resolve(recordsFileOf(d.recordsDir, id))
+        let info
+        try { info = await fs.stat(target) } catch (e) { return isNotFoundError(e) ? 'missing' : null }
+        if (!info) return 'missing'
+        if (info.type !== 'file') return null
+        if (typeof info.version === 'string' && info.version) {
+          return typeof info.size === 'number' ? info.version + ':' + info.size : info.version
+        }
+        try {
+          return recordsTextVersion(await fs.readText(target))
+        } catch (e) { return isNotFoundError(e) ? 'missing' : null }
+      } catch (e) { return isNotFoundError(e) ? 'missing' : null }
+    }
 
     // ── 内核与资产加载：唯一来源 = 插件 dist/ ────────────────────────────────
     // 静态 bundle 可直接注入已加载模块（__VWF_KERNELS__，真 import，零 eval）；动态闭包
@@ -726,7 +760,8 @@ return {
       label: '逻辑运行摘要',
       dirKey: 'logicalRunsDir',
       touch: (rec) => { rec.updated_at = Date.now() },
-      serialize: (rec) => logicalRunPayload(rec),
+      // 落盘摘要不携带瞬时 records_version（该字段只随 RPC 读取载荷下发）
+      serialize: async (rec) => (await proj()).logicalRunPayload(rec),
     })
     const logicalRuns = logicalStore.records
     const logicalRunByEngineRun = new Map() // 引擎运行 id → logical_run_id（段反查，看板 join 用）
@@ -906,8 +941,8 @@ return {
       return seg
     }
     // 段收尾 → 八态 Lifecycle + 结构化 reason（R1/R6/R11）。引擎段状态原样保留在
-    // segment.status；Lifecycle 闸门不改写专业结果（R7）——业务结果由
-    // recordNodeAttempts 独立落档，不参与状态映射。
+    // segment.status；Lifecycle 闸门不改写专业结果（R7）——业务结果由逐次
+    // attempt 提交回填，不参与状态映射。
     // LOC-030：脚本携带经校验的显式终止描述（termination={business_outcome,lifecycle,
     // reason_code,resumable,resume_node,completion_type?}）时优先按描述映射——技术执行段
     // 结束不再自动等于业务完成：BLOCKED 非终态可恢复；COMPLETED 描述必须有有效完成映射
@@ -938,78 +973,13 @@ return {
       if (stopReason === 'error') return { state: 'FAILED', reason: logicalReason('ENGINE_ERROR') }
       return null
     }
-    // 业务结果提取：新模式 outcomePath/completionPath（$.x.y 语法）；旧模式无声明
-    // 不编造。control_event.triggering_node_outcome 兜底（额度耗尽时触发节点）。
-    function readOutcomePath(obj, path) {
-      const raw = String(path || '')
-      const keys = (raw.indexOf('$.') === 0 ? raw.slice(2) : raw).split('.').filter(Boolean)
-      let cur = obj
-      for (const k of keys) {
-        if (cur == null || typeof cur !== 'object') return undefined
-        cur = cur[k]
-      }
-      return cur
-    }
-    function outcomePathOf(dsl, nodeId) {
-      const node = ((dsl && dsl.nodes) || []).find((n) => n && n.id === nodeId) || null
-      return (node && node.output && (node.output.outcomePath || node.output.completionPath)) || null
-    }
-    // node_attempts 入档与 Formal Record 提交共用同一业务结果事实源。
-    function businessOutcomeOf(dsl, nodeId, r, controlEvent) {
-      const path = outcomePathOf(dsl, nodeId)
-      let outcome = path !== null ? readOutcomePath(r, path) : undefined
-      if (outcome === undefined && controlEvent && controlEvent.node_id === nodeId && controlEvent.triggering_node_outcome !== undefined) {
-        outcome = controlEvent.triggering_node_outcome
-      }
-      return outcome
-    }
-    // 段内新完成节点（段末 results − 段首 results）→ node_attempts 记录当时实际
-    // Snapshot Revision / Provider / Model（段内修订冻结，逐节点准确）+ 声明了业务
-    // 结果路径的节点入 business_outcomes（与 Lifecycle 分别持久化）。
-    // 旧冻结脚本只能扫描段末快照；s 编号与逐次事件 k 编号分开，不推测调用次数。
-    // 执行状态只由调用路径提供，不能从专业业务值（即使同名 INTERRUPTED）推断。
-    function segmentScanAttempt(rec, nodeId, outcome, status = 'completed') {
-      const snap = activeSnapshot(rec)
-      const eff = snap && snap.provider_model && snap.provider_model[nodeId]
-      const segment = rec.segments.length
-      const seq = rec.node_attempts.filter((a) => a.segment === segment && a.evidence_source === 'segment_scan').length + 1
-      return {
-        node: String(nodeId), segment,
-        attempt_id: 'a' + segment + 's' + seq, evidence_source: 'segment_scan',
-        status,
-        snapshot_revision: snap ? snap.revision : null,
-        provider: String((eff && eff.provider) || 'default'), model: String((eff && eff.model) || 'default'),
-        outcome: outcome === undefined ? null : outcome, completed_at: Date.now(),
-        ...(rec.node_isolation && rec.node_isolation[nodeId] || {}),
-      }
-    }
-    function recordNodeAttempts(rec, dsl, beforeKeys, results, controlEvent) {
-      const segNo = rec.segments.length
-      let added = 0
-      for (const nodeId of Object.keys(results || {})) {
-        if (beforeKeys && beforeKeys.has(nodeId)) continue
-        const r = results[nodeId]
-        if (r == null || typeof r !== 'object') continue
-        const path = outcomePathOf(dsl, nodeId)
-        const outcome = businessOutcomeOf(dsl, nodeId, r, controlEvent)
-        const attempt = segmentScanAttempt(rec, nodeId, outcome)
-        rec.node_attempts.push(attempt)
-        if (outcome !== undefined && outcome !== null) {
-          rec.business_outcomes[String(nodeId)] = {
-            outcome: outcome,
-            path: path,
-            segment: segNo,
-            snapshot_revision: attempt.snapshot_revision,
-            at: attempt.completed_at,
-          }
-        }
-        added++
-      }
-      if (added) rec.updated_at = Date.now()
-      return added
-    }
     async function logicalRunPayload(rec) {
-      return (await proj()).logicalRunPayload(rec)
+      const payload = (await proj()).logicalRunPayload(rec)
+      // T2a：客户端按该版本令牌决定是否调用 vwf.records.list（免去每 3 秒派生 records-host 子进程）
+      // 版本无法确定（null）时省略字段，客户端沿用旧载荷降级读取，不把探测异常当成持续缺失。
+      const recVersion = await recordsVersionOf(rec.logical_run_id)
+      if (recVersion !== null) payload.records_version = recVersion
+      return payload
     }
     // 队列实现收敛于 logicalStore（LOC-004）；保留原函数名作为薄委托，11 个调用点零改动
     function requestLogicalPersist(id) { logicalStore.persist(id) }
@@ -1146,8 +1116,8 @@ return {
     const segmentCtrls = new Map() // 引擎运行 id → AbortController（段取消）
     // LOC-029 逐次 attempt 提交：编译脚本在每次真实调用前后输出 [vwf-attempt] 行，
     // 宿主据此向 Records Store 逐次提交执行记录并在段收尾按「确认 → 回填节点最新索引」
-    // 固定顺序推进。编排逻辑在 scripts/attempt-ledger.cjs（dist 内核，不占 dynamic
-    // 闭包载荷预算）；内核缺失（未随 dist 部署）时回退既有段末扫描行为。
+    // 固定顺序推进（LOC-029）；pre-LOC-029 段末扫描回退已退役（T6），
+    // 逐次 attempt 提交是 node_attempts / Formal Records 的唯一来源。
     let attkP = null
     const attk = () => (attkP = attkP || loadDist('attempt-ledger.cjs').then((m) => m.create({
       call: recordsHostCall,
@@ -1156,12 +1126,38 @@ return {
         return lrId ? logicalRuns.get(lrId) : null
       },
       snapOf: activeSnapshot,
-      onLine: (ev, lrec) => {
-        if (!ev || !ev.n || !ev.ri || typeof ev.ri !== 'object') return
-        if (ev.a !== 'e' && ev.a !== 'l') return
-        if (ev.a === 'e' && ev.s && ev.s !== 'completed') return
-        lrec.resolved_inputs_map = lrec.resolved_inputs_map || {}
-        lrec.resolved_inputs_map[String(ev.n)] = ev.ri
+      // LOC-026（T6 迁移）：逐次提交成为 Proof 唯一签发通道后，verifyBranch 完成事件
+      // 在此补宿主侧证明绑定——候选实况捕获 candidate_ref / candidate_match 与隔离资格，
+      // 口径与段末扫描回退退役前一致（捕获失败如实记 candidate_match=false，fail closed）。
+      proofMetaOf: async (ev, lrec) => {
+        if (!ev || ev.a !== 'e' || !ev.w || typeof ev.w !== 'object') return null
+        const snap = activeSnapshot(lrec)
+        const wf = snap && snap.workflow && snap.workflow.dsl ? snap.workflow.dsl : null
+        const node = ((wf && wf.nodes) || []).find((n) => n && n.id === ev.n) || null
+        let iso = { guarantee: 'unavailable' }
+        try { iso = await probeIsolationGuarantee() } catch (e) { /* 探针失败按不可用 */ }
+        let proofGate = { ok: false, decision: { ok: false, reason: 'canIssueProof unavailable' } }
+        try {
+          proofGate = await niHostCall('canIssueProof', {
+            isolation_guarantee: iso.guarantee,
+            profile: String((node && node.profile) || ''),
+            node_capabilities: node && node.node_capabilities ? node.node_capabilities : undefined,
+          })
+        } catch (e) { /* 资格查询失败不猜成允许 */ }
+        const canProof = !!(proofGate && proofGate.ok && proofGate.decision && proofGate.decision.ok)
+        let cand = null
+        try {
+          const c = await wsHostCall('captureCandidate', { logical_run_id: lrec.logical_run_id, capability: capabilityFor(lrec.logical_run_id) })
+          if (c && c.candidate) cand = c.candidate
+        } catch (e) { /* 捕获失败：candidate_ref 为空 + candidate_match=false，闸门按 mismatch 拒绝 */ }
+        const res = ev.q && typeof ev.q === 'object' ? ev.q : null
+        return {
+          candidate_ref: cand,
+          candidate_match: !!(cand && res && res.candidate_sha256 === cand.version.content_sha256),
+          isolation_guarantee: iso.guarantee || 'unavailable',
+          independent_proof_eligible: canProof,
+          independent_proof_block_reason: canProof ? null : String((proofGate && proofGate.decision && proofGate.decision.reason) || (iso.guarantee !== 'enforced' ? 'isolation_guarantee=unavailable' : '节点不具备 independent_proof')),
+        }
       },
     })))
     // Safe Pause 的检查点观察：仅 action=pause 等待检查点；interrupt 即时路径不经此。
@@ -1484,7 +1480,7 @@ return {
       observeBaselineRequest(info.id, message)
       maybeAbortAtBaselinePending(info.id, message)
       observeArtifactSubmit(info.id, message)
-      attk().then((t) => t.line(info.id, message)).catch(() => { /* 内核缺失：段末扫描回退 */ })
+      attk().then((t) => t.line(info.id, message)).catch(() => { /* 内核缺失：逐次证据不可用 */ })
     })
     ctx.on('workflow/agent-start', (info, agent) => onRun(info.id, (rec) => rec.agents.push({ seq: agent.seq, label: String(agent.label || ''), phase: agent.phase ? String(agent.phase) : '', outcome: 'running' })))
     // 按 seq 精确匹配：pipeline 并发下 agent-start/agent-end 可能交错到达
@@ -1802,10 +1798,15 @@ return {
           Object.assign(row, lj)
           // #75 S-4：只读看板投影（lifecycle 已在 join；此处补预算/快照/最近结果/最近事件）
           row.dashboard = dashOf(lj.logical_run_id)
+          // T2d：行级逻辑摘要（看板列表不再逐行调 vwf.logicalRuns.get 预取）
+          const lrec = logicalRuns.get(lj.logical_run_id)
+          if (lrec && projKernel && typeof projKernel.logicalSummaryOf === 'function') row.logical_summary = projKernel.logicalSummaryOf(lrec)
         }
         return row
       })
-      out.push(...(await uiResume()).unstartedRuns(logicalRuns.values()))
+      // T2d：投影内核可选；摘要函数仅在成功加载时下传，缺失时未起段行仍列出（无 logical_summary）
+      const summaryOf = projKernel && typeof projKernel.logicalSummaryOf === 'function' ? projKernel.logicalSummaryOf : null
+      out.push(...(await uiResume()).unstartedRuns(logicalRuns.values(), summaryOf))
       if (projKernel) out.push(...projKernel.unstartedIsolationRuns(logicalRuns.values()))
       out.sort((a, b) => ((b.startedAt || 0) - (a.startedAt || 0)) || byId(b.id, a.id))
       return { runs: out }
@@ -2094,24 +2095,6 @@ return {
       }
       return { files: out, state: 'ok' }
     }
-    // 打包角色包回退：用户模板 bundleRoles 产物旁的 roles/ 快照
-    async function bundledLegacyRoles() {
-      const out = new Map()
-      const d = await homeDirs()
-      for (const spot of generatedRoots().concat(d ? [d.skillRoot] : [])) {
-        for (const ent of (await listDirOrNull(spot)) || []) {
-          if (!ent || ent.type !== 'directory' || !ent.name || ent.name === 'roles') continue
-          for (const rf of (await listDirOrNull(spot + '/' + ent.name + '/roles')) || []) {
-            if (!rf || rf.type !== 'file' || !rf.name || !rf.name.endsWith('.md')) continue
-            const id = rf.name.slice(0, -3)
-            if (!id || out.has(id)) continue
-            const text = await readTextIfExists(spot + '/' + ent.name + '/roles/' + rf.name)
-            if (text !== null) out.set(id, text)
-          }
-        }
-      }
-      return out
-    }
     // 目录事实带短时缓存：页面打开/角色管理/角色变更会连续拉取列表；自身写操作立即失效，
     // 外部直接改文件的变更最迟 2 秒可见
     let catalogCache = null
@@ -2119,12 +2102,11 @@ return {
     async function collectRoleCatalog() {
       if (catalogCache && Date.now() - catalogCache.at < 2000) return catalogCache.value
       const inv = await readRoleFiles()
-      let bundled = new Map()
-      try { bundled = await bundledLegacyRoles() } catch (e) { /* 回退源不可用不阻断 */ }
       const value = {
         state: inv.state, message: inv.message || '',
         workspace: Array.from(inv.files, ([id, f]) => ({ id: id, content: f.content })),
-        bundled: Array.from(bundled, ([id, content]) => ({ id: id, content: content })),
+        // T6：bundledLegacyRoles 打包角色包回退已退役；保留空数组兼容现有响应形状
+        bundled: [],
       }
       catalogCache = { at: Date.now(), value: value }
       return value
@@ -2500,123 +2482,6 @@ return {
       dir: 'operations_dir', dirField: 'operationsDir', noHome: '无法解析 DSH Home：operations 目录不可用',
       graceMs: 120000, maxBytes: 1024 * 1024,
     })
-    // 节点收尾产物 → commit 条目（单一提交通道的宿主侧采集）：
-    //  - 每个本段新完成节点 → node:<logical_run_id>:<nodeId> 的追加 Revision；
-    //  - verifyBranch 节点（审核/测试）强制加发 proof：<logical_run_id>:<nodeId> 的
-    //    proof_decision，body 绑定 verified_branch / verified_head / workspace；
-    //    依赖（覆盖的 Record Revision）由 Store 端在签发时刻按当时全部节点/产物
-    //    记录结链——之后目标 Revision 前进，旧 Proof 即 not_covering_current（stale）。
-    // verified_* 以节点结论为准（编译脚本 claimError 已强制校验其存在）。
-    // LOC-026：Proof 绑定宿主签发时刻实况捕获的 candidate_ref（权威），并记录节点自报
-    // candidate_sha256 的核对结论 candidate_match；捕获失败仅记 candidate_match=false
-    //（闸门按 mismatch 拒绝，不当 legacy 放行）。
-    //  - verifyBranch 节点强制加发 proof；dependencies 来自 resolved_inputs（LOC-034），
-    //    不再从 Store 全量推导。段内 [vwf-attempt] 的 ri 由 attempt-ledger 写入
-    //    logicalRec.resolved_inputs_map；段末扫描回退时按上游节点补引用，并如实标
-    //    host_bound（宿主回填，非节点声明）。
-    //  - 回填项只给 producer：同批内上游 node_result 先于 proof 落库，Store 侧据此钉到
-    //    其正式 Revision。不得自造 tmp-exec 引用——摘要对不上会让整批 commit 中止。
-    function resolvedInputsFor(logicalRec, nodeId, results, isProof, newKeys) {
-      const riMap = logicalRec.resolved_inputs_map || {}
-      if (riMap[nodeId]) return riMap[nodeId]
-      if (!isProof) return { mode: 'legacy', items: [] }
-      const idx = Array.isArray(newKeys) ? newKeys.indexOf(nodeId) : -1
-      const upstream = idx >= 0 ? newKeys.slice(0, idx) : Object.keys(results || {}).filter((k) => k !== nodeId)
-      const items = upstream.filter((k) => results[k] != null).map((k) => ({
-        binding: 'from_' + k,
-        producer: String(k),
-      }))
-      const sync = logicalRec.last_gate_sync
-      if (sync && sync.record_id && sync.record_revision) {
-        items.push({
-          binding: 'sync',
-          record_ref: { record_id: sync.record_id, record_revision: sync.record_revision },
-          version_ref: 'record:' + sync.record_id + '@' + sync.record_revision,
-        })
-      }
-      return { mode: 'host_bound', items }
-    }
-    async function nodeRecordEntries(logicalRec, dsl, results, newKeys, segNo, ws, snap, controlEvent) {
-      const logicalRunId = logicalRec.logical_run_id
-      const entries = []
-      let cand = null
-      for (const nodeId of newKeys) {
-        const res = results[nodeId]
-        if (res == null || typeof res !== 'object') continue
-        const node = ((dsl && dsl.nodes) || []).find((n) => n && n.id === nodeId) || null
-        const outcome = businessOutcomeOf(dsl, nodeId, res, controlEvent)
-        const provenance = {
-          logical_run_id: logicalRunId,
-          node: String(nodeId),
-          attempt: segNo,
-          snapshot_revision: snap ? String(snap.revision) : 'unspecified',
-          provider: String((snap && snap.provider_model && snap.provider_model[nodeId] && snap.provider_model[nodeId].provider) || 'default'),
-          model: String((snap && snap.provider_model && snap.provider_model[nodeId] && snap.provider_model[nodeId].model) || 'default'),
-          produced_by: 'vwf:runtime',
-          node_business_outcome: outcome === undefined ? null : outcome,
-          ...(logicalRec.node_isolation && logicalRec.node_isolation[nodeId] || {}),
-        }
-        entries.push({
-          type: 'node_result',
-          record_id: 'node:' + logicalRunId + ':' + nodeId,
-          provenance,
-          body_value: res,
-          resolved_inputs: resolvedInputsFor(logicalRec, nodeId, results, false, newKeys),
-        })
-        if (node && node.verifyBranch) {
-          const iso = await probeIsolationGuarantee()
-          const proofGate = await niHostCall('canIssueProof', {
-            isolation_guarantee: iso.guarantee,
-            profile: String(node.profile || ''),
-            node_capabilities: node.node_capabilities || undefined,
-          })
-          const canProof = proofGate.ok && proofGate.decision && proofGate.decision.ok
-          if (!cand) {
-            const c = await wsHostCall('captureCandidate', { logical_run_id: logicalRunId, capability: capabilityFor(logicalRunId) })
-            if (c.candidate) cand = c.candidate
-          }
-          const proofBody = {
-            node: String(nodeId),
-            verified_branch: res.verified_branch === undefined ? null : res.verified_branch,
-            verified_head: res.verified_head === undefined ? null : res.verified_head,
-            workspace: ws ? { workspace_id: ws.workspace_id || null, source_path: ws.source_path || null, work_branch: ws.work_branch || null } : null,
-            candidate_ref: cand,
-            candidate_match: !!(cand && res.candidate_sha256 === cand.version.content_sha256),
-            isolation_guarantee: iso.guarantee || 'unavailable',
-            independent_proof_eligible: canProof === true,
-            independent_proof_block_reason: canProof ? null : ((proofGate.decision && proofGate.decision.reason) || (iso.guarantee !== 'enforced' ? 'isolation_guarantee=unavailable' : '节点不具备 independent_proof')),
-          }
-          entries.push({
-            type: 'proof',
-            record_id: 'proof:' + logicalRunId + ':' + nodeId,
-            provenance,
-            body_value: proofBody,
-            resolved_inputs: resolvedInputsFor(logicalRec, nodeId, results, true, newKeys),
-          })
-        }
-      }
-      return entries
-    }
-    // 提交并刷新摘要互相引用（非阻断：证据记录失败不推翻专业结果，与落盘失败同待遇）
-    async function commitNodeRecords(logicalRec, entries) {
-      const r = await recordsHostCall('commit', {
-        logical_run_id: logicalRec.logical_run_id,
-        logical_run_ref: {
-          state: logicalRec.lifecycle.state,
-          title: logicalRec.title,
-          template_id: logicalRec.template_id,
-          task_id: logicalRec.task_id,
-        },
-        entries,
-      })
-      if (r.ok) {
-        logicalRec.formal_records = { record_count: r.record_count, last_commit_at: Date.now() }
-        requestLogicalPersist(logicalRec.logical_run_id)
-      } else if (r.notFound) log('records-host.mjs 未部署：本轮节点产物未入 Formal Records Store')
-      else log('Formal Records 提交失败（不影响运行）：' + r.error)
-      return r
-    }
-
     // ── Integration Gate（LOC-017）：「测试通过 → 人工验收」之间的自动集成闸门 ────
     // 编排契约（B1–B13，规格 .scratch/LOC-017-integration-gate/task-spec-V2.md）：
     //   触发 = WAITING_HUMAN 结算 + Git ISOLATED_WRITE（B1/B2）；未前进即放行（B3）；
@@ -2668,7 +2533,9 @@ return {
         // compareCandidate）；捕获/比较失败 fail closed；无 candidate_ref 的历史 Proof 记
         // legacy_unverified，不伪造绑定，仍由既有 Revision 覆盖判定约束（兼容冻结快照）。
         const candGate = async (plan) => {
-          const C = await recordsHostCall('assertCandidates', { logical_run_id: wsIdentity, candidate: plan.candidate })
+          // T6：放行前同时核验流程要求的审核/测试节点 Proof 齐全（缺逐次事件时不得空 Store 放行）；
+          // 已存在的历史 Proof（无 candidate_ref）仍按 legacy_unverified 兼容。
+          const C = await recordsHostCall('assertCandidates', { logical_run_id: wsIdentity, candidate: plan.candidate, required_nodes: verifyNodes })
           trace.candidate_checks = C.checks
           return C.pass ? null : blocked(C.code || 'GATE_CANDIDATE_FAILED', C.message || C.error)
         }
@@ -2819,23 +2686,13 @@ return {
             if (rerunCanon) onRun(rerunRunId, (r) => { r.status = rerunCanon; applyHdValue(r, rerunValue) })
             if (rerunResult && rerunResult.error) onRun(rerunRunId, (r) => { r.error_detail = String(rerunResult.error).slice(0, 500) })
             endLogicalSegment(logicalRec, rerunRunId, rerunCanon || String((rerunResult && rerunResult.stopReason) || ''))
-            const rerunResults = rerunValue && typeof rerunValue.results === 'object' && rerunValue.results ? rerunValue.results : null
-            // LOC-029：重跑段同样先结算逐次提交；无逐次事件（旧冻结脚本）走扫描回退
-            const attRerun = await attk().then((t) => t.settle(logicalRec, rerunRunId, logicalRec.segments.length)).catch(() => null)
-            const beforeKeys = new Set(Object.keys(rerunSeed))
-            if (!attRerun) recordNodeAttempts(logicalRec, dsl, beforeKeys, rerunResults, rerunValue && rerunValue.control_event)
+            // LOC-029：重跑段同样先结算逐次提交（T6 起不做段末扫描回退）
+            await attk().then((t) => t.settle(logicalRec, rerunRunId, logicalRec.segments.length)).catch(() => null)
             const trans2 = logicalTransitionFor(rerunCanon, rerunResult && rerunResult.stopReason, rerunValue)
             if (trans2) logicalSetState(logicalRec, trans2.state, trans2.reason)
             if (trans2 && trans2.state === 'BLOCKED' && trans2.reason && trans2.reason.code === 'COMPLETION_MISSING') {
               const rn2 = rerunValue && rerunValue.termination && typeof rerunValue.termination.resume_node === 'string' ? rerunValue.termination.resume_node : ''
               onRun(rerunRunId, (r) => { r.status = 'BLOCKED'; r.reason = 'COMPLETION_MISSING'; if (rn2) r.node = rn2 })
-            }
-            if (rerunResults && !attRerun) {
-              const newKeys = Object.keys(rerunResults).filter((k) => !beforeKeys.has(k))
-              if (newKeys.length) {
-                const entries = await nodeRecordEntries(logicalRec, dsl, rerunResults, newKeys, logicalRec.segments.length, fresh.ok && fresh.workspace ? fresh.workspace : ws, activeSnapshot(logicalRec), rerunValue && rerunValue.control_event)
-                if (entries.length) await commitNodeRecords(logicalRec, entries)
-              }
             }
             await refreshWorkspaceContext(logicalRec, wsIdentity)
             requestLogicalPersist(logicalRec.logical_run_id)
@@ -3467,17 +3324,10 @@ return {
           if (!(ck.degraded && prevPr && prevPr.degraded === false)) logicalRec.pause_resume = ck
           logicalRec.pause_state = null
           endLogicalSegment(logicalRec, runId, pauseAction === 'interrupt' ? 'CANCELLED_INTERRUPT' : 'CANCELLED_PAUSE')
-          // #79 逐节点语义在取消段不缺位：检查点 results（段首基线之后新完成的节点）
-          // 照常入档 node_attempts / business_outcomes（含溯源与结果提取）。
-          // LOC-029：新脚本段先结算逐次提交（确认 → 回填索引），旧脚本走段末扫描回退。
-          const attPause = await attk().then((t) => t.settle(logicalRec, runId, logicalRec.segments.length)).catch(() => null)
-          if (!attPause) recordNodeAttempts(logicalRec, v.sanitized, beforeResultKeys, ck.results, null)
-          // 中断语义：进行中/待执行的检查点节点 Attempt 记 INTERRUPTED（不产生正式成功
-          // 结果，恢复后整体重跑）；降级现场（无检查点）无法定位节点，登记为已知限制。
-          // 逐次提交段由 Store close 已把进行中 attempt 记为 interrupted，不重复入档。
-          if (pauseAction === 'interrupt' && ck.entry && !attPause) {
-            logicalRec.node_attempts.push(segmentScanAttempt(logicalRec, ck.entry, 'INTERRUPTED', 'interrupted'))
-          }
+          // #79 逐节点语义在取消段不缺位：进行中/待执行的 attempt 由逐次提交 Store
+          // 在段收尾 close 时记为 interrupted（T6 起不做段末扫描回退）；
+          // 降级现场（无检查点）无法定位节点，登记为已知限制。
+          await attk().then((t) => t.settle(logicalRec, runId, logicalRec.segments.length)).catch(() => null)
           logicalSetState(logicalRec, 'PAUSED', logicalReason(pauseAction === 'interrupt' ? 'USER_INTERRUPT' : 'USER_PAUSE', ck.degraded ? '该段无可用检查点，恢复需人工指定 entry' : ''))
           controlEvent(logicalRec, pauseAction === 'interrupt' ? 'interrupted' : 'paused', { run_id: runId, checkpoint_entry: ck.entry || null, checkpoint_degraded: ck.degraded === true })
           // LOC-027：暂停/中断前已发出的冻结请求照常结算（成功→入档已核验引用，
@@ -3597,7 +3447,6 @@ return {
           // 但不宣布完成、不重签 Proof，恢复后重放/续跑按提交键幂等补齐。
           const att = await attk().then((t) => t.settle(logicalRec, runId, logicalRec.segments.length)).catch(() => null)
           evidenceFailed = !!(att && att.x.length)
-          if (!att) recordNodeAttempts(logicalRec, v.sanitized, beforeResultKeys, value && value.results, value && value.control_event)
           if (evidenceFailed) {
             logicalSetState(logicalRec, 'FAILED', logicalReason('EVIDENCE_COMMIT_FAILED', att.x.join(';').slice(0, 300)))
           }
@@ -3616,17 +3465,8 @@ return {
               controlEvent(logicalRec, 'baseline_rebase', { revision: lastApplied.revision, entry: args.entry })
             }
           }
-          // LOC-008：节点收尾产物经 vwf.records.commit 单一通道入 Formal Records
-          // Store（非阻断）。段号与 recordNodeAttempts 同源；摘要互相引用随之刷新。
-          // LOC-029：逐次提交段已在调用时入 Store，跳过段末扫描（避免重复 Revision）。
+          // T6：段末扫描回退已退役；Formal Records 唯一写入通道是逐次 attempt 提交。
           const resultsNow = value && typeof value.results === 'object' && value.results ? value.results : null
-          if (resultsNow && !att) {
-            const newKeys = Object.keys(resultsNow).filter((k) => !beforeResultKeys.has(k))
-            if (newKeys.length) {
-              const entries = await nodeRecordEntries(logicalRec, v.sanitized, resultsNow, newKeys, logicalRec.segments.length, ws, activeSnapshot(logicalRec), value.control_event)
-              if (entries.length) await commitNodeRecords(logicalRec, entries)
-            }
-          }
           // LOC-027：已核验基线的事后核验——原路径被改写/删除或核验证据缺失=基线冲突，
           // BLOCKED 交人工（冻结副本已保留，可从确认节点重建新版本基线；不静默更新摘要）
           if (canon && logicalRec.evaluation_baseline && logicalRec.evaluation_baseline.status === 'verified') {

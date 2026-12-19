@@ -31,6 +31,8 @@ node scripts/cwf-evidence-verify.mjs .agent-runs/<run_id>
 
 Issue → 等待验收；Run → WAITING_HUMAN。呈递用户裁决：**通过 / 退回 / 有条件通过**。AI 不代签。
 
+> **写入即校验（WFM-73）**：签收（写 `acceptance_package` 且 `status=decided`）与收口（写 `closeout_summary`）会在落盘前自动跑整链，任一判定不通过即拒写且不落盘。上面手动执行的 `cwf-evidence-verify.mjs` 因此降为**兜底复核**——呈递时刻（`awaiting_decision`）写入不触发自动校验，故呈递前仍建议手动跑一次。签收按**实况**判，收口引用已签包按**签收时点快照**判（时点规则由 WFM-80 定义）。
+
 有条件通过：`decision=conditional_pass` + `feedback` 优化意见 → 收口（`acceptance_outcome=conditional_pass`，leftovers 保留意见）。
 
 退回：人工 rollback 回开发，基线不变，重新跑到新 UAT。

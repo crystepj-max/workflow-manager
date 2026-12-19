@@ -24,7 +24,14 @@ node scripts/cwf-run-init.mjs <Multica Task UUID> <run_id>
   worktree = `<主检出父目录>/<仓库名>-worktrees/<分支名>/`（相邻容器，**不在仓库内**）；
   运行目录 = **主检出**的 `.agent-runs/<run_id>/`（产物锚定主检出，不写进工作树——工作树才是可随时丢弃的目录）。
   任一工作树内执行 `cwf-run-init.mjs` 都得到同一套路径：锚点是主检出（`--git-common-dir`），不是当前目录。
+- **handoff schema 副本（WFM-79）**：初始化时把 schema 复制一份到 `.agent-runs/<run_id>/handoff.schema.json` 并**全程冻结**；来源（插件资产 / 仓库真源）、插件版本、资产 SHA-256 与建立时间**与副本同步落盘**在 `handoff.schema.provenance.json`，并一并写入 `run.json.handoff_schema`。版本取「资产所属插件包」的版本，与副本来源同源。
+- 若上一次初始化在写完副本、尚未写溯源之间中断，重试会报**孤立副本**可恢复错误：确认可重建就删掉该 run 目录重跑 `cwf-run-init`；需保留原副本则加 `--adopt-orphan-schema`。领养**保留副本字节**，且只有字节与当前真源一致时才把来源归到当前层级；不一致时来源记为 `unknown`、版本置空，并在 `run.json` 持久留下 `adopted_orphan` 与 `source_verified: false`，不冒充当前版本。
+- 复用既有副本前会校验溯源字段完整性与副本哈希：来源记录为空、缺字段或哈希与副本不符时报可恢复错误（哈希不符也可能是冻结后被动过），不会沿用旧版本与旧冻结时间。
+- 上面两类情形（孤立副本、哈希不符）都可以用 `--adopt-orphan-schema` 恢复，二者进入同一套领养逻辑。`cwf-run-init` 会阻断并要求人工选择；日常 `cwf-record write/check` **不阻断**，按副本内容继续校验，但会把「来源不可核实」显式告警出来。
 - run.json 绑定**需求基线版本**（与 Multica Task 的定义元数据一致）；之后不得静默换版。
+- 规范升级不影响正在跑的 Run：副本不会刷新，也不用重新 `run-init`。发现插件资产已升级时**不改写本 Run 副本、不报错阻断**，仅可提示存在新版本。
+- **不再写 `.agent-runs/schema/`**（旧的跨 Run 共享副本位置，会让校验依据取决于「谁最后初始化」）。校验来源顺序见契约 §8.4。
+- **历史 Run（无私有副本）**复核时按回落来源校验，输出会标注「非冻结校验」——该结论不得当作「按当时代规则通过」的合规依据，也不为它补造副本。
 - **之后全部工作在该 worktree 内进行**；任何 git / npm 命令一律 `git -C <worktree>` 或先 `cd <worktree>`，并核对 `git rev-parse --abbrev-ref HEAD` = `run.json.work_branch`，不一致即停（不得在主检出或别的 worktree 里"顺手"执行）。**本条只约束「在哪里干活」；「产物写到哪里」由上面的锚定规则约束（写主检出）。**
 - 同时登记本任务的**插件命名空间**（= run_id）与**开发 DSH 固定端口**：写在 `run.json.env_resources` 的 `plugin_namespace` 与 `dev_dsh_port`。
 - **开发 DSH 是唯一实例，端口固定 9527**（约定 §决策六）。运行期一切 DSH 开发操作都在这一实例上，不为每个 Run 分配独占 Home：
@@ -99,7 +106,8 @@ node scripts/cwf-checkpoint.mjs .agent-runs/<run_id>
 node scripts/cwf-evidence-verify.mjs .agent-runs/<run_id>
 ```
 
-3. 交接包 schema 校验由 `cwf-record` / `formal-records` 写入时自动调用（内核 `scripts/cwf-validate.mjs`，无独立 CLI）。证据链校验（§8.3 ①–⑫，含 CHORE-110 的存在性分层 ⑩–⑫）**任一不满足即不得呈递或签收**。
+3. 交接包 schema 校验由 `cwf-record` / `formal-records` 写入时自动调用（内核 `scripts/cwf-validate.mjs`，无独立 CLI）。证据链校验（§8.3 ①–⑭，含 CHORE-110 的存在性分层 ⑩–⑫ 与 WFM-80 的时点分流）**任一不满足即不得呈递或签收**。
+   **自 WFM-73 起，签收（写 `acceptance_package` 且 `status=decided`）与收口（写 `closeout_summary`）会在落盘前自动跑整链，不通过即拒写且不落盘**。上面手动执行的 `cwf-evidence-verify.mjs` 降为**兜底复核**：呈递时刻（`awaiting_decision`）写入不触发自动校验，故呈递前仍建议手动跑一次。
 4. Multica Task 按项目流程进入 `in_review`；Run → `WAITING_HUMAN`；呈递 UAT 卡与验收包，**AI 不代签**。不得在 `registry.json`、`BOARD.md` 或本地任务卡维护一份状态。
 
 5. 无人工操作 → 保持等待；跨日从**原 Run** 恢复，禁止另起丢失上下文的新 Run。
@@ -108,7 +116,9 @@ node scripts/cwf-evidence-verify.mjs .agent-runs/<run_id>
 
 ## 5. 人工验收（严格三态）
 
-**裁决前重跑** `cwf-checkpoint.mjs` + `cwf-evidence-verify.mjs`（§7.3 要求 Proof 绑定当前 HEAD，target 前进则重跑受影响的 Proof）。回填 `status=decided` + `decision` + `decided_by/at` + `verified_branch/head`。
+**裁决前重跑** `cwf-checkpoint.mjs`（§7.3 要求 Proof 绑定当前 HEAD，target 前进则重跑受影响的 Proof——这条仍是**必做**）。`cwf-evidence-verify.mjs` 改为**可选的手动预检**：签收写入已自动执行同一整链校验，结论不比它宽松，手动跑只是为了提前看到问题。回填 `status=decided` + `decision` + `decided_by/at` + `verified_branch/head`。
+
+**签收写入的自动校验（WFM-73）**：回填 `status=decided` 的那次写入会按**实况**口径自动跑整链——Proof 必须绑定当前 HEAD、checkpoint 不得过期，不满足即拒写。故「忘记跑命令」不再等于跳过校验；手动命令用于提前发现问题，不是放行依据。签收时刻**不**检查交付文件是否已被 target 删除（该检测归收口与事后复核，规格 WFM-73 R-9）。
 
 **签收后复核口径（WFM-80）**：签收完成后再复核同一份证据链，第 ④ 项按**签收时点快照**判定，主干后续正常前进不再使已签证据失效；只有当本任务声明交付范围（`dev_handoff.changes[].area`）中的文件已被 target **删除**时才判需新开 attempt 重跑重签。判定不可得时输出「未评估」，不当通过。
 

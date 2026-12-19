@@ -79,7 +79,7 @@ test('真实路由适配把隔离 worker 的声明产物交给宿主，完成返
     if (command === 'publishNodeArtifacts') return { ok: true, ...publishNodeArtifacts(f.workspace, input.context, input.artifact_binding, input.node) }
     if (command === 'spawnProviderWorker') {
       const prompt = input.prompt.map(part => part.text || '').join('\n')
-      assert.match(prompt, new RegExp('run 产物目录：' + input.context.artifact_output_path + '/'))
+      assert.ok(prompt.includes('run 产物目录：' + input.context.artifact_output_path + '/'))
       assert.equal(prompt.includes(f.binding.runDir + '/STATE.md'), false)
       assert.equal(JSON.stringify(input).includes(tokens.nodes.confirm), false)
       writeFileSync(join(input.context.artifact_output_path, 'evaluation-contract.md'), '# 来自真实隔离输出目录\n')

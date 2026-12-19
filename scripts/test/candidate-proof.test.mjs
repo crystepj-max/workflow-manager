@@ -194,7 +194,8 @@ test('越界符号链接：捕获拒绝，不跟随不外泄', () => {
   writeFileSync(join(outside, 'leaked.txt'), 'secret')
   let linkOk = true
   try {
-    symlinkSync(outside, join(repo, 'escape-dir'))
+    git(['config', 'core.symlinks', 'true'], repo)
+    symlinkSync(outside, join(repo, 'escape-dir'), 'dir')
     git(['add', 'escape-dir'], repo)
     git(['commit', '-q', '-m', 'add-symlink'], repo)
   } catch (e) {

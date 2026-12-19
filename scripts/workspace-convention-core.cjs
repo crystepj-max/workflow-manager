@@ -16,7 +16,9 @@ const RUN_ID_RE = /^(?:loc|cwf|feat|fix|chore|wfm)-\d+(?:-s\d+)?-r\d+$/;
 const BRANCH_RE = /^dev-.+-r\d+$/;
 
 // 机制目录（非运行标识，由脚本按约定在产物根内生成，不算违规）：
-//   schema      — handoff schema 的分发副本（cwf-run-init 写入，供外仓库使用）
+//   schema      — handoff schema 的**历史**分发副本位置。WFM-79 起不再写入（每个 Run
+//                 改在自己的 run 目录内持有私有冻结副本）；保留识别是为了让既有目录
+//                 不被判违规，不表示该位置仍是有效来源。
 //   env-store   — 任务环境组登记存储（ai-task-workspace-env 的 store）
 const MECHANISM_DIR_NAMES = ['schema', 'env-store'];
 
@@ -54,16 +56,30 @@ function parsePorcelain(text) {
 // 工作区范围分类：governed（治理区，强制） / external（例外区，接口约定计警告）
 // 例外区 = 外部运行时 / 编辑器创建的工作区，见模板 §1.10
 function scopeOfPath(absPath, opts) {
-  const { homedir = '', exemptAbsPrefixes = [], exemptPathSegments = [] } = opts || {};
-  const abs = path.resolve(absPath);
+  const { homedir = '', exemptAbsPrefixes = [], exemptPathSegments = [], platform = process.platform } = opts || {};
+  const isWin = platform === 'win32';
+  const pathMod = isWin ? path.win32 : path.posix;
+  // 只在 Windows 上转换文件系统分隔符 `\` → `/`；POSIX 上 `\` 是合法文件名字符，不得参与例外区路径段匹配。
+  const toSep = (p) => (isWin ? String(p || '').replace(/\\/g, '/') : String(p || ''));
+  const stripDrive = (p) => (isWin ? p.replace(/^[A-Za-z]:/, '') : p);
+  const abs = toSep(pathMod.resolve(absPath));
+  const absNoDrive = stripDrive(abs);
+  const home = homedir ? toSep(pathMod.resolve(homedir)) : '';
   for (const prefix of exemptAbsPrefixes) {
-    if (abs === prefix.replace(/\/$/, '') || abs.startsWith(prefix.endsWith('/') ? prefix : prefix + '/')) return 'external';
+    const norm = toSep(prefix).replace(/\/+$/, '');
+    if (!norm) continue;
+    if (abs === norm || abs.startsWith(norm + '/')
+      || (isWin && (absNoDrive === norm || absNoDrive.startsWith(norm + '/')))) return 'external';
   }
   for (const seg of exemptPathSegments) {
-    if (abs.includes(`/${seg}/`) || abs.endsWith(`/${seg}`)) return 'external';
+    const normSeg = toSep(seg).replace(/^\/+|\/+$/g, '');
+    if (abs.includes(`/${normSeg}/`) || abs.endsWith(`/${normSeg}`)) return 'external';
   }
-  if (homedir && abs.startsWith(homedir)) {
-    for (const seg of exemptPathSegments) if (abs.includes(`/${seg}/`)) return 'external';
+  if (home && abs.startsWith(home)) {
+    for (const seg of exemptPathSegments) {
+      const normSeg = toSep(seg).replace(/^\/+|\/+$/g, '');
+      if (abs.includes(`/${normSeg}/`)) return 'external';
+    }
   }
   return 'governed';
 }

@@ -79,6 +79,7 @@ test('真实 SDK 以宿主订阅模型桥启动，结构化工具与模型控制
   sdk = new DeepSeekHarness({
     dshHome, processCwd: root, cwd: root, profile: 'sdk', patches: [patch],
     provider: route.provider, model: route.model, reasoningEffort: 'high', maxTokens: 73,
+    initializeTimeoutMs: 25000,
     env: { DEEPSEEK_API_KEY: '', OPENAI_API_KEY: '' },
   })
   let accepted = false

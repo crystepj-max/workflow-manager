@@ -375,3 +375,43 @@ test('#400 宿主机械注入候选证明：candidate_sha256 存在时追加提�
   assert.deepEqual(injectCandidateProof(prompt, ''), prompt)
   assert.deepEqual(injectCandidateProof(prompt, null), prompt)
 })
+
+test('A2 宿主绝对路径守卫（routes + issueRun）：POSIX 拒绝盘符路径，Windows 接受完整盘符路径并拒绝盘符相对路径', async () => {
+  const dsl = { nodes: [{ id: 'worker', profile: 'researcher', model: { provider: 'deepseek-official', model: 'deepseek-v4-pro' } }] }
+  // createProviderRoutes
+  for (const bad of ['C:\\workspaces', 'C:/workspaces', 'C:workspaces', 'relative/ws']) {
+    assert.throws(() => createProviderRoutes({ logical_run_id: 'r1', work_root: bad, isolation_guarantee: 'enforced', dsl }, { platform: 'linux' }), /work_root must be absolute/)
+  }
+  assert.equal(createProviderRoutes({ logical_run_id: 'r1', work_root: '/tmp/workspaces', isolation_guarantee: 'enforced', dsl }, { platform: 'linux' }).ok, true)
+  for (const good of ['C:\\workspaces', 'C:/workspaces', '\\\\srv\\share\\workspaces', '//srv/share/workspaces']) {
+    assert.equal(createProviderRoutes({ logical_run_id: 'r1', work_root: good, isolation_guarantee: 'enforced', dsl }, { platform: 'win32' }).ok, true)
+  }
+  for (const bad of ['C:workspaces', 'C:foo\\bar', 'C:foo/bar', 'relative/ws', '\\root-only', '\\\\onlyhost', '//onlyhost']) {
+    assert.throws(() => createProviderRoutes({ logical_run_id: 'r1', work_root: bad, isolation_guarantee: 'enforced', dsl }, { platform: 'win32' }), /work_root must be absolute/)
+  }
+
+  // issueRun
+  const ws = { workspace_id: 'ws-1' }
+  const iso = { guarantee: 'enforced' }
+  for (const bad of ['C:\\workspaces', 'C:/workspaces', 'relative/ws']) {
+    await assert.rejects(
+      issueRun('run-a2-posix', dsl, null, ws, iso, async () => ({ workspaces: bad }), async () => ({ ok: true }), null, { platform: 'linux' }),
+      /workspace root unavailable/,
+    )
+  }
+  for (const bad of ['C:workspaces', 'C:ws/sub', 'relative/ws', '\\\\onlyhost', '//onlyhost']) {
+    await assert.rejects(
+      issueRun('run-a2-win-bad', dsl, null, ws, iso, async () => ({ workspaces: bad }), async () => ({ ok: true }), null, { platform: 'win32' }),
+      /workspace root unavailable/,
+    )
+  }
+  const okTokens = await issueRun(
+    'run-a2-win-ok', dsl, null, ws, iso,
+    async () => ({ workspaces: 'C:\\workspaces' }),
+    async (_cmd, input) => createProviderRoutes(input, { platform: 'win32' }),
+    null,
+    { platform: 'win32' },
+  )
+  assert.ok(okTokens.nodes.worker)
+  clearRun('run-a2-win-ok')
+})

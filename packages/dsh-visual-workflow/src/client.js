@@ -1078,6 +1078,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
     // readOnly = 整块只读视图（无把手/菜单/连线，也不选中）；
     // structureLocked = 仅锁结构（内置模板：仍可点选节点与连接做定位与查看，不能改结构）。
     // 两者都不渲染连线把手与右键菜单。
+    // T2b：Editor 异常导致布局为 null 时的安全空布局（画布退化为空图，不崩溃）
+    const EMPTY_LAYOUT = { pos: {}, rank: {}, seqLabels: {}, routes: new Map(), W: 400, H: 200 }
     function Canvas(props) {
       const dsl = props.dsl
       const wrapRef = React.useRef(null)
@@ -1088,9 +1090,15 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const [hoverTarget, setHoverTarget] = React.useState(null) // 拖线时鼠标指向的目标节点（高亮）
       const [menu, setMenu] = React.useState(null) // {x, y}
       const panRef = React.useRef(null)
+      // T2b：优先复用上层（Editor）已 memo 的布局；未传 layout 时保持自身计算（RunDetail 只读画布路径）。
+      // 仍无条件调用 useMemo 保持 Hooks 顺序；透传时跳过 key 序列化与 layoutGraph 重复计算。
+      const providedLayout = props.layout
+      const localLayoutKey = providedLayout === undefined
+        ? JSON.stringify({ entry: dsl.entry || '', n: (dsl.nodes || []).map(n => n.id), e: (dsl.edges || []).map(e => [e.from, e.to, e.on, e.outcome, e.countRound]), v: props.visibleTerminals || [] })
+        : ''
       const lay = React.useMemo(
-        () => layoutGraph(dsl, props.visibleTerminals || []),
-        [JSON.stringify({ entry: dsl.entry || '', n: (dsl.nodes || []).map(n => n.id), e: (dsl.edges || []).map(e => [e.from, e.to, e.on, e.outcome, e.countRound]), v: props.visibleTerminals || [] })]
+        () => (providedLayout !== undefined ? (providedLayout || EMPTY_LAYOUT) : layoutGraph(dsl, props.visibleTerminals || [])),
+        [providedLayout, localLayoutKey]
       )
       const pos = lay.pos
       const W = lay.W
@@ -1587,9 +1595,15 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
     function StepNavigator(props) {
       const dsl = props.dsl || {}
       const visibleTerminals = props.visibleTerminals || []
+      // T2b：优先复用 Editor 已 memo 的布局；未传 layout 时独立计算（保持 Hooks 顺序不变）
+      const providedLayout = props.layout
+      const localLayoutKey = providedLayout === undefined
+        ? JSON.stringify({ entry: dsl.entry || '', n: (dsl.nodes || []).map(n => n.id), e: (dsl.edges || []).map(e => [e.from, e.to, e.on, e.outcome, e.countRound]), v: visibleTerminals })
+        : ''
       const lay = React.useMemo(() => {
+        if (providedLayout !== undefined) return providedLayout
         try { return layoutGraph(dsl, visibleTerminals) } catch (e) { return null }
-      }, [JSON.stringify({ entry: dsl.entry || '', n: (dsl.nodes || []).map(n => n.id), e: (dsl.edges || []).map(e => [e.from, e.to, e.on, e.outcome, e.countRound]), v: visibleTerminals })])
+      }, [providedLayout, localLayoutKey])
       if (!lay) return h('div', { className: 'vwf-wb-steps-body' }, mutedDiv('—'))
       const seqLabels = lay.seqLabels || {}
       const rankOf = (id) => (lay.rank && lay.rank[id] != null ? lay.rank[id] : null)
@@ -2817,7 +2831,11 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const [visibleTerminals, setVisibleTerminals] = React.useState([])
       const [fieldErrors, setFieldErrors] = React.useState({})
       const [invalidNodeIds, setInvalidNodeIds] = React.useState(new Set())
-      const [jsonDraft, setJsonDraft] = React.useState(() => JSON.stringify(wf, null, 2))
+      // T2c：JSON 草稿惰性物化——画布页签隐藏时保持 null，不执行整图 JSON.stringify(wf, null, 2)；
+// 切入 JSON 页签或保存/撤销需要时才生成草稿文本（非法 JSON 现场在已物化时继续保留）。
+      const [jsonDraft, setJsonDraft] = React.useState(null)
+      // T2c：区分自动生成的格式化草稿与用户手动输入的 JSON 原文；手动原文不参与紧凑语义去重
+      const [jsonAuto, setJsonAuto] = React.useState(false)
       const [jsonError, setJsonError] = React.useState(null)
       const [pendingValidation, setPendingValidation] = React.useState(null)
       const [dialogOpen, setDialogOpen] = React.useState(false)
@@ -2850,20 +2868,44 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const historyRef = React.useRef({ past: [], future: [] })
       const historyTimerRef = React.useRef(null)
       const pendingHistoryRef = React.useRef(null)
-      // 历史上限：长编辑会话防止无限增长。快照只存 JSON 字符串，避免每键双份深拷贝。
+      // 历史上限：长编辑会话防止无限增长。快照持有 DSL 引用或 JSON 原文（含非法现场），
+      // 自动生成的格式化草稿与 DSL 紧凑表示去重，用户手写 JSON 保留原文参与比较。
       const HISTORY_MAX = 50
       const HISTORY_DEBOUNCE_MS = 400
       const edgeSigOf = (edge) => edge ? JSON.stringify({ from: edge.from || '', to: edge.to || '', on: edge.on || '', when: edge.when || '' }) : null
-      const captureBefore = (beforeDsl, beforeJson, beforeJsonError) => ({
-        json: beforeJson != null ? beforeJson : JSON.stringify(beforeDsl),
+      // T2c：惰性捕获——隐藏 JSON 页签时只保存 DSL 快照引用，不在每次编辑时做整图序列化；
+      // 只有真实进入历史栈（debounce 落定 / 结构变更立即入栈 / undo-redo）时才按需序列化。
+      const captureBefore = (beforeDsl, beforeJson, beforeJsonError, beforeJsonAuto) => ({
+        json: beforeJson != null ? beforeJson : null,
+        jsonAuto: beforeJson != null && beforeJsonAuto === true,
+        dsl: beforeJson != null ? null : beforeDsl,
         jsonError: beforeJsonError || null,
         selNode: selectedNodeId,
         selEdgeSig: edgeSigOf(selectedEdgeIndex !== null && wf.edges && wf.edges[selectedEdgeIndex] ? wf.edges[selectedEdgeIndex] : null),
       })
+      const entryJson = (entry) => {
+        if (entry._json == null) {
+          if (entry.json != null) {
+            // T2c：自动生成的格式化草稿与 DSL 紧凑快照归同一比较域；用户手写原文独享 manual 域，
+            // 即使单行手写文本恰好等于紧凑 JSON，也不会被自动草稿去重吞掉。
+            if (entry.jsonAuto === true) {
+              try {
+                const parsed = JSON.parse(entry.json)
+                entry._json = (parsed && Array.isArray(parsed.nodes)) ? 'auto:' + JSON.stringify(parsed) : 'manual:' + entry.json
+              } catch (e) { entry._json = 'manual:' + entry.json }
+            } else {
+              entry._json = 'manual:' + entry.json
+            }
+          } else {
+            entry._json = 'auto:' + JSON.stringify(entry.dsl)
+          }
+        }
+        return entry._json
+      }
       const pushHistoryEntry = (entry) => {
         const h = historyRef.current
         const prev = h.past[h.past.length - 1]
-        if (prev && prev.json === entry.json && prev.jsonError === entry.jsonError) return
+        if (prev && prev.jsonError === entry.jsonError && entryJson(prev) === entryJson(entry)) return
         if (h.past.length >= HISTORY_MAX) h.past.shift()
         h.past.push(entry)
         h.future = []
@@ -2898,18 +2940,26 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         }, HISTORY_DEBOUNCE_MS)
       }
       const applySnapshot = (entry) => {
-        setJsonDraft(entry.json)
+        const text = entry.json != null ? entry.json : null
+        // 草稿快照（含非法 JSON 现场）原样恢复；隐藏页签下的 DSL 快照不物化，切回 JSON 时按当前模型生成
+        setJsonDraft(text !== null ? text : (tab === 'json' ? JSON.stringify(entry.dsl, null, 2) : null))
+        setJsonAuto(text !== null ? entry.jsonAuto === true : tab === 'json')
         setJsonError(entry.jsonError || null)
         setFieldErrors({})
         setInvalidNodeIds(new Set())
         setLiveErrors([])
         setLiveWarnings([])
-        let parsed
-        try { parsed = JSON.parse(entry.json) } catch (e) {
-          // 非法 JSON 中间态：只恢复草稿文案，图模型保持当前合法态（与编辑时一致）
-          return
+        let snapshot
+        if (text !== null) {
+          let parsed
+          try { parsed = JSON.parse(text) } catch (e) {
+            // 非法 JSON 中间态：只恢复草稿文案，图模型保持当前合法态（与编辑时一致）
+            return
+          }
+          snapshot = normalizeEntry(parsed)
+        } else {
+          snapshot = normalizeEntry(entry.dsl)
         }
-        const snapshot = normalizeEntry(parsed)
         setWf(snapshot)
         const nodeStillExists = !!entry.selNode && (snapshot.nodes || []).some(n => n.id === entry.selNode)
         if (nodeStillExists) {
@@ -2931,7 +2981,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         const h = historyRef.current
         if (!h.past.length) return
         const previous = h.past.pop()
-        h.future.unshift(captureBefore(wf, jsonDraft, jsonError))
+        h.future.unshift(captureBefore(wf, jsonDraft, jsonError, jsonAuto))
         applySnapshot(previous)
         setHistoryVersion(v => v + 1)
       }
@@ -2940,7 +2990,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         const h = historyRef.current
         if (!h.future.length) return
         const next = h.future.shift()
-        h.past.push(captureBefore(wf, jsonDraft, jsonError))
+        h.past.push(captureBefore(wf, jsonDraft, jsonError, jsonAuto))
         applySnapshot(next)
         setHistoryVersion(v => v + 1)
       }
@@ -2995,7 +3045,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       // history: 'now' = 结构变更立即入栈；默认 debounce = 打字合并为一条
       const syncWorkflow = (next, opts) => {
         const mode = (opts && opts.history) || 'debounce'
-        queueHistory(captureBefore(wf, jsonDraft, jsonError), mode)
+        queueHistory(captureBefore(wf, jsonDraft, jsonError, jsonAuto), mode)
         const normalized = normalizeEntry(next)
         setFieldErrors({})
         setInvalidNodeIds(new Set())
@@ -3003,7 +3053,10 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         setLiveErrors([])
         setLiveWarnings([])
         setWf(normalized)
-        setJsonDraft(JSON.stringify(normalized, null, 2))
+        // T2c：模型已变化 → 隐藏时作废已物化的 JSON 草稿，切到 JSON 页签时再生成；
+        // JSON 页签正打开时同步生成最新草稿，避免顶部名称/ID 或检查器编辑后草稿失效导致保存报错。
+        setJsonDraft(tab === 'json' ? JSON.stringify(normalized, null, 2) : null)
+        setJsonAuto(tab === 'json')
         scheduleValidate(normalized)
       }
       React.useEffect(() => () => {
@@ -3108,7 +3161,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         let toSave = wf
         if (tab === 'json') {
           let parsed = null
-          try { parsed = JSON.parse(jsonDraft) } catch (e) { parsed = null }
+          try { parsed = JSON.parse(jsonDraft || '') } catch (e) { parsed = null }
           if (!parsed || !Array.isArray(parsed.nodes)) {
             setJsonError(t('outputSchemaInvalid'))
             return
@@ -3136,7 +3189,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         }
         setFieldErrors({})
         setInvalidNodeIds(new Set())
-        if (r.dsl) { setWf(r.dsl); setJsonDraft(JSON.stringify(r.dsl, null, 2)) }
+        if (r.dsl) { setWf(r.dsl); setJsonDraft(tab === 'json' ? JSON.stringify(r.dsl, null, 2) : null); setJsonAuto(tab === 'json') }
         props.onSaved(r.id)
       }
 
@@ -3153,7 +3206,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         setInvalidNodeIds(invalid)
         if (pendingValidation.sanitized) {
           setWf(pendingValidation.sanitized)
-          setJsonDraft(JSON.stringify(pendingValidation.sanitized, null, 2))
+          setJsonDraft(tab === 'json' ? JSON.stringify(pendingValidation.sanitized, null, 2) : null)
+          setJsonAuto(tab === 'json')
         }
         const first = (pendingValidation.errors || []).find(e2 => e2.nodeId || (e2.nodeIds && e2.nodeIds.length) || e2.edgeIndex !== undefined)
         if (first) {
@@ -3169,8 +3223,9 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       }
 
       const onJsonChange = (value) => {
-        queueHistory(captureBefore(wf, jsonDraft, jsonError), 'debounce')
+        queueHistory(captureBefore(wf, jsonDraft, jsonError, jsonAuto), 'debounce')
         setJsonDraft(value)
+        setJsonAuto(false)
         setJsonError(null)
         try {
           const parsed = JSON.parse(value)
@@ -3179,6 +3234,18 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             setWf(next)
           }
         } catch (e) { /* 保留草稿，保存时报错 */ }
+      }
+      // T2c：切入 JSON 页签时才物化草稿；已有草稿（含非法 JSON 现场）在未编辑画布时原样保留
+      const switchTab = (next) => {
+        if (next === 'json') {
+          if (readOnlyStructure) return
+          if (jsonDraft === null) {
+            setJsonDraft(JSON.stringify(wf, null, 2))
+            setJsonAuto(true)
+            setJsonError(null)
+          }
+        }
+        setTab(next)
       }
 
       return h('div', null,
@@ -3223,7 +3290,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                 h('span', { className: badgeClass }, (wf.nodes || []).length + '')
               ),
               h(StepNavigator, {
-                dsl: wf, visibleTerminals, selectedNodeId,
+                dsl: wf, visibleTerminals, selectedNodeId, layout: wbLayout,
                 onPick: pickStep,
               })
             )
@@ -3312,11 +3379,11 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                     h('button', { className: 'vwf-btn sm ghost vwf-history-btn', disabled: !canRedo, title: t('redo'), onClick: redo }, '↷')
                   ),
                   h('div', { className: rowClass, style: { gap: 2 } },
-                    h('button', { className: smallButtonClass + (tab === 'canvas' ? ' primary' : ''), onClick: () => setTab('canvas') }, t('canvas')),
+                    h('button', { className: smallButtonClass + (tab === 'canvas' ? ' primary' : ''), onClick: () => switchTab('canvas') }, t('canvas')),
                     h('button', {
                       className: smallButtonClass + (tab === 'json' ? ' primary' : ''),
                       disabled: readOnlyStructure, title: readOnlyStructure ? t('wbBuiltinStructureReadonly') : '',
-                      onClick: () => { if (!readOnlyStructure) setTab('json') },
+                      onClick: () => switchTab('json'),
                     }, 'JSON')
                   ),
                   h('button', {
@@ -3372,6 +3439,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               tab === 'canvas'
                 ? h(Canvas, {
                     dsl: wf,
+                    layout: wbLayout,
                     height: canvasHeight,
                     structureLocked: readOnlyStructure,
                     visibleTerminals,
@@ -3572,6 +3640,13 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       }
       return max > 1 ? t('dashReworkCount', { n: max - 1 }) : t('dashFirstRun')
     }
+    // T2d：看板列表行直接消费 runs.list 行上的 logical_summary.rework（无需整份逻辑运行记录）
+    function reworkTextOfSummary(summary) {
+      const r = summary && summary.rework
+      if (r && r.segment_scan) return scanText()
+      const max = r ? Number(r.max_attempts) || 0 : 0
+      return max > 1 ? t('dashReworkCount', { n: max - 1 }) : t('dashFirstRun')
+    }
     function outcomeValuesOf(record) {
       const bo = (record && record.business_outcomes) || {}
       const set = new Set()
@@ -3689,12 +3764,8 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const [bucketFilter, setBucketFilter] = React.useState('all')
       const [resultFilter, setResultFilter] = React.useState('all')
       const [completionFilter, setCompletionFilter] = React.useState('all')
-      const [lrMap, setLrMap] = React.useState({})
-      const [lrErr, setLrErr] = React.useState({})
       const [listErr, setListErr] = React.useState('')
       const [tick, setTick] = React.useState(0)
-      const lrMapRef = React.useRef({})
-      const inFlightRef = React.useRef(new Set())
       const listScrollRef = React.useRef(null)
       const savedScrollRef = React.useRef(0)
       React.useEffect(() => {
@@ -3724,53 +3795,30 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       // 页签计数与列表筛选同源（见 attentionTaskCount）
       const attentionCount = React.useMemo(() => attentionTaskCount(allRuns), [allRuns])
       React.useEffect(() => { if (props.onAttention) props.onAttention(attentionCount) }, [attentionCount])
-      // 工作空间分组数据源：vwf.runs.list 摘要不含 workspace，按 logical_run_id 惰性补齐并缓存
-      // （规格 §11 首选：客户端缓存 + 惰性补齐，不新增 RPC）。读取失败只标注该行未知，不冒充事实。
-      const PREFETCH_LIMIT = 6
-      React.useEffect(() => {
-        let fired = 0
-        for (const task of tasks) {
-          if (fired >= PREFETCH_LIMIT) break
-          const id = task.logicalRunId
-          if (!id || lrMapRef.current[id] || lrErr[id] || inFlightRef.current.has(id)) continue
-          inFlightRef.current.add(id)
-          fired++
-          host.call('vwf.logicalRuns.get', { logical_run_id: id }).then((r) => {
-            inFlightRef.current.delete(id)
-            if (r && r.found && r.record) {
-              lrMapRef.current = Object.assign({}, lrMapRef.current, { [id]: r.record })
-              setLrMap(lrMapRef.current)
-            } else {
-              setLrErr((m) => (m[id] ? m : Object.assign({}, m, { [id]: t('rdWsNoRecord') })))
-            }
-          }).catch((e) => {
-            inFlightRef.current.delete(id)
-            setLrErr((m) => (m[id] ? m : Object.assign({}, m, { [id]: String((e && e.message) || e) })))
-          })
-        }
-      }, [tasks, lrMap, lrErr])
+      // T2d：看板分组 / 筛选所需的逻辑摘要随 vwf.runs.list 行上的 logical_summary 一并下发；
+      // 原「每行并发 vwf.logicalRuns.get（PREFETCH_LIMIT=6）」预取状态机已移除（N+1 → 0）。
       const modelOf = React.useCallback((task) => {
         const head = task.head || {}
-        const lr = task.logicalRunId ? lrMap[task.logicalRunId] : null
-        const ws = lr && lr.workspace ? lr.workspace : null
+        const summary = head.logical_summary && typeof head.logical_summary === 'object' ? head.logical_summary : null
+        const ws = summary && summary.workspace ? summary.workspace : null
         return {
           task,
           head,
-          lr,
+          summary,
           ws,
           wsId: ws ? String(ws.workspace_id || '') : '',
           wsLabel: workspaceLabelOf(ws),
-          wsPending: !!task.logicalRunId && !lr && !lrErr[task.logicalRunId],
-          wsError: task.logicalRunId && !lr ? (lrErr[task.logicalRunId] || '') : '',
-          updatedAt: (lr && lr.updated_at) || head.startedAt || head.ts || 0,
-          completionType: lr && lr.completion && lr.completion.type ? String(lr.completion.type) : '',
-          outcomes: lr ? outcomeValuesOf(lr) : [],
-          lifecycle: lr && lr.lifecycle ? String(lr.lifecycle.state || '') : '',
+          wsPending: false,
+          wsError: task.logicalRunId && !summary ? t('rdWsNoRecord') : '',
+          updatedAt: (summary && summary.updated_at) || head.startedAt || head.ts || 0,
+          completionType: summary && summary.completion_type ? String(summary.completion_type) : '',
+          outcomes: summary && Array.isArray(summary.outcomes) ? summary.outcomes : [],
+          lifecycle: summary && summary.lifecycle_state ? String(summary.lifecycle_state) : '',
           // #75 S-4：宿主只读看板投影（无逻辑运行归属的旧记录为 null，不伪造）
           dashboard: head.dashboard || null,
           bucket: runBucketOf(head.status),
         }
-      }, [lrMap, lrErr])
+      }, [])
       const models = React.useMemo(() => tasks.map(modelOf), [tasks, modelOf])
       // 空间筛选项：来自已补齐的工作空间（含未归属与未知两类显式项）
       const wsOptions = React.useMemo(() => {
@@ -3929,8 +3977,9 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
             key: detailTask.key,
             task: detailTask,
             tplMap,
-            lrInitial: detailTask.logicalRunId ? lrMap[detailTask.logicalRunId] : null,
-            lrError: detailTask.logicalRunId ? (lrErr[detailTask.logicalRunId] || '') : '',
+            // 详情首屏不注入列表摘要：RunDetail 自行经 vwf.logicalRuns.get 读取完整记录（fail-closed）
+            lrInitial: null,
+            lrError: '',
             tick,
             onRefresh: refresh,
             onBack: () => setView('list'),
@@ -3979,15 +4028,15 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
                 // 人工门禁位次（一次裁决一张）：并入列表后不丢这条信息
                 gi === undefined ? null : h('span', { className: accentBadgeClass }, gi === 0 ? t('dashDeciding') : t('dashQueued', { n: gi + 1 })),
                 statusBadge(m.head.status),
-                isolationBadge(m.lr || m.head),
+                isolationBadge(m.summary || m.head),
                 m.head.execution_not_started ? mutedSpan(t('isolationNotStarted')) : null,
                 // S-4：Lifecycle 以独立标签展示，不翻译为引擎技术状态
               )
             ),
-          h('p', { className: 'vwf-run-row-note' }, m.lr && m.lr.title ? String(m.lr.title) : (m.head.name || m.head.workflowId || '—')),
+          h('p', { className: 'vwf-run-row-note' }, m.summary && m.summary.title ? String(m.summary.title) : (m.head.name || m.head.workflowId || '—')),
           dashInfo ? h('small', { className: mutedSmClass }, dashInfo) : null,
           h('div', { className: rowClass, style: { justifyContent: 'space-between' } },
-            h('small', null, (m.head.name || m.head.workflowId || '—') + ' · ' + (m.lr ? reworkTextOf(m.lr) : t('dashRuntimeLabel'))),
+            h('small', null, (m.head.name || m.head.workflowId || '—') + ' · ' + (m.summary ? reworkTextOfSummary(m.summary) : t('dashRuntimeLabel'))),
             h('small', null, m.task.segmentCount > 1 ? t('dashSegment', { n: (m.head.segment || m.task.segmentCount), total: m.task.segmentCount }) + ' · ' : '')
           ),
           h('div', { className: rowClass, style: { justifyContent: 'space-between' } },
@@ -4033,14 +4082,69 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           if (r && r.found && r.record) { setLr(r.record); setLrError('') } else { setLr(null); setLrError(t('rdWsNoRecord')) }
         }).catch((e) => { setLr(null); setLrError(String((e && e.message) || e)) })
       }, [lrId, wsTick])
-      const fetchRecords = React.useCallback(() => {
+      // T2a：records.list 按宿主下发的 records_version 门控——仅首次加载、手动刷新（wsTick）、
+      // 上次失败重试或版本变化时才派生 records-host 子进程；终态与运行中空闲 tick 不再轮询。
+      // 宿主未下发 records_version 时退回逐 tick 读取（与旧行为一致）。
+      const recordsGateRef = React.useRef({ lrId: null, version: null, wsTick: null, failed: false, legacyTick: null })
+      const recordsReqSeqRef = React.useRef(0)
+      const recordsInflightRef = React.useRef(null)
+      const lrIdRef = React.useRef(lrId)
+      lrIdRef.current = lrId
+      const fetchRecords = React.useCallback((legacy) => {
         if (!lrId) return
-        host.call('vwf.records.list', { logical_run_id: lrId }).then((r) => {
-          if (r && r.ok) { setRecs(r); setRecErr('') } else setRecErr(String((r && r.error) || 'unavailable'))
-        }).catch((e) => setRecErr(String((e && e.message) || e)))
-      }, [lrId, wsTick])
+        const seq = ++recordsReqSeqRef.current
+        const id = lrId
+        recordsInflightRef.current = { id: id, seq: seq, legacy: legacy === true }
+        const settle = () => {
+          if (recordsInflightRef.current && recordsInflightRef.current.seq === seq) recordsInflightRef.current = null
+        }
+        host.call('vwf.records.list', { logical_run_id: id }).then((r) => {
+          settle()
+          // T2a：并发请求（版本 A→B）逆序返回时，只允许最新请求更新记录与失败状态
+          if (seq !== recordsReqSeqRef.current || lrIdRef.current !== id) return
+          if (r && r.ok) { recordsGateRef.current.failed = false; setRecs(r); setRecErr('') }
+          else { recordsGateRef.current.failed = true; setRecErr(String((r && r.error) || 'unavailable')) }
+        }).catch((e) => {
+          settle()
+          if (seq !== recordsReqSeqRef.current || lrIdRef.current !== id) return
+          recordsGateRef.current.failed = true; setRecErr(String((e && e.message) || e))
+        })
+      }, [lrId])
       React.useEffect(() => { fetchLr() }, [fetchLr, props.tick])
-      React.useEffect(() => { fetchRecords() }, [fetchRecords, props.tick])
+      React.useEffect(() => {
+        if (!lrId) return
+        // 首次打开时等详情返回（或失败）再取记录，避免挂载瞬间连发两次 records.list
+        if (!lr && !lrError) return
+        const gate = recordsGateRef.current
+        const ver = lr && typeof lr.records_version === 'string' ? lr.records_version : null
+        const idChanged = gate.lrId !== lrId
+        const manual = gate.wsTick !== wsTick
+        // 宿主未下发 records_version（详情读取失败或旧载荷）时退回逐 tick 读取，与旧行为一致；
+        // 同一 tick 内详情返回的新对象不再重复触发，保证每个轮询 tick 最多一次。
+        const legacy = ver === null && (!!lr || !!lrError)
+        const legacyDue = legacy && gate.legacyTick !== props.tick
+        const failed = gate.failed === true
+        const verChanged = ver !== null && ver !== gate.version
+        // 无版本载荷的后台轮询合并同一运行的在途请求：不新增调用、不推进序号，
+        // 让慢响应成功结果可以落地；手动刷新/版本变化/运行切换仍走新请求并保留顺序保护。
+        const inflight = recordsInflightRef.current
+        const legacyBusy = legacy && !manual && inflight && inflight.id === lrId && inflight.legacy === true
+        if (legacyBusy) {
+          gate.lrId = lrId
+          gate.version = ver
+          gate.wsTick = wsTick
+          gate.legacyTick = props.tick
+          return
+        }
+        // 无版本载荷的失败自动重试同样受每 tick 一次门控（下一 tick 自动重试），手动刷新不受限。
+        const autoDue = idChanged || legacyDue || (failed && !legacy) || verChanged
+        if (!(manual || autoDue)) return
+        gate.lrId = lrId
+        gate.version = ver
+        gate.wsTick = wsTick
+        gate.legacyTick = legacy ? props.tick : null
+        fetchRecords(legacy)
+      }, [lrId, wsTick, lr, lrError, props.tick, fetchRecords])
       React.useEffect(() => {
         if (!head.id) return
         host.call('vwf.state', { runId: head.id }).then((r) => setSnap(r && r.found ? r : null)).catch(() => {})

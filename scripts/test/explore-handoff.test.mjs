@@ -4,7 +4,7 @@ import { createRequire } from 'node:module'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { prepareNodeContext, buildNodeExecutionProfile } from '../node-isolation.mjs'
 import { prepareNodeArtifacts, publishNodeArtifacts, failNodeArtifacts } from '../node-artifacts.mjs'
 import { createProviderRoutes } from '../node-provider-routes.mjs'
@@ -37,7 +37,7 @@ async function fixture(t, execute) {
   const workspace = { workspace_path: join(root, 'workspace'), source_path: join(root, 'workspace/source'), resources: {} }
   mkdirSync(project)
   mkdirSync(workspace.source_path, { recursive: true })
-  const runId = 'handoff-' + root.split('/').at(-1)
+  const runId = 'handoff-' + basename(root)
   const binding = { cwd: project, runDir: '.agent-runs/' + runId, taskId: runId }
   const dsl = structuredClone(blueprint)
   for (const node of dsl.nodes) node.model = { provider: 'deepseek-official', model: 'deepseek-test' }
@@ -171,7 +171,7 @@ test('WFM-524 编译调用链交接完整计划/专家/失败索引/综合/评�
     assert.equal(readFileSync(join(input.context.artifact_input_path, 'research-phase-01-arithmetic.md'), 'utf8'), '真实报告阶段 ' + phase + ' phase-01-arithmetic')
     assert.equal(existsSync(join(input.context.artifact_input_path, 'research-phase-01-ties.md')), false, '失败专家文件不得作为当前材料')
     const prompt = input.prompt.map(part => part.text || '').join('\n')
-    assert.ok(prompt.includes(join(input.context.artifact_input_path, 'research-aggregate.json')))
+    assert.ok(prompt.includes(JSON.stringify(join(input.context.artifact_input_path, 'research-aggregate.json'))))
     seen.push({ id, phase, aggregate })
     if (id === 'synthesize') {
       if (phase === 0) {

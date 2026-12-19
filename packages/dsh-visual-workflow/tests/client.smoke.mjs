@@ -159,9 +159,49 @@ const runState = {
   logicalReject: '',
   logicalDeferred: {},
   recordsFail: false,
+  recordsHandler: null,
+  recordsListCalls: [],
   controlCalls: [],
   controlFail: false,
   runs: [],
+  logicalRunsCalls: [],
+  runsListCalls: 0,
+  intervals: [],
+}
+// T2d 夹具：与宿主 logicalSummaryOf 同口径，从完整逻辑运行记录派生行级摘要（runs.list 行携带）
+function testLogicalSummaryOf(rec) {
+  if (!rec) return null
+  const ws = rec.workspace && typeof rec.workspace === 'object' ? rec.workspace : null
+  const outcomes = []
+  const bo = rec.business_outcomes || {}
+  for (const k of Object.keys(bo)) {
+    const v = bo[k] && bo[k].outcome
+    if (v === undefined || v === null) continue
+    const s = String(v)
+    if (outcomes.indexOf(s) < 0) outcomes.push(s)
+  }
+  outcomes.sort()
+  let maxAttempts = 0
+  let segmentScan = false
+  const counts = new Map()
+  for (const a of rec.node_attempts || []) {
+    if (!a) continue
+    if (a.evidence_source === 'segment_scan') { segmentScan = true; break }
+    if (!a.node) continue
+    const n = (counts.get(a.node) || 0) + 1
+    counts.set(a.node, n)
+    if (n > maxAttempts) maxAttempts = n
+  }
+  return {
+    title: rec.title || '',
+    updated_at: rec.updated_at || null,
+    lifecycle_state: rec.lifecycle && rec.lifecycle.state ? String(rec.lifecycle.state) : '',
+    completion_type: rec.completion && rec.completion.type ? String(rec.completion.type) : '',
+    outcomes,
+    isolation_guarantee: rec.isolation_guarantee || 'unknown',
+    workspace: ws ? { workspace_id: ws.workspace_id || null, workspace_path: ws.workspace_path || null, source_path: ws.source_path || null, mode: ws.mode || ws.workspace_mode || null } : null,
+    rework: { max_attempts: maxAttempts, segment_scan: segmentScan },
+  }
 }
 
 // ── Logical Run lr-a：两段 + 返工（实现 2 次 / 检查退回 1 次）──
@@ -551,10 +591,19 @@ function makeRuntime() {
           ],
           cached: false,
         }
-      case 'vwf.runs.list':
-        return { runs: runState.runs }
+      case 'vwf.runs.list': {
+        runState.runsListCalls += 1
+        return {
+          runs: runState.runs.map((r) => {
+            if (r.logical_summary) return r
+            const rec = r.logical_run_id ? runState.logical[r.logical_run_id] : null
+            return rec ? Object.assign({}, r, { logical_summary: testLogicalSummaryOf(rec) }) : r
+          }),
+        }
+      }
       case 'vwf.logicalRuns.get': {
         const id = String((args && args.logical_run_id) || '')
+        runState.logicalRunsCalls.push(id)
         if (runState.logicalDeferred[id]) return runState.logicalDeferred[id]
         if (runState.logicalReject === id) return Promise.reject(new Error('rpc timeout'))
         if (runState.logicalUnavailable === id) return { found: false, record: null }
@@ -562,6 +611,8 @@ function makeRuntime() {
         return rec ? { found: true, record: rec } : { found: false, record: null }
       }
       case 'vwf.records.list': {
+        runState.recordsListCalls.push(String((args && args.logical_run_id) || ''))
+        if (runState.recordsHandler) return runState.recordsHandler(args)
         if (runState.recordsFail) return { ok: false, error: 'records-host.mjs 未找到（LOC-008 运行时集成未部署）' }
         return runState.records[String((args && args.logical_run_id) || '')] || { ok: true, found: true, logical_run_id: String((args && args.logical_run_id) || ''), records: [], attempts: [] }
       }
@@ -607,7 +658,11 @@ function makeRuntime() {
   const ctxFake = {
     get: (name) => (name === 'slots' ? slotsFake : undefined),
     timeout: (fn, delay) => makeTimeout(fn, delay),
-    interval: () => () => {},
+    interval: (fn, delay) => {
+      const entry = { fn, delay }
+      runState.intervals.push(entry)
+      return () => { const i = runState.intervals.indexOf(entry); if (i >= 0) runState.intervals.splice(i, 1) }
+    },
   }
   const harnessTrap = {}
   const closure = new Function('React', 'console', 'styles', 'host', 'harness', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval', 'fetch', 'require', 'process', 'Buffer', src)
@@ -619,7 +674,11 @@ const { plugin, slotsFake, state, styleText } = makeRuntime()
 plugin.apply({
   get: (n) => (n === 'slots' ? slotsFake : undefined),
   timeout: (fn, delay) => makeTimeout(fn, delay),
-  interval: () => () => {},
+  interval: (fn, delay) => {
+    const entry = { fn, delay }
+    runState.intervals.push(entry)
+    return () => { const i = runState.intervals.indexOf(entry); if (i >= 0) runState.intervals.splice(i, 1) }
+  },
 })
 
 // slots.inject 的回调里调用了 slots.register —— 用上面的 apply 前需要让 register 返回并设置 component
@@ -4353,6 +4412,282 @@ test('WFM-616 完整经过扇出子任务按批次分组归位（跨段与同段
     runState.logical['lr-g'] = original
     runState.records['lr-g'] = records
   }
+})
+
+// T2a：RunDetail 按宿主 records_version 门控 vwf.records.list —— 空闲轮询不重复取记录，
+// 版本变化（外部写入 / 尾步补写）、手动刷新与失败重试仍会刷新。
+test('T2a 详情按 records_version 门控 records.list：空闲 tick 跳过、版本变化/手动刷新/失败重试触发', async () => {
+  const original = runState.logical['lr-a']
+  const callsFor = (id) => runState.recordsListCalls.filter((x) => x === id).length
+  const dashboardRefreshButton = () => {
+    const dlg = container.querySelector('dialog.vwf-editor-dialog[open]')
+    return Array.from(container.querySelectorAll('button'))
+      .find((b) => (b.textContent || '').trim() === '刷新列表' && !(dlg && dlg.contains(b)))
+  }
+  const detailRefreshButton = () => {
+    const dlg = container.querySelector('dialog.vwf-editor-dialog[open]')
+    return Array.from((dlg || container).querySelectorAll('button')).find((b) => (b.textContent || '').trim() === '刷新列表')
+  }
+  try {
+    runState.logical['lr-a'] = { ...original, records_version: 'ver-1' }
+    runState.recordsListCalls.length = 0
+    // 重新挂载运行页签，让详情预取拿到带 records_version 的新载荷（模拟新宿主上线）
+    await clickEl(container.querySelector('[data-vwf-nav="templates"]'), 4)
+    await openRunsTab()
+    await act(async () => { await flush(); await flush() })
+    const baseCount = callsFor('lr-a')
+    await openTask('T-A1')
+    await act(async () => { await flush(); await flush() })
+    assert.equal(callsFor('lr-a'), baseCount + 1, '首次打开详情恰好取一次记录')
+    // 空闲 tick（宿主刷新列表）：records_version 未变 → 不再调用 records.list
+    await clickEl(dashboardRefreshButton(), 6)
+    assert.equal(callsFor('lr-a'), baseCount + 1, '版本未变时轮询 tick 不再派生 records.list')
+    // 再次 tick 仍跳过（终态/空闲轮询稳定归零）
+    await clickEl(dashboardRefreshButton(), 6)
+    assert.equal(callsFor('lr-a'), baseCount + 1, '连续空闲 tick 不重复取记录')
+    // 宿主检测到外部写入 / 尾步补写：records_version 变化 → 触发刷新
+    runState.logical['lr-a'] = { ...runState.logical['lr-a'], records_version: 'ver-2' }
+    await clickEl(dashboardRefreshButton(), 6)
+    assert.equal(callsFor('lr-a'), baseCount + 2, 'records_version 变化触发 records.list')
+    // 手动刷新（详情内刷新按钮 → wsTick）：即使版本未变也强制重取
+    await clickEl(detailRefreshButton(), 6)
+    assert.equal(callsFor('lr-a'), baseCount + 3, '手动刷新强制重取记录')
+    // 上次记录读取失败：下一次宿主 tick 重试（无需版本变化）
+    runState.recordsFail = true
+    await clickEl(detailRefreshButton(), 6)
+    assert.ok(container.textContent.includes('暂时读不到这一步的成果内容'), '失败时展示降级说明')
+    runState.recordsFail = false
+    await clickEl(dashboardRefreshButton(), 6)
+    assert.equal(callsFor('lr-a'), baseCount + 5, '上次失败后下一次 tick 自动重试')
+    assert.ok(!container.textContent.includes('暂时读不到这一步的成果内容'), '重试成功后降级说明消失')
+    await backToList()
+  } finally {
+    runState.recordsFail = false
+    runState.logical['lr-a'] = original
+    await closeWorkspace()
+  }
+})
+
+test('T2a 并发逆序返回：迟到的旧版本响应不覆盖最新记录，版本稳定后不重复取', async () => {
+  const original = runState.logical['lr-a']
+  const origRecords = runState.records['lr-a']
+  const callsFor = (id) => runState.recordsListCalls.filter((x) => x === id).length
+  const dashboardRefreshButton = () => {
+    const dlg = container.querySelector('dialog.vwf-editor-dialog[open]')
+    return Array.from(container.querySelectorAll('button'))
+      .find((b) => (b.textContent || '').trim() === '刷新列表' && !(dlg && dlg.contains(b)))
+  }
+  const pending = []
+  try {
+    const oldResp = { ok: true, found: true, logical_run_id: 'lr-a', records: [logicalAttempt('lr-a', 'dev', 1, { attempt_id: 'a1k1', outcome: 'READY', result: { summary: '版本A旧成果' } })], attempts: [] }
+    const newResp = { ok: true, found: true, logical_run_id: 'lr-a', records: [logicalAttempt('lr-a', 'dev', 2, { attempt_id: 'a2k1', outcome: 'READY', result: { summary: '版本B最新成果' } })], attempts: [] }
+    runState.logical['lr-a'] = { ...original, records_version: 'ver-A' }
+    runState.recordsHandler = () => new Promise((resolve) => pending.push(resolve))
+    runState.recordsListCalls.length = 0
+    await clickEl(container.querySelector('[data-vwf-nav="templates"]'), 4)
+    await openRunsTab()
+    await act(async () => { await flush(); await flush() })
+    await openTask('T-A1')
+    await act(async () => { await flush(); await flush() })
+    const nodeDev = () => nodeDirRows().find((r) => (r.textContent || '').includes('实现'))
+    await clickEl(nodeDev())
+    assert.equal(pending.length, 1, '首次打开详情发出请求 A')
+    const beforeB = callsFor('lr-a')
+    runState.logical['lr-a'] = { ...runState.logical['lr-a'], records_version: 'ver-B' }
+    await clickEl(dashboardRefreshButton(), 6)
+    await act(async () => { await flush(); await flush() })
+    assert.equal(pending.length, 2, '版本 A→B 发出请求 B')
+    // B 先返回（最新）
+    await act(async () => { pending[1](newResp); await flush(); await flush() })
+    await clickEl(nodeDev())
+    assert.ok(container.querySelector('.vwf-tab-panel').textContent.includes('版本B最新成果'), '最新版本 B 已展示')
+    // A 迟到返回（旧），不得覆盖 B
+    await act(async () => { pending[0](oldResp); await flush(); await flush() })
+    await clickEl(nodeDev())
+    assert.ok(container.querySelector('.vwf-tab-panel').textContent.includes('版本B最新成果'), '迟到的旧响应 A 不能覆盖 B')
+    assert.ok(!container.querySelector('.vwf-tab-panel').textContent.includes('版本A旧成果'), '旧记录不得回写')
+    // 版本稳定在 B 后，后续 tick 不应再次触发 records.list
+    await clickEl(dashboardRefreshButton(), 6)
+    await clickEl(dashboardRefreshButton(), 6)
+    assert.equal(callsFor('lr-a'), beforeB + 1, '版本稳定后 tick 不重复取记录')
+    await backToList()
+  } finally {
+    for (const r of pending) r({ ok: true, found: true, logical_run_id: 'lr-a', records: [], attempts: [] })
+    runState.recordsHandler = null
+    runState.logical['lr-a'] = original
+    runState.records['lr-a'] = origRecords
+    await closeWorkspace()
+  }
+})
+
+test('T2a 旧载荷无 records_version：每个轮询 tick 只读取一次 records.list（不再一次 tick 两次）', async () => {
+  const original = runState.logical['lr-a']
+  const callsFor = (id) => runState.recordsListCalls.filter((x) => x === id).length
+  const dashboardRefreshButton = () => {
+    const dlg = container.querySelector('dialog.vwf-editor-dialog[open]')
+    return Array.from(container.querySelectorAll('button'))
+      .find((b) => (b.textContent || '').trim() === '刷新列表' && !(dlg && dlg.contains(b)))
+  }
+  try {
+    const legacyRecord = { ...original }
+    delete legacyRecord.records_version
+    runState.logical['lr-a'] = legacyRecord
+    runState.recordsHandler = null
+    runState.recordsListCalls.length = 0
+    await clickEl(container.querySelector('[data-vwf-nav="templates"]'), 4)
+    await openRunsTab()
+    await act(async () => { await flush(); await flush() })
+    await openTask('T-A1')
+    await act(async () => { await flush(); await flush() })
+    const afterOpen = callsFor('lr-a')
+    assert.equal(afterOpen, 1, '旧载荷首次打开详情只取一次记录')
+    await clickEl(dashboardRefreshButton(), 6)
+    await act(async () => { await flush(); await flush() })
+    assert.equal(callsFor('lr-a'), afterOpen + 1, '旧载荷单个轮询 tick 只触发一次 records.list')
+    await clickEl(dashboardRefreshButton(), 6)
+    await act(async () => { await flush(); await flush() })
+    assert.equal(callsFor('lr-a'), afterOpen + 2, '旧载荷连续 tick 每 tick 恰好一次')
+    await backToList()
+  } finally {
+    runState.recordsHandler = null
+    runState.logical['lr-a'] = original
+    await closeWorkspace()
+  }
+})
+
+test('T2a 旧载荷同 tick 失败后逻辑摘要重取不绕过每 tick 一次门控，下一 tick 自动重试', async () => {
+  const original = runState.logical['lr-a']
+  const callsFor = (id) => runState.recordsListCalls.filter((x) => x === id).length
+  const dashboardRefreshButton = () => {
+    const dlg = container.querySelector('dialog.vwf-editor-dialog[open]')
+    return Array.from(container.querySelectorAll('button'))
+      .find((b) => (b.textContent || '').trim() === '刷新列表' && !(dlg && dlg.contains(b)))
+  }
+  let resolveLr = null
+  try {
+    const legacyRecord = { ...original }
+    delete legacyRecord.records_version
+    runState.logical['lr-a'] = legacyRecord
+    runState.recordsHandler = null
+    runState.recordsListCalls.length = 0
+    await clickEl(container.querySelector('[data-vwf-nav="templates"]'), 4)
+    await openRunsTab()
+    await act(async () => { await flush(); await flush() })
+    await openTask('T-A1')
+    await act(async () => { await flush(); await flush() })
+    const afterOpen = callsFor('lr-a')
+    assert.equal(afterOpen, 1, '旧载荷首次打开详情只取一次记录')
+    // 本 tick 的 records.list 先失败；该 tick 的 logicalRuns.get 稍后才返回新摘要对象
+    let failNext = true
+    runState.recordsHandler = () => {
+      if (failNext) { failNext = false; return Promise.reject(new Error('temporary EIO')) }
+      return { ok: true, found: true, logical_run_id: 'lr-a', records: [], attempts: [] }
+    }
+    runState.logicalDeferred['lr-a'] = new Promise((r) => { resolveLr = r })
+    await clickEl(dashboardRefreshButton(), 6)
+    await act(async () => { await flush(); await flush() })
+    assert.equal(callsFor('lr-a'), afterOpen + 1, '本 tick 第一次记录读取失败')
+    await act(async () => {
+      resolveLr({ found: true, record: JSON.parse(JSON.stringify(legacyRecord)) })
+      await flush(); await flush(); await flush()
+    })
+    assert.equal(callsFor('lr-a'), afterOpen + 1, '同 tick 摘要重取不得绕过 legacyTick 再派生第二次 records.list')
+    delete runState.logicalDeferred['lr-a']
+    await clickEl(dashboardRefreshButton(), 6)
+    await act(async () => { await flush(); await flush() })
+    assert.equal(callsFor('lr-a'), afterOpen + 2, '下一 tick 自动重试失败读取')
+    await backToList()
+  } finally {
+    delete runState.logicalDeferred['lr-a']
+    runState.recordsHandler = null
+    runState.logical['lr-a'] = original
+    await closeWorkspace()
+  }
+})
+
+test('T2a 旧载荷慢响应：在途无版本请求被后续 tick 合并，连续慢成功结果均可落地展示', async () => {
+  const original = runState.logical['lr-a']
+  const dashboardRefreshButton = () => {
+    const dlg = container.querySelector('dialog.vwf-editor-dialog[open]')
+    return Array.from(container.querySelectorAll('button'))
+      .find((b) => (b.textContent || '').trim() === '刷新列表' && !(dlg && dlg.contains(b)))
+  }
+  const pending = []
+  try {
+    const legacyRecord = { ...original }
+    delete legacyRecord.records_version
+    runState.logical['lr-a'] = legacyRecord
+    runState.recordsHandler = () => new Promise((resolve) => pending.push(resolve))
+    runState.recordsListCalls.length = 0
+    await clickEl(container.querySelector('[data-vwf-nav="templates"]'), 4)
+    await openRunsTab()
+    await act(async () => { await flush(); await flush() })
+    await openTask('T-A1')
+    await act(async () => { await flush(); await flush() })
+    const nodeDev = () => nodeDirRows().find((r) => (r.textContent || '').includes('实现'))
+    await clickEl(nodeDev())
+    assert.equal(pending.length, 1, '首次打开详情发出无版本请求')
+    for (let i = 1; i <= 3; i++) {
+      if (i > 1) {
+        await clickEl(dashboardRefreshButton(), 6)
+        await act(async () => { await flush(); await flush() })
+        assert.equal(pending.length, i, '上一响应落地后，新 tick 才发出第 ' + i + ' 个请求')
+      }
+      // 请求在途时再来一个 tick：必须合并到在途请求，不推进序号丢弃慢成功
+      await clickEl(dashboardRefreshButton(), 6)
+      await act(async () => { await flush(); await flush() })
+      assert.equal(pending.length, i, '在途无版本请求被后续 tick 合并，不重复发请求')
+      await act(async () => {
+        pending[i - 1]({ ok: true, found: true, logical_run_id: 'lr-a', records: [logicalAttempt('lr-a', 'dev', i, { attempt_id: 'a1k' + i, outcome: 'READY', result: { summary: '慢响应成果' + i } })], attempts: [] })
+        await flush(); await flush(); await flush()
+      })
+      await clickEl(nodeDev())
+      assert.ok(container.querySelector('.vwf-tab-panel').textContent.includes('慢响应成果' + i), '第 ' + i + ' 个慢响应结果成功落地展示')
+    }
+    await backToList()
+  } finally {
+    for (const r of pending) r({ ok: true, found: true, logical_run_id: 'lr-a', records: [], attempts: [] })
+    runState.recordsHandler = null
+    runState.logical['lr-a'] = original
+    await closeWorkspace()
+  }
+})
+
+test('T2d 看板列表：行级 logical_summary 直接展示分组/标题，首次挂载/自动轮询/刷新均不触发 logicalRuns.get 预取', async () => {
+  // 显式离开运行页签卸载 Dashboard，再从首次挂载前开始计数，覆盖初始加载 + 自动轮询 + 手动刷新全链路
+  await clickEl(container.querySelector('[data-vwf-nav="templates"]'), 6)
+  assert.equal(container.querySelector('[data-vwf-nav="dashboard"]').getAttribute('aria-selected'), 'false', '已离开运行页签，Dashboard 已卸载')
+  runState.logicalRunsCalls.length = 0
+  runState.runsListCalls = 0
+  const timersBeforeMount = new Set(runState.intervals)
+  await openRunsTab()
+  assert.ok(runState.runsListCalls >= 1, '首次打开看板立即读取 vwf.runs.list：' + runState.runsListCalls)
+  assert.equal(runState.logicalRunsCalls.length, 0, '首次打开看板不逐行调用 logicalRuns.get：' + JSON.stringify(runState.logicalRunsCalls))
+  // 列表行数据全部来自 runs.list 行上的 logical_summary
+  assert.ok(container.textContent.includes('工作空间A'), '按摘要中的 workspace 分组：' + container.textContent.slice(0, 300))
+  assert.ok(container.textContent.includes('工作流界面改版'), '标题来自摘要')
+  // 只触发本次 Dashboard 挂载注册的自动轮询回调（旧挂载回调已由注销夹具移除）
+  const timers = runState.intervals.filter((t) => !timersBeforeMount.has(t) && t.delay === 3000)
+  assert.equal(timers.length, 1, '本次 Dashboard 挂载注册且仅注册一个自动轮询定时器：' + timers.length)
+  for (let i = 0; i < 2; i++) {
+    const listBeforeRound = runState.runsListCalls
+    await act(async () => {
+      timers[0].fn()
+      await flush(); await flush(); await flush()
+    })
+    assert.ok(runState.runsListCalls >= listBeforeRound + 1, '自动轮询第 ' + (i + 1) + ' 轮确实重新拉取 runs.list')
+    assert.equal(runState.logicalRunsCalls.length, 0, '自动轮询第 ' + (i + 1) + ' 轮不调用 logicalRuns.get：' + JSON.stringify(runState.logicalRunsCalls))
+  }
+  const listBefore = runState.runsListCalls
+  const refreshBtns = () => Array.from(container.querySelectorAll('button')).filter((b) => (b.textContent || '').trim() === '刷新列表' && !b.closest('dialog'))
+  await clickEl(refreshBtns()[0], 8)
+  await clickEl(refreshBtns()[0], 8)
+  assert.ok(runState.runsListCalls >= listBefore + 2, '列表刷新确实重新拉取 runs.list：' + (runState.runsListCalls - listBefore))
+  assert.equal(runState.logicalRunsCalls.length, 0, '看板列表刷新/分组不再逐行调用 logicalRuns.get：' + JSON.stringify(runState.logicalRunsCalls))
+  // 打开详情才由 RunDetail 自己读取完整逻辑记录（与列表摘要解耦）
+  await openTask('T-A1')
+  assert.ok(runState.logicalRunsCalls.includes('lr-a'), '打开详情后 RunDetail 读取完整逻辑记录')
+  await backToList()
 })
 
 test('清理：卸载冒烟测试根节点', async () => {
