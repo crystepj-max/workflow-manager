@@ -610,7 +610,8 @@ function reworkSummaryOf(lr, getRun, opts) {
 async function collectAttemptEvidence(fetchPage, runId) {
   const rows = []
   for (let off = 0; ;) {
-    const r = await fetchPage({ logical_run_id: runId, attempts_only: true, offset: off })
+    let r
+    try { r = await fetchPage({ logical_run_id: runId, attempts_only: true, offset: off }) } catch (e) { return null }
     if (!r || !r.ok) return null
     rows.push(...(r.attempts || []))
     if (r.next_offset == null) return { records: rows }

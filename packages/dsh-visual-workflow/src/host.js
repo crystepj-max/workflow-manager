@@ -1798,7 +1798,7 @@ return {
           dashCache.set(lrId, (async () => {
             const lr = logicalRuns.get(lrId) || null
             const getRun = (rid) => runs.get(String(rid))
-            const store = needStore(lr) ? await readStore(lrId) : null
+            const store = needStore(lr) ? await readStore(lrId, projKernel) : null
             return [projOf(lr, getRun), rwOf(lr, getRun, store)]
           })())
         }
@@ -1818,7 +1818,7 @@ return {
         return row
       }))
       out.push(...(await uiResume()).unstartedRuns(logicalRuns.values()))
-      if (projKernel) out.push(...projKernel.unstartedIsolationRuns(logicalRuns.values()))
+      if (projKernel && typeof projKernel.unstartedIsolationRuns === 'function') out.push(...projKernel.unstartedIsolationRuns(logicalRuns.values()))
       out.sort((a, b) => ((b.startedAt || 0) - (a.startedAt || 0)) || byId(b.id, a.id))
       return { runs: out }
     }
@@ -1834,9 +1834,10 @@ return {
       const record = await logicalRunPayload(rec)
       const parked = runs.get((rec.segments[rec.segments.length - 1] || {}).run_id)
       record.recovery = (await uiResume()).recoveryPlan(rec, parked)
-      const pk = await proj()
+      let pk = null
+      try { pk = await proj() } catch (e) { pk = null }
       if (pk && typeof pk.reworkSummaryOf === 'function') {
-        const store = needStore(rec) ? await readStore(id) : null
+        const store = needStore(rec) ? await readStore(id, pk) : null
         record.rework = pk.reworkSummaryOf(rec, (rid) => runs.get(String(rid)), store)
       } else record.rework = null
       return { found: true, record }
@@ -2505,11 +2506,14 @@ return {
     // WFM-595 审查 R4-②：补齐只针对缺标记的调用记录（含无法分类的旧索引）；
     // item / logical 汇总 / 机械步骤在生成器中本就没有 retry_kind，不触发查询。
     const needStore = (lr) => !!(lr && (lr.node_attempts || []).some((a) => a && !a.evidence_source && !a.retry_kind && (a.kind === 'call' || !a.kind)))
-    // WFM-595 R4/R5：分页证据读取委托投影内核（末页成功才采用；失败保留原索引）。
-    const readStore = async (id) => {
-      const k = await proj()
-      if (!k || typeof k.collectAttemptEvidence !== 'function') return null
-      return storeListSemaphore(() => k.collectAttemptEvidence((page) => recordsHostCall('list', page), id))
+    // WFM-595 R5/R7：复用调用方已加载的投影实例，按页读全才采用；投影不可用或
+    // 归档读取异常一律按补齐失败降级为 null（保留原索引），不阻断列表与详情。
+    const readStore = async (id, kernel) => {
+      try {
+        const k = kernel || await proj()
+        if (!k || typeof k.collectAttemptEvidence !== 'function') return null
+        return await storeListSemaphore(() => k.collectAttemptEvidence((page) => recordsHostCall('list', page), id))
+      } catch (e) { return null }
     }
     // WFM-595 R2：Store 补齐查询限流（≤2 并发）。
     const storeListSemaphore = (() => {

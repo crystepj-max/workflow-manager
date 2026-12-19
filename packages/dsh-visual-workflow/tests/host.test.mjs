@@ -74,11 +74,12 @@ function seedFs(extra = {}) {
   return makeFs(seed)
 }
 
-function env({ failPattern, extra = {}, wsHost = null, nodeIsolationHost = null } = {}) {
-  const fs = seedFs()
+function env({ failPattern, extra = {}, wsHost = null, nodeIsolationHost = null, recordsHost = null, seed = null } = {}) {
+  const fs = seed ? seedFs() : seedFs()
+  if (seed) for (const [k, v] of Object.entries(seed)) fs._files.set(k, v)
   // 统一编译器管道（T-IMP-12）：vwf.script 走 CLI compile——模拟输出用真实生成物（存在时）
   const compileScript = REAL_GENERATED_SCRIPT
-  const sub = makeSubprocess({ failPattern, fs, compileScript, wsHost, nodeIsolationHost })
+  const sub = makeSubprocess({ failPattern, fs, compileScript, wsHost, nodeIsolationHost, recordsHost })
   const { handlers, definedTools, events, ctx } = loadHost({ fs, subprocess: sub, sandboxPolicy, ...extra })
   return { handlers, definedTools, events, ctx, fs, sub }
 }
@@ -1471,7 +1472,7 @@ function settleRun(eng, events, id, scriptStatus, extra = {}) {
 }
 
 function engineEnv(eng, options = {}) {
-  const { extra = {}, wsHost: requestedWsHost, nodeIsolationHost: requestedNodeIsolationHost, ...hostOptions } = options
+  const { extra = {}, wsHost: requestedWsHost, nodeIsolationHost: requestedNodeIsolationHost, recordsHost, seed, ...hostOptions } = options
   const workspace = {
     workspace_id: 'test-workspace', workspace_path: '/tmp/test-workspace',
     source_path: '/tmp/test-source', records_path: '/tmp/test-workspace/records',
@@ -1489,10 +1490,13 @@ function engineEnv(eng, options = {}) {
     ...hostOptions,
     wsHost: requestedWsHost === undefined ? wsHost : requestedWsHost,
     nodeIsolationHost: requestedNodeIsolationHost === undefined ? nodeIsolationHost : requestedNodeIsolationHost,
+    recordsHost: recordsHost || null,
+    seed,
     extra: { ...extra, workflowEngine: eng, agents: { requireInitiator: () => ({}), currentInitiator: () => null } },
   })
   if (requestedWsHost === undefined) host.fs._files.set(REPO + '/scripts/workspace-isolation-host.mjs', '// test wrapper')
   if (requestedNodeIsolationHost === undefined) host.fs._files.set(REPO + '/scripts/node-isolation-host.mjs', '// test wrapper')
+  if (recordsHost) host.fs._files.set(REPO + '/scripts/records-host.mjs', '// test wrapper')
   return host
 }
 
@@ -2086,4 +2090,71 @@ test('#93 DSH_HOME：明确 process.env.DSH_HOME 直接优先，不能被成功 
   assert.equal(paths.dshHome, injected, '明确注入的 DSH_HOME 必须直接胜出')
   const probe = sub._calls.find((c) => c.join(' ').includes('process.env.DSH_HOME') && c.join(' ').includes('.homedir'))
   assert.equal(probe, undefined, '明确 DSH_HOME 存在时不应再执行可能回落产品 ~/.dsh 的 probe')
+})
+
+test('WFM-595 R7：Store 补齐异常按失败降级——列表与详情保留原索引，不阻断 RPC；投影不可用同降级', async () => {
+  const LOGICAL_DIR = DSH_HOME + '/visual-workflow/logical-runs'
+  const rec = {
+    logical_run_id: 'issue-wfm595-legacy', task_id: 'issue-wfm595-legacy', template_id: 'legacy-baseline',
+    title: '旧索引运行', created_at: 1, updated_at: 2,
+    lifecycle: { state: 'COMPLETED', reason: null }, terminal: true, completion: null,
+    segments: [{ index: 1, run_id: 'run-legacy', active: false, status: 'DONE' }],
+    snapshots: [{ revision: 1, active: true }],
+    // 升级前索引：call 行缺 retry_kind → 满足 needStore
+    node_attempts: [{ attempt_id: 'a1k1', node: 'impl', kind: 'call', segment: 1, status: 'completed', outcome: 'PASS' }],
+    business_outcomes: {}, control_events: [], workspace: null,
+  }
+  const seedKey = LOGICAL_DIR + '/' + encodeURIComponent(rec.logical_run_id) + '.json'
+
+  // A：第 2 页 ok:false → 补齐失败降级，RPC 正常返回、保留原索引
+  {
+    const eng = makeEngine()
+    const recordsHost = (cmd, input) => {
+      if (input.offset === 0) return { ok: true, attempts: [{ attempt_id: 'a1k1', node: 'impl', kind: 'call', status: 'completed', outcome: 'PASS', retry_kind: 'normal', segment: 1 }], next_offset: 1000 }
+      return { ok: false, error: 'injected page failure' }
+    }
+    const h = engineEnv(eng, { recordsHost, seed: { [seedKey]: JSON.stringify(rec) } })
+    const list = await call(h.handlers, 'vwf.runs.list', {})
+    assert.ok(Array.isArray(list.runs), '第 2 页 ok:false 不阻断 runs.list（与详情共用 readStore 降级路径）')
+    const got = await call(h.handlers, 'vwf.logicalRuns.get', { logical_run_id: rec.logical_run_id })
+    assert.equal(got.found, true, '第 2 页 ok:false 不阻断 logicalRuns.get')
+    assert.equal(got.record.rework.technical_retry_count, 0, '不把前缀当完整证据：补齐未采用')
+    assert.equal(got.record.rework.index_total, 1, '保留原索引计数')
+  }
+
+  // B：第 2 页抛异常 → 同样降级，不外抛阻断
+  {
+    const eng = makeEngine()
+    const recordsHost = (cmd, input) => {
+      if (input.offset === 0) return { ok: true, attempts: [{ attempt_id: 'a1k1', node: 'impl', kind: 'call', status: 'completed', outcome: 'PASS', retry_kind: 'normal', segment: 1 }], next_offset: 1000 }
+      throw new Error('injected page exception')
+    }
+    const h = engineEnv(eng, { recordsHost, seed: { [seedKey]: JSON.stringify(rec) } })
+    const list = await call(h.handlers, 'vwf.runs.list', {})
+    assert.ok(Array.isArray(list.runs), '第 2 页抛异常不阻断 runs.list（共享 readStore 降级）')
+    const got = await call(h.handlers, 'vwf.logicalRuns.get', { logical_run_id: rec.logical_run_id })
+    assert.equal(got.found, true, '第 2 页抛异常不阻断 logicalRuns.get')
+    assert.equal(got.record.rework.index_total, 1, '保留原索引计数')
+  }
+
+  // C：投影不可用（dist 内核未注入）→ runs.list 行不带 dashboard/rework，仍正常返回；详情 rework 为 null
+  {
+    const eng = makeEngine()
+    const h = engineEnv(eng, { seed: { [seedKey]: JSON.stringify(rec) } })
+    // 只摘除 dashboard-projection 内核（ui-resume 等其余内核不受影响）
+    // 用不含 reworkSummaryOf / collectAttemptEvidence 的旧内核文本替换（模拟旧 dist 投影：
+    // 记录读取能力仍在，仅缺 WFM-595 新增方法）
+    const projKey = [...h.fs._files.keys()].find((k) => k.endsWith('/dashboard-projection.cjs'))
+    h.fs._files.set(projKey, `module.exports = {
+      logicalRunFromDisk: (data) => data,
+      logicalRunPayload: (r) => r,
+      dashboardProjectionOf: () => null,
+      unstartedIsolationRuns: () => [],
+    }`)
+    const list = await call(h.handlers, 'vwf.runs.list', {})
+    assert.ok(Array.isArray(list.runs), '投影不可用不阻断 runs.list')
+    const got = await call(h.handlers, 'vwf.logicalRuns.get', { logical_run_id: rec.logical_run_id })
+    assert.equal(got.found, true, '旧投影内核不阻断 logicalRuns.get')
+    assert.equal(got.record.rework, null, '内核缺 reworkSummaryOf 时详情 rework 为 null（按补齐失败降级）')
+  }
 })

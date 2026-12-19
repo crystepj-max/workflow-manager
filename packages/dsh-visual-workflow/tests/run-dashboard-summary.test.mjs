@@ -511,6 +511,9 @@ test('WFM-595 R5-②：分页证据读全才采用，任一分页失败整体放
 
   const noKernelPage = await collectAttemptEvidence(async () => ({ ok: true, attempts: [], next_offset: null }), 'lr-x')
   assert.deepEqual(noKernelPage, { records: [] }, '空归档读全返回空证据而非 null')
+
+  const thrown = await collectAttemptEvidence(async (q) => { if (q.offset === 0) return pages[0]; throw new Error('injected page failure') }, 'lr-x')
+  assert.equal(thrown, null, '后续页抛异常同样整体放弃，不外抛、不采用前缀')
 })
 
 test('WFM-595 R3：纯前向图确定零次；扇出 item 条目天然无 retry_kind 不触发补齐口径', () => {
