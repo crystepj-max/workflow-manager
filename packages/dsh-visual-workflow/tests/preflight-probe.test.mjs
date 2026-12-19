@@ -45,7 +45,7 @@ async function until(fn, label, ms = 4000) {
   }
 }
 
-function makeLlm({ providers = ['p1', 'p2'], models = { p1: ['m1'], p2: ['m2'] }, fail = {}, noStream = false, emptyStop = false, closeEarly = false, internalError = false, modelsThrow = false } = {}) {
+function makeLlm({ providers = ['p1', 'p2'], models = { p1: ['m1'], p2: ['m2'] }, fail = {}, noStream = false, emptyStop = false, maxTokensStop = false, closeEarly = false, internalError = false, modelsThrow = false } = {}) {
   const streams = []
   const llm = asModelOnlyLlm({
     listProviders() { return providers.map((id) => ({ id: id, name: id })) },
@@ -83,6 +83,7 @@ function makeLlm({ providers = ['p1', 'p2'], models = { p1: ['m1'], p2: ['m2'] }
         return (async function* () { yield { type: 'finish', reason: { kind: kind, failure: failure } } })()
       }
       if (emptyStop) return (async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })()
+      if (maxTokensStop) return (async function* () { yield { type: 'finish', reason: { kind: 'max-tokens' } } })()
       if (closeEarly) return (async function* () { yield { type: 'text-delta', index: 0, text: 'partial' } })()
       return (async function* () {
         yield { type: 'text-delta', index: 0, text: 'ok' }
@@ -167,7 +168,7 @@ test('vwf.probe：全可用 + 同绑定去重（两节点只探一次）', async
   assert.equal(r.results[0].status, 'available')
   assert.deepEqual(r.results[0].nodes.sort(), ['a', 'b'], '受影响节点回填')
   assert.equal(llm._streams.length, 1)
-  assert.equal(llm._streams[0].maxTokens, 16, '受限探针额度')
+  assert.equal(llm._streams[0].maxTokens, 2048, '受限探针额度（须容纳推理模型的思考输出，#400）')
   assert.equal(llm._streams[0].messages.length, 1)
   // 请求形态契约（UAT-02）：content 必须是内容块数组，不能是裸字符串——宿主
   // LlmRuntime 会对 content 做投影，字符串会 TypeError 并被归一化为终态失败。
@@ -271,6 +272,13 @@ test('vwf.probe：空响应（finish stop 无输出）与流提前关闭不得�
   assert.equal(r2.ok, false)
   assert.equal(r2.results[0].status, 'provider_error')
   assert.equal(r2.results[0].code, 'STREAM_CLOSED')
+})
+
+test('vwf.probe：max-tokens 无文本 = 探针额度不足（探针自身问题，单独成类，#400）', async () => {
+  const { handlers } = env({ extra: { llm: makeLlm({ maxTokensStop: true }) } })
+  const r = await call(handlers, 'vwf.probe', { dsl: EDITOR_DSL })
+  assert.equal(r.results[0].status, 'probe_internal_error', '额度耗尽是探针请求形态问题，不是 Provider 结论')
+  assert.equal(r.results[0].code, 'PROBE_TOKEN_BUDGET')
 })
 
 test('wf_run 新启：探针失败 → BLOCKED + 引擎不启动 + reason 结构化', async () => {

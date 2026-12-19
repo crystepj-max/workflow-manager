@@ -244,6 +244,51 @@ test('wrapper captureCandidate/compareCandidate 命令可用且捕获范围随�
   assert.notEqual(capExcl.candidate.version.content_sha256, cap.candidate.version.content_sha256)
 })
 
+test('#400 审核节点注入的候选摘要与证明及门禁同口径：排除当前 Run 的运行产物', () => {
+  const repo = initRepo()
+  const root = workRoot()
+  const runId = 'run-prepare-candidate'
+  const artifactRel = '.agent-runs/' + runId + '/report.md'
+  mkdirSync(dirname(join(repo, artifactRel)), { recursive: true })
+  writeFileSync(join(repo, artifactRel), 'report v1\n')
+  git(['add', '-f', artifactRel], repo)
+  git(['commit', '-q', '-m', 'track artifact fixture'], repo)
+
+  const run = (host, cmd, input = {}) => JSON.parse(execFileSync(process.execPath, [
+    join(here, '..', host + '-isolation-host.mjs'), cmd,
+    JSON.stringify({ work_root: root, logical_run_id: runId, ...input }),
+  ], { encoding: 'utf-8' }))
+  const alloc = run('workspace', 'allocate', { mode: 'ISOLATED_WRITE', repository_path: repo, repository: 'org/demo', task_identity: runId })
+  assert.equal(alloc.ok, true, JSON.stringify(alloc))
+  const source = alloc.workspace.source_path
+  const prepare = () => {
+    const prepared = run('node', 'prepareNode', { node_id: 'review', profile: 'review', node: { verifyBranch: true } })
+    assert.equal(prepared.ok, true, JSON.stringify(prepared))
+    return prepared.context.candidate_sha256
+  }
+  const capture = (input) => {
+    const proof = run('workspace', 'captureCandidate', input)
+    assert.equal(proof.ok, true, JSON.stringify(proof))
+    return proof.candidate
+  }
+  const proof = capture()
+  const gate = run('workspace', 'gatePlan')
+  assert.equal(gate.ok, true, JSON.stringify(gate))
+  assert.deepEqual(gate.candidate, proof)
+  assert.ok(!proof.scope_manifest.some((entry) => entry.path === artifactRel))
+  const sha = proof.version.content_sha256
+  assert.equal(prepare(), sha, '节点注入值必须匹配证明和门禁，即使产物已被 Git 跟踪')
+  assert.deepEqual(capture({ logical_run_id: undefined, workspace_id: alloc.workspace.workspace_id }), proof)
+
+  writeFileSync(join(source, artifactRel), 'report v2\n')
+  assert.equal(prepare(), sha, '仅改动运行产物不改变候选摘要')
+  assert.equal(capture().version.content_sha256, sha)
+  writeFileSync(join(source, 'src.txt'), 'changed delivery\n')
+  const changed = capture().version.content_sha256
+  assert.notEqual(changed, sha, '真实交付内容修改必须改变候选摘要')
+  assert.equal(prepare(), changed)
+})
+
 // ── 编译脚本候选闸门（LOC-026 claim 扩展）───────────────────────────────────
 
 function verifyBp() {
@@ -271,7 +316,10 @@ const CLAIM_OK = { route: 'APPROVE', verified_branch: 'dev2/t1', verified_head: 
 
 test('编译脚本：workspace capability 存在时缺 candidate_sha256 → 技术失败并说明候选闸门', async () => {
   const { script } = compileBlueprint(verifyBp())
-  assert.ok(script.includes('captureCandidate'), 'verifyBranch 节点运行上下文必须注入候选捕获指引')
+  // #400：隔离节点没有 vwf_workspace 工具，候选证明由宿主机械捕获注入；编译脚本不再要求
+  // 模型调用 captureCandidate，而是要求节点引用宿主注入的候选证明。
+  assert.ok(script.includes('宿主注入候选证明'), 'verifyBranch 节点运行上下文必须注入宿主候选捕获指引')
+  assert.ok(!script.includes('调用 vwf_workspace 工具（op=captureCandidate'), '不得再要求隔离节点调用不存在的 vwf_workspace 工具')
   const agent = makeAgentScript({ 审核: CLAIM_OK })
   const { result } = await runGeneratedScript(script, { args: { taskId: 't1', workspace_capability: 'cap-x' }, agent })
   assert.equal(result.status, 'TECHNICAL_FAILURE')

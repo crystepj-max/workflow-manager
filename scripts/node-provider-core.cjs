@@ -174,10 +174,15 @@ async function issueRun(runId, dsl, modelOverrides, workspace, isolation, homeDi
         return result.context
       },
       preparePrompt(context, prompt) {
-        if (!binding) return prompt
-        const artifacts = artifactContexts.get(context.artifact_output_path)?.artifacts
-        if (!artifacts) throw new Error('节点产物交接上下文丢失')
-        return artifactPrompt(prompt, context, artifacts)
+        let p = prompt
+        if (binding) {
+          const artifacts = artifactContexts.get(context.artifact_output_path)?.artifacts
+          if (!artifacts) throw new Error('节点产物交接上下文丢失')
+          p = artifactPrompt(prompt, context, artifacts)
+        }
+        // #400：verifyBranch 节点在隔离 DSH 内没有 vwf_workspace 工具；宿主已在 prepareNode
+        // 机械捕获候选并注入 context.candidate_sha256，这里把它追加进提示，节点只需原样引用。
+        return injectCandidateProof(p, context.candidate_sha256)
       },
       async publishNodeArtifacts(context, route, structured) {
         if (!binding) return
@@ -227,6 +232,19 @@ function artifactPrompt(prompt, context, artifacts) {
     '业务文件仍按 candidate/source 的原有权限写入；不要把输入副本当作输出目录。',
     '节点结束后宿主会按声明发布真实字节并核验摘要；不要自行写正式 run 目录，也不要改写只读输入。',
   ].join('\n') }]
+}
+
+// #400：候选证明不再依赖模型自觉调用 vwf_workspace（隔离节点内没有该工具）。宿主在
+// prepareNode 阶段机械捕获候选并注入 context.candidate_sha256，这里把该只读证明追加到提示，
+// 节点只需把值原样写入最终回复的 candidate_sha256 字段；权威比较仍由宿主节点结束后实况捕获。
+function injectCandidateProof(prompt, candidateSha256) {
+  if (typeof candidateSha256 !== 'string' || !candidateSha256) return prompt
+  const note = [
+    '【宿主注入候选证明（LOC-026 强制）】',
+    '候选证明已由宿主在本节点启动前机械捕获，candidate_sha256 = ' + candidateSha256,
+    '请把该值原样写入最终回复的 candidate_sha256 字段；禁止自行编造或用 git rev-parse 冒充；本节点期间不得修改业务源码文件。',
+  ].join('\n')
+  return [...prompt, { type: 'text', text: note }]
 }
 
 function cloneJson(value, label) {
@@ -383,6 +401,7 @@ module.exports = {
   issueRun,
   start,
   bindRun,
+  injectCandidateProof,
   startWorkflow: activeRoutes.startWorkflow,
   clearRun: activeRoutes.clearRun,
   resolveRoute: activeRoutes.resolve,

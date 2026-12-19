@@ -526,6 +526,15 @@ export function captureCandidate(workspace, options = {}) {
   }
 }
 
+// 节点启动、Proof 签发与集成闸门统一使用 Run 候选范围。目录名取权威 workspace 的
+// 逻辑 Run ID，而非查找 workspace 时可能使用的 workspace_id 别名。
+export function captureRunCandidate(workspace, options) {
+  const scope = options && Object.keys(options).length
+    ? options
+    : { exclude: ['.agent-runs/' + requireText(workspace.logical_run_id, 'logical_run_id')] }
+  return captureCandidate(workspace, scope)
+}
+
 function assertCandidateRef(ref, label) {
   if (!ref || typeof ref !== 'object' || Array.isArray(ref)) throw new Error(`${label} 不是候选标识（candidate_ref）`)
   if (ref.kind !== CANDIDATE_KIND.GIT && ref.kind !== CANDIDATE_KIND.FILES) {

@@ -92,34 +92,44 @@ export async function runMulticaTaskPreflight(taskId, opts = {}) {
     return resultForFailures(failures, reasons)
   }
   const baseRef = String(opts.baseRef || '').trim()
-  // 规格解析顺序：工作区现文件优先（隔离 worktree 已含任务分支内容）；
-  // 工作区缺失时按 base_ref 只读回读目标分支版本——机械门不要求规格先行合入主检出。
-  const gitShowAtBase = (refPath) => {
-    if (!baseRef) return null
+  const git = (args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  // 指定基线时，两份定义文件必须来自同一已提交快照，不能用主检出的内容替代。
+  let baseCommit = null
+  if (baseRef) {
     try {
-      return execFileSync('git', ['-C', repo, 'show', `${baseRef}:${refPath}`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+      baseCommit = git(['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`]).trim()
+    } catch {
+      fail(`无法将 base_ref=${baseRef} 解析为 Git 提交。`, 'MULTICA_SPEC_BASE_INVALID', 'base_ref')
+      return resultForFailures(failures, reasons)
+    }
+  }
+  const readAtBase = (filePath) => {
+    const rel = path.relative(repo, filePath).split(path.sep).join('/')
+    try {
+      return git(['cat-file', 'blob', `${baseCommit}:${rel}`])
     } catch {
       return null
     }
   }
-  const definitionCheckRel = path.join(path.dirname(definition.spec_ref), 'definition-check.md').split(path.sep).join('/')
-  let spec
-  let specSource = 'worktree'
-  if (fs.existsSync(specPath)) {
+  let spec = null
+  if (baseCommit) {
+    spec = readAtBase(specPath)
+    if (spec === null && fs.existsSync(specPath)) {
+      fail(`Multica spec_ref 存在于工作区但未提交到基线（base_ref=${baseCommit}）：隔离 worktree 从已提交基线创建，未跟踪的规格/代码不会进入 worktree，dev 将读不到基线并报 NEED_REDEFINE。请先提交规格与代码基线再发起 Run。`, 'MULTICA_SPEC_NOT_COMMITTED', 'spec_ref')
+      return resultForFailures(failures, reasons)
+    }
+  } else if (fs.existsSync(specPath)) {
     try {
       spec = fs.readFileSync(specPath, 'utf8')
     } catch {
       fail(`无法读取 Multica spec_ref 指向的文件：${definition.spec_ref}`, 'MULTICA_SPEC_UNREADABLE', 'spec_ref')
       return resultForFailures(failures, reasons)
     }
-  } else {
-    spec = gitShowAtBase(definition.spec_ref)
-    if (spec === null) {
-      const where = baseRef ? `（工作区与 base_ref=${baseRef} 均未找到）` : ''
-      fail(`Multica spec_ref 指向的文件不存在：${definition.spec_ref}${where}`, 'MULTICA_SPEC_MISSING', 'spec_ref')
-      return resultForFailures(failures, reasons)
-    }
-    specSource = baseRef
+  }
+  if (spec === null) {
+    const where = baseCommit ? `（base_ref=${baseCommit}）` : ''
+    fail(`Multica spec_ref 指向的文件不存在：${definition.spec_ref}${where}`, 'MULTICA_SPEC_MISSING', 'spec_ref')
+    return resultForFailures(failures, reasons)
   }
   const specVersion = parseSpecVersion(spec, specPath)
   if (!specVersion) fail('本地规格无法解析版本号。', 'MULTICA_SPEC_VERSION_MISSING', 'spec_ref')
@@ -132,15 +142,11 @@ export async function runMulticaTaskPreflight(taskId, opts = {}) {
     fail(`Run 绑定版本不一致：Run=${runBaseline}，Multica=${baseline}。`, 'MULTICA_RUN_BASELINE_MISMATCH', 'runBaseline')
   }
 
-  let definitionCheckText = null
-  if (specSource === 'worktree') {
-    const definitionCheckPath = path.join(path.dirname(specPath), 'definition-check.md')
-    if (fs.existsSync(definitionCheckPath)) definitionCheckText = fs.readFileSync(definitionCheckPath, 'utf8')
-  } else {
-    definitionCheckText = gitShowAtBase(definitionCheckRel)
-  }
+  const definitionCheckPath = path.join(path.dirname(specPath), 'definition-check.md')
+  const definitionCheckText = baseCommit ? readAtBase(definitionCheckPath)
+    : fs.existsSync(definitionCheckPath) ? fs.readFileSync(definitionCheckPath, 'utf8') : null
   if (definitionCheckText === null) {
-    const where = specSource === 'worktree' ? '工作区' : `base_ref ${baseRef}`
+    const where = baseCommit ? `base_ref ${baseCommit}` : '工作区'
     fail(`Multica spec_ref 同目录缺少 definition-check.md：${definition.spec_ref}（${where}）`, 'MULTICA_DEFINITION_CHECK_MISSING', 'definition-check')
   } else {
     const check = strictDefinitionCheck(definitionCheckText)
@@ -189,8 +195,8 @@ export async function runMulticaTaskPreflight(taskId, opts = {}) {
       workspace_role: definition.env_role,
       priority: issue.priority || null,
       spec_path: specPath,
-      spec_source: specSource,
-      spec_base_ref: specSource === 'worktree' ? null : baseRef,
+      spec_source: baseCommit || 'worktree',
+      spec_base_ref: baseCommit,
     },
   }
 }

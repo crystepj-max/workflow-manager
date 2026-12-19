@@ -28,7 +28,7 @@ function fakeModelProbe(payload) {
       for await (const _ of fakeSdk.call('resolve')) { /* SDK 先验证路由元数据 */ }
       for await (const c of fakeSdk.call('stream', {
         messages: [{ role: 'user', content: [{ type: 'text', text: 'ping' }] }],
-        maxTokens: 16, ...payload.agentOptions,
+        maxTokens: 2048, ...payload.agentOptions,
       })) {
         if (c.type === 'text-delta') text += c.text
         if (c.type === 'finish') tail = c.reason

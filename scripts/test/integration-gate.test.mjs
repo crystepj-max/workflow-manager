@@ -12,10 +12,11 @@ import {
   WORKSPACE_MODE,
   createRegistry, allocateWorkspace,
   computeIntegrationCheckpointFromRepo,
+  buildAttemptProvenance, captureRunCandidate, recordSourceSync, writeSourceFile,
   acquireLock, releaseLock, activeLockFor,
 } from '../workspace-isolation.mjs'
 import { planTargetSync, mergeTarget, performTargetSync, buildSyncRecordEntry, integrationSyncRecordId } from '../integration-gate.mjs'
-import { recordsCommit, recordsList, recordsGet, recordsAssertIntegration } from '../records-host.mjs'
+import { recordsAttempt, recordsCommit, recordsList, recordsGet, recordsAssertIntegration, recordsAssertCandidates } from '../records-host.mjs'
 import { digest8 } from '../revision-dependencies.mjs'
 import { appendRecord, coverageStatus, NOT_COVERING_CURRENT, COVERING, toRef } from '../formal-records.mjs'
 
@@ -269,6 +270,81 @@ test('G7 非 Git 运行不适用闸门（B1）：SANDBOX/NONE plan 直接拒绝'
   const plan = planTargetSync(registry, 'run-sandbox', 'main')
   assert.equal(plan.ok, false)
   assert.equal(plan.code, 'GATE_NOT_GIT_WORKSPACE')
+})
+
+test('G8 #400 同一 linked worktree：人工提交解除脏阻断，但审查和测试 Proof 均重签才放行', () => {
+  const repo = initRepo()
+  const registry = createRegistry()
+  const runId = 'run-dirty-recovery'
+  const ws = allocateWrite(registry, runId, repo)
+  const { source_path: sourcePath } = ws
+  assert.notEqual(git(['rev-parse', '--git-dir'], sourcePath), git(['rev-parse', '--git-common-dir'], sourcePath))
+
+  const records = { records_dir: recordsDir(), logical_run_id: runId }
+  const verdicts = { review: 'APPROVE', test: 'PASS' }
+  const requiredNodes = Object.keys(verdicts)
+  const check = (plan) => recordsAssertCandidates({ ...records, candidate: plan.candidate, required_nodes: requiredNodes })
+  // 模拟节点完成事件；候选、工作区出处、记录签发和门禁比较都走真实内核。
+  function publish(workspace, node, segment) {
+    const candidate = captureRunCandidate(workspace)
+    const binding = buildAttemptProvenance(workspace, { node, attempt: segment })
+    const result = recordsAttempt({
+      ...records, attempt_id: `${node}-${segment}`, segment, snapshot_revision: '1',
+      workspace: { ...binding, source_path: workspace.source_path },
+      proof_meta: { candidate_ref: candidate, candidate_match: true },
+      ev: {
+        a: 'e', n: node, t: 'call', s: 'completed',
+        q: { verdict: verdicts[node], candidate_sha256: candidate.version.content_sha256 },
+        w: { b: binding.verified_branch, h: binding.verified_head },
+      },
+    })
+    assert.equal(result.ok, true)
+  }
+
+  writeSourceFile(ws, 'README.md', 'dev changes\n')
+  const dirtyCandidate = captureRunCandidate(ws)
+  for (const node of requiredNodes) publish(ws, node, 1)
+  const statusBefore = git(['status', '--porcelain'], sourcePath)
+  const blocked = planTargetSync(registry, runId, 'main')
+  assert.equal(blocked.ok, false)
+  assert.equal(blocked.code, 'GATE_SYNC_DIRTY')
+  assert.deepEqual(blocked.dirty, [statusBefore])
+  assert.equal(git(['status', '--porcelain'], sourcePath), statusBefore, '不得自动暂存或丢弃开发改动')
+  assert.equal(git(['rev-parse', 'HEAD'], sourcePath), ws.base_commit, '不得自动提交')
+
+  git(['add', '--', 'README.md'], sourcePath)
+  git(['commit', '-q', '-m', 'human commits existing dev changes'], sourcePath)
+  const humanHead = git(['rev-parse', 'HEAD'], sourcePath)
+  const plan = planTargetSync(registry, runId, 'main')
+  assert.equal(plan.ok, true)
+  assert.equal(plan.target_head, ws.base_commit, '目标没有前进，单独验证人工提交导致的 Proof 失效')
+  assert.equal(plan.source_path, sourcePath)
+  assert.equal(plan.work_branch, ws.work_branch)
+  assert.equal(plan.candidate.version.head, humanHead)
+  assert.equal(plan.candidate.version.content_sha256, dirtyCandidate.version.content_sha256, '人工只提交原有内容')
+  const stale = check(plan)
+  assert.equal(stale.pass, false)
+  assert.equal(stale.code, 'GATE_CANDIDATE_MISMATCH')
+  assert.deepEqual(stale.checks.map(({ record_id, state, mismatches }) => ({ record_id, state, mismatches })), requiredNodes.map((node) => ({
+    record_id: `proof:${runId}:${node}`, state: 'mismatch',
+    mismatches: [{ field: 'version.head', expected: ws.base_commit, actual: humanHead }],
+  })))
+
+  const recovered = recordSourceSync(registry, runId, {})
+  assert.equal(recovered.workspace_id, ws.workspace_id)
+  assert.equal(recovered.source_path, sourcePath)
+  assert.equal(recovered.source_revision, humanHead)
+  publish(recovered, 'review', 2)
+  assert.equal(check(plan).pass, false, '只重跑审查，旧测试 Proof 仍然阻断')
+  publish(recovered, 'test', 2)
+  const ready = check(planTargetSync(registry, runId, 'main'))
+  assert.equal(ready.pass, true)
+  assert.deepEqual(ready.checks.map(({ state }) => state), ['match', 'match'])
+  for (const node of requiredNodes) {
+    const proof = recordsGet({ ...records, record_id: `proof:${runId}:${node}` })
+    assert.deepEqual(proof.revisions.map((r) => r.body.value.verified_head), [ws.base_commit, humanHead])
+    assert.ok(proof.revisions.every((r) => r.body.value.workspace.workspace_id === ws.workspace_id))
+  }
 })
 
 function prov(runId, node, attempt) {
