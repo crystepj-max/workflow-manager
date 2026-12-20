@@ -12,6 +12,7 @@ import {
   probeIsolationCapability, buildProbeProfile, resolveNodeCapabilities, prepareNodeContext,
   writeInZone, publishProbe, runPrivilegeProbes,
   verifyCandidateUnchanged, canIssueIndependentProof, resolveDarwinUserTempRoot, buildNodeExecutionProfile,
+  resolveGitMetaRoots, resolveExecutableLibraryRoots,
 } from '../node-isolation.mjs'
 import { WORKSPACE_MODE, createRegistry, allocateWorkspace } from '../workspace-isolation.mjs'
 
@@ -609,6 +610,138 @@ test('node-isolation-host：为已准备节点 context 生成默认拒绝策略'
   assert.match(result.profile, /dyld-support\.sb/)
   assert.match(result.profile, new RegExp(context.evidence_path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
   assert.match(result.profile, /localhost:61383/)
+})
+
+test('#400 仅宿主登记的 worktree 获得 Git 读根，dev 和 review 均不得写外部元数据', () => {
+  const ws = gitWorkspace(initRepo(), 'run-gitdir')
+  const roots = resolveGitMetaRoots(ws)
+  assert.equal(roots.length, 2)
+  assert.equal(roots[0], realpathSync(git(['rev-parse', '--absolute-git-dir'], ws.source_path)))
+  for (const role of ['dev', 'review']) {
+    const ctx = prepareNodeContext(ws, { node_id: role, profile: role, isolation_guarantee: ISOLATION_GUARANTEE.ENFORCED })
+    assert.deepEqual(ctx.git_read_roots, roots)
+    assert.ok(roots.every(root => !ctx.writable_roots.some(write => root === write || root.startsWith(write + '/'))))
+    if (process.platform === 'darwin') {
+      const profile = buildNodeExecutionProfile(ctx, { executable_paths: [process.execPath] })
+      for (const root of roots) {
+        assert.ok(profile.includes(`(allow file-read* (subpath "${root}"))`))
+        assert.ok(!profile.includes(`(allow file-write* (subpath "${root}"))`))
+      }
+    }
+  }
+})
+
+test('#400 候选 gitfile 不得授权另一个已登记的 worktree', () => {
+  const repo = initRepo()
+  const a = gitWorkspace(repo, 'run-git-a')
+  const b = gitWorkspace(repo, 'run-git-b')
+  const foreign = readFileSync(join(b.source_path, '.git'), 'utf8')
+  assert.equal(resolveGitMetaRoots(a).length, 2)
+  writeFileSync(join(a.source_path, '.git'), foreign)
+  assert.deepEqual(resolveGitMetaRoots(a), [])
+  assert.equal(resolveGitMetaRoots(b).length, 2)
+})
+
+test('#400 候选 commondir 不得授权另一个合法仓库', () => {
+  const ws = gitWorkspace(initRepo(), 'run-git-common')
+  const [admin] = resolveGitMetaRoots(ws)
+  const other = initRepo()
+  writeFileSync(join(admin, 'commondir'), join(other, '.git') + '\n')
+  assert.deepEqual(resolveGitMetaRoots(ws), [])
+})
+
+// #400：隔离 HOME 无 git 身份 → dev commit exit 128 → 下游 GATE_SYNC_DIRTY。宿主经
+// prepareNodeContext 解析真实身份注入 ctx.git_identity；宿主无身份时 launch spec 回退到
+// 确定性机器身份（FALLBACK_GIT_IDENTITY）——永远注入一份 git 身份，不伪造、不复制凭据。
+test('#400 launch spec 注入宿主 git 身份；无身份回退机器身份，不伪造', { skip: process.platform !== 'darwin' }, async () => {
+  const { buildSandboxedDshLaunchSpec } = await import('../node-isolation.mjs')
+  const root = mkdtempSync(join(fixtureRoot, 'ni-git-identity-'))
+  cleanups.push(() => { try { rmSync(root, { recursive: true, force: true }) } catch { /* ignore */ } })
+  const source = join(root, 'source')
+  const runtime = join(root, 'runtime')
+  mkdirSync(source)
+  mkdirSync(runtime)
+  const dshEntry = join(runtime, 'fake-dsh.mjs')
+  writeFileSync(dshEntry, '// placeholder\n')
+  const context = prepareNodeContext(
+    { workspace_path: root, source_path: source, resources: {} },
+    { node_id: 'dev', profile: 'dev', isolation_guarantee: ISOLATION_GUARANTEE.ENFORCED },
+  )
+  const dshHome = join(context.scratch_path, 'dsh-home')
+  mkdirSync(dshHome)
+  const opts = { dsh_entry: dshEntry, runtime_roots: [runtime], dsh_home: dshHome }
+
+  // 有身份：注入 GIT_AUTHOR_*/GIT_COMMITTER_*
+  context.git_identity = { name: 'node-committer', email: 'commit@example.com' }
+  const withIdentity = buildSandboxedDshLaunchSpec(context, opts)
+  assert.equal(withIdentity.env.GIT_AUTHOR_NAME, 'node-committer')
+  assert.equal(withIdentity.env.GIT_AUTHOR_EMAIL, 'commit@example.com')
+  assert.equal(withIdentity.env.GIT_COMMITTER_NAME, 'node-committer')
+  assert.equal(withIdentity.env.GIT_COMMITTER_EMAIL, 'commit@example.com')
+
+  // 无身份：回退确定性机器身份（不是“伪造”，而是如实反映自动化节点提交）
+  context.git_identity = null
+  const withoutIdentity = buildSandboxedDshLaunchSpec(context, opts)
+  assert.equal(withoutIdentity.env.GIT_AUTHOR_NAME, 'DSH Workflow Node')
+  assert.equal(withoutIdentity.env.GIT_AUTHOR_EMAIL, 'workflow-node@dsh.workflow.invalid')
+  assert.equal(withoutIdentity.env.GIT_COMMITTER_NAME, 'DSH Workflow Node')
+  assert.equal(withoutIdentity.env.GIT_COMMITTER_EMAIL, 'workflow-node@dsh.workflow.invalid')
+})
+
+// #400 端到端：隔离 HOME（空 .gitconfig、无本地身份）下 git commit 因 Author identity unknown
+// exit 128；launch spec 注入的 git 身份（fallback 机器身份）让 commit 成功——直接解除 dev 提交
+// 失败与下游 GATE_SYNC_DIRTY 的原始场景，而不是只在 env 层断言字段存在。
+test('#400 隔离 HOME 端到端：注入 git 身份后 commit 成功，缺身份 exit 128', { skip: process.platform !== 'darwin' }, async () => {
+  const { buildSandboxedDshLaunchSpec } = await import('../node-isolation.mjs')
+  const root = mkdtempSync(join(fixtureRoot, 'ni-git-commit-e2e-'))
+  cleanups.push(() => { try { rmSync(root, { recursive: true, force: true }) } catch { /* ignore */ } })
+  const source = join(root, 'source')
+  const runtime = join(root, 'runtime')
+  mkdirSync(source)
+  mkdirSync(runtime)
+  const dshEntry = join(runtime, 'fake-dsh.mjs')
+  writeFileSync(dshEntry, '// placeholder\n')
+  const context = prepareNodeContext(
+    { workspace_path: root, source_path: source, resources: {} },
+    { node_id: 'dev', profile: 'dev', isolation_guarantee: ISOLATION_GUARANTEE.ENFORCED },
+  )
+  const dshHome = join(context.scratch_path, 'dsh-home')
+  mkdirSync(dshHome)
+  const spec = buildSandboxedDshLaunchSpec(context, { dsh_entry: dshEntry, runtime_roots: [runtime], dsh_home: dshHome })
+
+  // 裸仓库：本地无 user.name/email（隔离 worktree 原始场景），HOME 指向空 dshHome（无 .gitconfig）
+  const repo = mkdtempSync(join(fixtureRoot, 'no-id-repo-'))
+  cleanups.push(() => { try { rmSync(repo, { recursive: true, force: true }) } catch { /* ignore */ } })
+  git(['init', '-q', '-b', 'main', '--template='], repo)
+  writeFileSync(join(repo, 'w.txt'), 'wip\n')
+  git(['add', '-A'], repo)
+
+  // 负例：launch spec env 去掉 GIT_* 身份 → commit exit 128（Author identity unknown）。
+  // 注意 git 2.x 会从 OS 用户（gecos/hostname）自动推断身份，本机 git 2.54 实测会成功；
+  // 用 useConfigOnly 禁掉自动推断，确保负例在不同宿主上确定性复现“无身份”提交失败。
+  const noIdEnv = { ...spec.env }
+  for (const k of ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL']) delete noIdEnv[k]
+  noIdEnv.GIT_CONFIG_COUNT = '1'
+  noIdEnv.GIT_CONFIG_KEY_0 = 'user.useConfigOnly'
+  noIdEnv.GIT_CONFIG_VALUE_0 = 'true'
+  const fail = spawnSync('git', ['commit', '-q', '-m', 'no-id'], { cwd: repo, env: noIdEnv, encoding: 'utf-8' })
+  assert.notEqual(fail.status, 0, '隔离 HOME 无身份时 commit 必须失败：' + JSON.stringify(fail.stderr || ''))
+
+  // 正例：launch spec env（含 fallback 机器身份）→ commit 成功
+  const ok = spawnSync('git', ['commit', '-q', '-m', 'with-id'], { cwd: repo, env: spec.env, encoding: 'utf-8' })
+  assert.equal(ok.status, 0, '注入 git 身份后 commit 必须成功：' + JSON.stringify(ok.stderr || ''))
+})
+
+
+// 否则 symlink（/opt/homebrew/bin/node）的自身 Cellar 前缀（含 libnode）不进放行集合。
+test('#400 resolveExecutableLibraryRoots：symlink 归一 + @rpath 放行自身安装前缀', { skip: process.platform !== 'darwin' }, () => {
+  let realNode = null
+  try { realNode = realpathSync(process.execPath) } catch { /* ignore */ }
+  if (!realNode || !realNode.startsWith('/opt/homebrew/Cellar/')) return // 非 Homebrew 宿主不适用
+  const roots = resolveExecutableLibraryRoots(process.execPath)
+  const selfPrefix = /^\/opt\/homebrew\/Cellar\/[^/]+/.exec(realNode)
+  assert.ok(selfPrefix, '宿主 node realpath 应在 Cellar 前缀内')
+  assert.ok(roots.includes(selfPrefix[0]), 'symlink 可执行文件须 realpath 后放行自身安装前缀（含 @rpath lib）')
 })
 
 // 审查 R1 A1/R2 回归：工具链 temp 例外——写面收窄 T/ 子目录，同树只读区 deny，

@@ -153,7 +153,7 @@ return {
       if (!PREFLIGHT_GATE) return { ok: false, detail: 'construction-preflight-gate 脚本不可用' }
       const argv = [PREFLIGHT_GATE, '--host-json']
       for (const [name, value] of [['--multica-task-id', opts.multicaTaskId], ['--multica-profile', opts.multicaProfile],
-        ['--multica-workspace-id', opts.multicaWorkspaceId], ['--repo', opts.repo], ['--run-baseline', opts.runBaseline], ['--base-ref', opts.baseBranch]]) {
+        ['--multica-workspace-id', opts.multicaWorkspaceId], ['--repo', opts.repo], ['--run-baseline', opts.runBaseline], ['--base-ref', opts.baseCommit]]) {
         if (typeof value === 'string' && value.trim()) argv.push(name, value)
       }
       const r = await runNode(argv, { cwd: opts.repo || CODE_ROOT, maxBytes: 256 * 1024 })
@@ -167,7 +167,17 @@ return {
         return { ok: false, detail: 'construction-preflight-gate 输出解析失败：' + errMsg(e) }
       }
     }
-    async function prepareConstructionQualification(rec, args, dsl, baseBranch) {
+    const isFullGitCommit = value => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value)
+    async function resolveConstructionBase(repo, baseBranch) {
+      const r = await runNode(['-e', "process.stdout.write(require('node:child_process').execFileSync('git',['rev-parse','--verify','--end-of-options',process.argv[1]+'^{commit}'],{encoding:'utf8',stdio:['ignore','pipe','pipe']}))", '--', baseBranch], { cwd: repo })
+      const commit = r.ok ? r.stdout.trim() : null
+      if (!isFullGitCommit(commit)) throw new Error('无法在施工仓库解析 Git 基线 ' + baseBranch + '；请确认该引用已在本地指向提交。')
+      return commit
+    }
+    function workspaceMatchesConstructionBase(ws, repo, baseBranch, baseCommit) {
+      return ws?.repository_path === repo && ws.base_ref === baseBranch && ws.base_commit === baseCommit
+    }
+    async function prepareConstructionQualification(rec, args, dsl, baseBranch, repositoryPath) {
       const qualifying = (dsl.nodes || []).find(node => node.id === 'preflight' && node.mechanical === 'construction-preflight')
       if (!qualifying && dsl.id !== 'wf-construction-full-feature') return null
       const old = rec.construction_preflight
@@ -181,7 +191,7 @@ return {
       }
       if (!qualifying) return blocked('LEGACY_MECHANICAL_SNAPSHOT', '冻结定义缺少机械资格节点，请用当前建设模板另起运行；不会把旧资格门当作模型节点。')
       if (args.results) { args.results = { ...args.results }; delete args.results.preflight }
-      const cwd = runArtifactCwd() || CODE_ROOT
+      const cwd = repositoryPath || CODE_ROOT
       if (old?.result?.route === 'PASS' && args.runDir !== undefined && (args.runDir || null) !== old.run_dir) {
         return blocked('PREFLIGHT_GATE_FAILED', '建设资格报告已绑定原运行产物目录，请去掉更换目录的参数。')
       }
@@ -193,16 +203,33 @@ return {
         return r.sha256
       }
       try {
-        // 旧记录（无 base_branch 字段）不参与复用——base 未绑定无法证明资格
-        // 对本次执行基线有效，一律重新核验，不静默沿用。
-        if (old?.result?.route === 'PASS' && old.report_sha256 && typeof old.base_branch === 'string' && old.base_branch) {
+        if (!repositoryPath) throw new Error('无法确定施工仓库，不能固定资格基线。')
+        const previousPass = old?.result?.route === 'PASS'
+        if (previousPass) {
           if (cwd !== old.cwd || binding.runDir !== old.run_dir) throw new Error('续跑产物绑定与资格签发时不一致')
-          if (baseBranch !== old.base_branch) throw new Error('资格签发基线为 ' + old.base_branch + '，本次执行基线为 ' + baseBranch + '；请重新核验资格或改回签发分支')
-          await recordReport({ expected_sha256: old.report_sha256 })
-          return { result: old.result }
+          if (old.base_branch && baseBranch !== old.base_branch) throw new Error('资格签发基线为 ' + old.base_branch + '，本次执行基线为 ' + baseBranch + '；请改回签发分支')
+          if (old.base_commit != null && !isFullGitCommit(old.base_commit)) throw new Error('已保存的资格基线提交无效。')
         }
+        const context = await wsHostCall('context', { logical_run_id: rec.logical_run_id })
+        if (!context?.ok || !Object.hasOwn(context, 'workspace')) throw new Error(context?.error || '无法读取运行工作区基线。')
+        const existing = context.workspace
+        if (!existing && (context.cleanup || rec.segments.length)) throw new Error('既有运行的工作区不可用，不能用新提交替代恢复现场。')
+        const pinned = previousPass && old.base_commit
+        let baseCommit = pinned || null
+        if (existing) {
+          baseCommit ||= existing.base_commit
+          if (!isFullGitCommit(baseCommit) || !workspaceMatchesConstructionBase(existing, repositoryPath, baseBranch, baseCommit)) {
+            throw new Error('现有工作区的仓库、基线分支或提交与建设资格不一致；未更换运行现场。')
+          }
+        }
+        if (pinned && old.report_sha256) {
+          await recordReport({ expected_sha256: old.report_sha256 })
+          return { result: old.result, baseCommit }
+        }
+        // 无提交绑定的旧资格必须在已有工作区提交重新核验；仅新运行解析当前分支。
+        baseCommit ||= await resolveConstructionBase(repositoryPath, baseBranch)
         const gateRun = await runConstructionPreflightHost({
-          repo: cwd, baseBranch,
+          repo: repositoryPath, baseCommit,
           multicaTaskId: args.multicaTaskId || frozenConfig.multicaTaskId,
           multicaProfile: args.multicaProfile || frozenConfig.multicaProfile,
           multicaWorkspaceId: args.multicaWorkspaceId || frozenConfig.multicaWorkspaceId,
@@ -215,9 +242,9 @@ return {
           route: gate.route, blockers: gate.blockers, reasons: gate.reasons, report_sha256,
         })
         const result = { route: gate.route, summary: gate.summary, blockers: gate.blockers, baseline_version: gate.baseline_version }
-        rec.construction_preflight = { result, report_sha256, cwd, run_dir: binding.runDir, base_branch: baseBranch }
+        rec.construction_preflight = { result, report_sha256, cwd, run_dir: binding.runDir, base_branch: baseBranch, base_commit: baseCommit }
         requestLogicalPersist(rec.logical_run_id)
-        return { result }
+        return { result, baseCommit }
       } catch (error) {
         return blocked('PREFLIGHT_GATE_FAILED', '未能验证或保存本次资格报告：' + errMsg(error))
       }
@@ -2388,9 +2415,17 @@ return {
       if (!taskId) return { ok: false, error: '缺少 taskId' }
       const templateId = await resolveTemplateKind(opts.templateId, opts.declaredWorkspace)
       const resourceKind = resolveResourceKind(opts.resourceKind, opts.declaredWorkspace)
-      const alloc = await wsHostCall('allocate', { logical_run_id: taskId, template_id: templateId, resource_kind: resourceKind, repository_path: projectRoot() || null, base_ref: opts.baseBranch || 'main', task_identity: taskId })
-      if (alloc.notFound) return { ok: true, notFound: true }
+      const repositoryPath = opts.repositoryPath ?? projectRoot() ?? null
+      const alloc = await wsHostCall('allocate', {
+        logical_run_id: taskId, template_id: templateId, resource_kind: resourceKind,
+        repository_path: repositoryPath, base_ref: opts.baseBranch || 'main', task_identity: taskId,
+        ...(opts.baseCommit ? { base_commit: opts.baseCommit } : {}),
+      })
+      if (alloc.notFound && !opts.baseCommit) return { ok: true, notFound: true }
       if (!alloc.ok || !alloc.workspace) return { ok: false, error: alloc.error || 'workspace 分配失败（未知原因）' }
+      if (opts.baseCommit && !workspaceMatchesConstructionBase(alloc.workspace, repositoryPath, opts.baseBranch, opts.baseCommit)) {
+        return { ok: false, error: '分配到的工作区与建设资格绑定的仓库、基线分支或提交不一致。' }
+      }
       return { ok: true, workspace: alloc.workspace, capability: capabilityFor(taskId) }
     }
     async function markWorkspaceLifecycle(taskId, lifecycle, extra, rec) {
@@ -2795,6 +2830,16 @@ return {
     const S = (d) => (d ? { type: 'string', description: d } : { type: 'string' })
     const SR = (d) => ({ type: 'string', required: true, description: d })
     const O = (d) => (d ? { type: 'object', additionalProperties: true, description: d } : { type: 'object', additionalProperties: true })
+    // #400：可空 object（blocked_edge 续跑时可由宿主自动回填，显式传 null 视为未提供，
+    // 不应被参数 schema 拒绝——原 { type: 'object' } 会拒 null，与脚本“缺参可自动恢复”矛盾。
+    // dsh-tools 0.2.0-rc.2 的 JSON Schema 子集（assertObjectJsonSchema）只允许 type 为单一
+    // 字符串枚举（object/array/string/number/integer/boolean/null），数组形式 type:['object','null']
+    // 会被 parameterSchemaSpecToJsonSchema 判为 UNSUPPORTED_SCHEMA；可空必须用 oneOf 表达。
+    const ON = (d) => {
+      const branch = { type: 'object', additionalProperties: true }
+      if (d) branch.description = d
+      return { oneOf: [branch, { type: 'null' }] }
+    }
     const textTool = (t) => dtools.define({ ...t, output: { schema: S(), render: (a, value) => [{ type: 'text', text: value }] } })
     // FIX-225：在首次 await 前抢位；交给 live 后释放，所有返回/异常由 finally 兜底。
     // release 幂等，旧调用结算时不能误删后一次新启动的占位。续跑只查占位，不抢位。
@@ -2838,7 +2883,7 @@ return {
         history: { type: 'array', description: '前次打回历史（续跑）' },
         decision_id: S('Human Decision 续跑：稳定 decision_id'),
         user_choice: S('Human Decision 续跑：Decision Result（如 STOP / USER_ACCEPTED / ADD_BUDGET）'),
-        blocked_edge: O('ADD_BUDGET 时被额度拦住的自动边 { from, to, on }'),
+        blocked_edge: ON('ADD_BUDGET 时被额度拦住的自动边 { from, to }；续跑时宿主会自动从停机记录回填，可省略（传 null 视为未提供）'),
         results: O('续跑时带回的节点结果快照'),
         model_overrides: O('#79 续跑时可更换 Provider/Model：{ 节点id | "$default": { provider, model } }；产生追加式快照修订（旧修订保留可查），仅续跑生效'),
         technical_budget: O(),
@@ -2874,6 +2919,30 @@ return {
           }
         }
         const knownRun = latestLogicalRunForTask(taskId)
+        const takeoverParked = runs.get(String(knownRun?.segments?.at(-1)?.run_id || ''))
+        const isTakeover = knownRun?.lifecycle?.state === 'BLOCKED' && !knownRun.terminal
+          && (knownRun.lifecycle.reason?.code === 'GATE_SYNC_DIRTY' || takeoverParked?.reason === 'GATE_SYNC_DIRTY')
+        let takeoverHead = null
+        if (isTakeover) {
+          const frozenDsl = knownRun.snapshots.find(s => s.revision === 1)?.workflow?.dsl
+          const seed = (await uiResume()).takeoverSeed(frozenDsl, takeoverParked?.recovery_seed, takeoverParked?.node)
+          if (!seed) return '错误：缺少可核验的接管现场，不能跳过审核和测试。'
+          if (args.entry !== seed.entry || isHdResume || isPauseResume || args.user_choice !== undefined || args.approved !== undefined) {
+            return '错误：请在宿主检查并提交本 Run 的工作树，然后用同一 taskId 和 entry=' + seed.entry + ' 恢复；不能直接恢复人工验收。'
+          }
+          const id = knownRun.logical_run_id
+          const plan = await wsHostCall('gatePlan', { logical_run_id: id, capability: capabilityFor(id) })
+          if (!plan?.ok || !plan.candidate?.version?.head) {
+            return JSON.stringify({ blocked: true, code: plan?.code || 'GATE_PLAN_FAILED', detail: '尚不能接管：' + (plan?.error || '找不到当前工作树的 Git HEAD'), entry: seed.entry })
+          }
+          takeoverHead = plan.candidate.version.head
+          // 只沿用宿主的上游现场；审核、测试和人工验收必须重新执行。
+          for (const [key, value] of Object.entries({ results: seed.results, history: seed.history, technical_budget: seed.technical_budget,
+            startRound: seed.round, budgetUsed: seed.budgetUsed, maxRounds: seed.maxRounds, decisionSeq: seed.decisionSeq })) {
+            if (value == null) delete args[key]
+            else args[key] = value
+          }
+        }
         const recoveryRun = knownRun && !knownRun.terminal && knownRun.lifecycle.state === 'BLOCKED'
           && ['PROBE_FAILED', 'PREFLIGHT_BLOCKED', 'PREFLIGHT_GATE_FAILED'].includes(knownRun.lifecycle.reason?.code)
         const rev1 = (isResumeLike || recoveryRun) && knownRun?.snapshots?.find((s) => s.revision === 1)
@@ -2898,6 +2967,10 @@ return {
         if (parked) {
           const emptyObj = (v) => v == null || (typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length === 0)
           if (args.blocked_edge == null && parked.blocked_edge) args.blocked_edge = parked.blocked_edge
+          // #400：LOC-031 技术预算冻结快照同样从停机记录自动回填——调用方按文档重建
+          // technical_budget（activations/grants/auto_ms/policy 嵌套对象）极易出错；丢失会
+          // 让已耗技术额度在续跑时被清零（"已耗预算不会自动清零"被破坏）或丢冻结策略。
+          if (emptyObj(args.technical_budget) && parked.technical_budget) args.technical_budget = parked.technical_budget
           if (emptyObj(args.results) && parked.results) args.results = parked.results
           if (emptyObj(args.results) && parked.node && parked.control_event && parked.control_event.triggering_node_outcome) args.results = { [parked.node]: parked.control_event.triggering_node_outcome }
           if (args.history == null && parked.history) args.history = parked.history
@@ -3069,11 +3142,11 @@ return {
         const routeDsl = (isResumeLike || probeResume) && frozenDsl ? frozenDsl : v.sanitized
 
         // LOC-038：先核实建设资格、固定报告，再发送任何模型请求或分配 workspace。
-        // base 解析一次、全链统一（资格门 / workspace 分配 / 脚本参数 / 机械续跑绑定）：
-        // 显式参数 > Rev1 冻结配置 > 公开约定缺省 main。续跑沿用冻结分支时三处不再漂移。
+        // 保留分支名作集成目标；资格与 workspace 创建固定到同一提交。
         const frozenRunBase = activeSnapshot(logicalRec)?.revision === 1 ? logicalRec.snapshots[0].config?.baseBranch : (logicalRec.snapshots.find(s => s.revision === 1)?.config?.baseBranch ?? null)
-        const effectiveBase = String(args.baseBranch || frozenRunBase || 'main')
-        const qualification = await prepareConstructionQualification(logicalRec, args, v.sanitized, effectiveBase)
+        const effectiveBase = String(args.baseBranch || frozenRunBase || logicalRec.construction_preflight?.base_branch || 'main')
+        const repositoryPath = projectRoot()
+        const qualification = await prepareConstructionQualification(logicalRec, args, v.sanitized, effectiveBase, repositoryPath)
         if (qualification?.blocked) return JSON.stringify(qualification, null, 2)
         if (qualification?.result && !logicalRec.segments.length) {
           delete args.entry
@@ -3100,7 +3173,7 @@ return {
         // Codex R2 ③：派生运行按自身 logical_run_id 分配 workspace——沿用原 taskId 会让
         // #93 注册表把前任（仍注册）的 workspace 复用给派生运行，或在清理后把溯源记到
         // 旧身份下。markWorkspaceLifecycle/refreshWorkspaceContext 同步用该 ID。
-        const prepared = await prepareRunWorkspace({ taskId: wsIdentity, templateId: args.templateId || v.sanitized.id, baseBranch: effectiveBase, declaredWorkspace: v.sanitized.workspace, resourceKind: args.resource_kind })
+        const prepared = await prepareRunWorkspace({ taskId: wsIdentity, templateId: args.templateId || v.sanitized.id, baseBranch: effectiveBase, baseCommit: qualification?.baseCommit, repositoryPath, declaredWorkspace: v.sanitized.workspace, resourceKind: args.resource_kind })
         if (!prepared.ok) {
           // Codex R2 ⑥：分配失败不得留下 READY 悬挂记录（否则下次重试被误判为崩溃残留）
           logicalSetState(logicalRec, 'FAILED', logicalReason('WORKSPACE_ALLOCATE_FAILED', String(prepared.error || '')))
@@ -3108,7 +3181,15 @@ return {
           log('workspace allocate 失败（fail closed，拒绝启动）：' + prepared.error)
           return '错误：Run Workspace 分配失败，隔离保证无法建立，工作流拒绝启动：' + prepared.error + '（请检查仓库根可访问性、DSH Home/workspaces 目录权限与 workspace-isolation-host.mjs 是否存在）'
         }
-        const ws = prepared.workspace || null
+        let ws = prepared.workspace || null
+        if (takeoverHead) {
+          const recorded = await wsHostCall('recordSourceSync', { logical_run_id: wsIdentity, capability: capabilityFor(wsIdentity), current_head: takeoverHead })
+          if (!ws || !recorded?.ok || recorded.workspace?.workspace_id !== ws.workspace_id || recorded.workspace.current_head !== takeoverHead) {
+            return JSON.stringify({ blocked: true, code: 'GATE_TAKEOVER_UNCONFIRMED', detail: '无法确认本 Run 工作树提交，请核对工作树后重试。' })
+          }
+          ws = recorded.workspace
+          controlEvent(logicalRec, 'integration_gate_takeover', { entry: args.entry, head: takeoverHead })
+        }
         if (ws) log('workspace allocated: ' + ws.workspace_id + ' at ' + ws.workspace_path)
         else if (prepared.notFound) log('workspace 集成未部署（workspace-isolation-host.mjs 缺失）')
         const isolationProbe = ws ? await probeIsolationGuarantee() : null
@@ -3522,9 +3603,20 @@ return {
             if (gateOutcome && gateOutcome.blocked) {
               logicalSetState(logicalRec, 'BLOCKED', logicalReason(gateOutcome.code, gateOutcome.message))
               controlEvent(logicalRec, 'integration_gate', { decision: 'blocked', code: gateOutcome.code, message: gateOutcome.message, iterations: gateOutcome.trace ? gateOutcome.trace.iterations : 0, observed_head: gateOutcome.trace ? gateOutcome.trace.observed_head : null })
-              const gateNode = (value && typeof value.node === 'string' && value.node) || (v.sanitized.nodes.some((n) => n && n.id === 'uat') ? 'uat' : '')
+              const waitNode = (value && typeof value.node === 'string' && value.node) || (v.sanitized.nodes.some((n) => n && n.id === 'uat') ? 'uat' : '')
               const gateRunId = String((logicalRec.segments.at(-1) || {}).run_id || currentRunId)
-              const gateSeed = (await uiResume()).seedFromGate(gateNode, runs.get(gateRunId) || runs.get(currentRunId), value, resultsNow)
+              const recovery = await uiResume()
+              const savedSeed = recovery.seedFromGate(waitNode, runs.get(gateRunId) || runs.get(currentRunId), value, resultsNow)
+              const dirty = gateOutcome.code === 'GATE_SYNC_DIRTY'
+              const gateSeed = dirty ? recovery.takeoverSeed(v.sanitized, savedSeed, waitNode) : savedSeed
+              const gateNode = gateSeed?.entry || waitNode
+              if (dirty) {
+                gateOutcome.recovery = { entry: gateSeed?.entry || null, source_path: ws.source_path, work_branch: ws.work_branch }
+                gateOutcome.hint = gateSeed
+                  ? '请在宿主检查并提交本 Run 的工作树（保留原分支）：' + ws.source_path + '；提交后恢复同一运行（wf_run taskId=' + taskId + ' entry=' + gateSeed.entry + '），重新执行审核和测试后才可验收。'
+                  : '请保全当前工作树；缺少可核验的审核续跑现场，不可直接恢复验收。'
+                logicalSetState(logicalRec, 'BLOCKED', logicalReason(gateOutcome.code, gateOutcome.hint))
+              }
               onRun(gateRunId, (r) => { r.status = 'BLOCKED'; r.reason = gateOutcome.code; r.node = gateNode; r.decision_id = ''; r.decision_package = null; r.results = null; r.recovery_seed = gateSeed })
               if (gateRunId !== currentRunId) onRun(currentRunId, (r) => { r.decision_id = ''; r.decision_package = null; r.results = null })
             } else if (gateOutcome && gateOutcome.trace) {
@@ -3546,7 +3638,7 @@ return {
         const outStop = gateOutcome && gateOutcome.finalStop !== undefined ? gateOutcome.finalStop : result.stopReason
         // 闸门拦截：返回 BLOCKED 现场（不携带原 decision_package，杜绝 HD 续跑绕过闸门，fail-open 封堵）
         const outValue = gateOutcome && gateOutcome.blocked
-          ? { status: 'BLOCKED', code: gateOutcome.code, message: gateOutcome.message, recovery_hint: '从 uat 节点续跑同一逻辑运行（wf_run entry=uat）以重新通过集成闸门；人工决策续跑已被拒绝', integration_gate: gateOutcome.trace }
+          ? { status: 'BLOCKED', code: gateOutcome.code, message: gateOutcome.message, recovery_hint: gateOutcome.hint || '从 uat 节点续跑同一逻辑运行（wf_run entry=uat）以重新通过集成闸门；人工决策续跑已被拒绝', ...(gateOutcome.recovery ? { recovery: gateOutcome.recovery } : {}), integration_gate: gateOutcome.trace }
           : (gateOutcome && gateOutcome.finalValue !== undefined ? gateOutcome.finalValue : result.value)
         const outAgents = (result.agentsStarted || 0) + (gateOutcome && gateOutcome.trace ? gateOutcome.trace.reruns.reduce((n, r) => n + (r.agents_started || 0), 0) : 0)
         return JSON.stringify({ runId: outRunId, stopReason: outStop, value: outValue, agentsStarted: outAgents, integration_gate: gateOutcome ? gateOutcome.trace : undefined })

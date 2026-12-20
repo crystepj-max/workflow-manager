@@ -232,6 +232,83 @@ test('#119 ADD_BUDGET 保留原 Outcome 并从被拦边续跑', async () => {
   assert.equal(r2.result.control_event.decision_id, halt.result.decision_id)
 })
 
+test('#400 ADD_BUDGET 按文档形状 { from, to, on }（无 outcome）续跑：history 不得含 undefined', async () => {
+  const halt = await runHd({ 执行: workOk }, {
+    injectHalt: {
+      node: 'work',
+      reason: 'MAX_ROUNDS_REACHED',
+      blocked_edge: { from: 'work', to: 'finish', on: 'success' },
+    },
+  })
+  assert.equal(halt.result.status, 'WAITING_HUMAN')
+  const r2 = await runHd({ 收口: { done: true } }, {
+    entry: 'work',
+    decision_id: halt.result.decision_id,
+    user_choice: 'ADD_BUDGET',
+    results: halt.result.results,
+    // 模拟用户按工具说明重建的 blocked_edge：无 outcome 字段
+    blocked_edge: { from: 'work', to: 'finish', on: 'success' },
+  })
+  assert.equal(r2.result.status, 'DONE')
+  assert.equal(JSON.stringify(r2.result).includes('undefined'), false, '结果对象不得含 undefined（引擎 plain-JSON 检查会拒绝）')
+  const addBudgetEntry = r2.result.history.find((h) => h.via === 'ADD_BUDGET')
+  assert.ok(addBudgetEntry, 'history 须含 ADD_BUDGET 条目')
+  assert.equal(Object.hasOwn(addBudgetEntry, 'outcome'), false, '文档形状无 outcome 时不得写入 outcome 字段')
+  // 文档形状 { from, to, on } 未声明 countRound，countsBudget 派生为 false；
+  // countRound 仍是确定布尔值（非 undefined），引擎 plain-JSON 检查不会拒绝。
+  assert.equal(addBudgetEntry.countRound, false)
+})
+
+test('#400 ADD_BUDGET blocked_edge 缺 from：history 不得写 from:undefined（同类 plain-JSON 拒绝）', async () => {
+  const halt = await runHd({ 执行: workOk }, {
+    injectHalt: {
+      node: 'work',
+      reason: 'MAX_ROUNDS_REACHED',
+      blocked_edge: { from: 'work', to: 'finish', on: 'success' },
+    },
+  })
+  assert.equal(halt.result.status, 'WAITING_HUMAN')
+  const r2 = await runHd({ 收口: { done: true } }, {
+    entry: 'work',
+    decision_id: halt.result.decision_id,
+    user_choice: 'ADD_BUDGET',
+    results: halt.result.results,
+    // 文档形状 { from, to, on } 允许省略 from（宿主会从停机记录自动回填 from/to）——
+    // 显式缺 from 时脚本不得把 from:undefined 写入 history。
+    blocked_edge: { to: 'finish', on: 'success' },
+  })
+  assert.equal(r2.result.status, 'DONE')
+  assert.equal(JSON.stringify(r2.result).includes('undefined'), false, '结果对象不得含 undefined（引擎 plain-JSON 检查会拒绝）')
+  const addBudgetEntry = r2.result.history.find((h) => h.via === 'ADD_BUDGET')
+  assert.ok(addBudgetEntry, 'history 须含 ADD_BUDGET 条目')
+  assert.equal(Object.hasOwn(addBudgetEntry, 'from'), false, '缺 from 时不得写入 from 字段')
+  assert.equal(Object.hasOwn(addBudgetEntry, 'outcome'), false, '缺 outcome 时不得写入 outcome 字段')
+  assert.equal(addBudgetEntry.to, 'finish', 'to 保留被拦边目标')
+  assert.equal(typeof addBudgetEntry.stage, 'string', 'stage 必须是字符串（from 缺失时回退 current）')
+})
+
+test('#400 ADD_BUDGET 缺 blocked_edge：回到 WAITING_HUMAN 保持可恢复，不落 ERROR 终态', async () => {
+  const halt = await runHd({ 执行: workOk }, {
+    injectHalt: {
+      node: 'work',
+      reason: 'MAX_ROUNDS_REACHED',
+      blocked_edge: { from: 'work', to: 'finish', on: 'success' },
+    },
+  })
+  assert.equal(halt.result.status, 'WAITING_HUMAN')
+  const r2 = await runHd({ 收口: { done: true } }, {
+    entry: 'work',
+    decision_id: halt.result.decision_id,
+    user_choice: 'ADD_BUDGET',
+    results: halt.result.results,
+    // 缺 blocked_edge（等价于用户显式传 null 被宿主按“未提供”处理）
+  })
+  assert.equal(r2.result.status, 'WAITING_HUMAN', '缺 blocked_edge 不得返回 ERROR（会映射为 FAILED 终态）')
+  assert.equal(r2.result.decision_id, halt.result.decision_id, '复用同一 decision_id，保持可恢复')
+  assert.equal(r2.result.rejected_choice, 'ADD_BUDGET')
+  assert.equal(JSON.stringify(r2.result).includes('undefined'), false)
+})
+
 test('#119 运行时禁止把默认控制选项删光', async () => {
   const emptyCfg = JSON.parse(JSON.stringify(hd))
   emptyCfg.humanDecision = { maxRoundsReachedOptions: [] }

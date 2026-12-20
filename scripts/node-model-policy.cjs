@@ -180,9 +180,15 @@ function create({ readPolicy, findSubagent, probeWorker }) {
       if (!r?.ok || !r.result) return finish('isolation_unavailable', 'MODEL_BRIDGE_UNAVAILABLE', '隔离模型桥无法完成探针：' + sanitizeProbeMessage(r?.error || '无结果'))
       const result = r.result
       if (result.stopReason === 'completed' || result.stopReason === 'max-tokens') {
-        return result.output?.some((part) => part?.type === 'text' && part.text?.trim())
-          ? finish('available', 'OK', '')
-          : finish('provider_error', 'EMPTY_RESPONSE', '隔离模型探针未收到有效输出。')
+        if (result.output?.some((part) => part?.type === 'text' && part.text?.trim())) {
+          return finish('available', 'OK', '')
+        }
+        // max-tokens + 无文本 = 探针额度被推理模型的思考输出耗尽（探针自身
+        // 请求形态问题），不是 Provider 的结论：单独归类，不伪装成 EMPTY_RESPONSE。
+        if (result.stopReason === 'max-tokens') {
+          return finish('probe_internal_error', 'PROBE_TOKEN_BUDGET', '探针输出额度不足以容纳推理模型的思考输出，探针请求形态问题，非 Provider 结论。')
+        }
+        return finish('provider_error', 'EMPTY_RESPONSE', '隔离模型探针未收到有效输出。')
       }
       // worker 把失败形状平铺在结果顶层（{code,status}），failure 仅嵌套载体；
       // 双读保证 403/402 等上游状态参与分类（B：403 → permission_denied）。

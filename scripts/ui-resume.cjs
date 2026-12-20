@@ -80,6 +80,9 @@ function resolveRecovery(rec, parked) {
   } else if (/^EVALUATION_BASELINE_/.test(code)) {
     const producer = dsl.evaluationBaseline && dsl.evaluationBaseline.producerNode
     entry = hasNode(producer) ? producer : parkedNode
+  } else if (code === 'GATE_SYNC_DIRTY') {
+    entry = takeoverEntry(dsl)
+    if (!entry || !object(seed?.results)) return blocked('缺少接管续跑现场，不能跳过审核和测试。', entry)
   } else if (/^GATE_/.test(code)) {
     entry = parkedNode || (hasNode('uat') ? 'uat' : null)
   } else if (code === 'PREFLIGHT_BLOCKED' || code === 'PREFLIGHT_GATE_FAILED') {
@@ -294,6 +297,20 @@ function seedFromCheckpoint(ck) {
   }
 }
 
+function takeoverEntry(dsl) {
+  return (dsl?.nodes || []).find(n => n?.verifyBranch)?.id || null
+}
+
+function takeoverSeed(dsl, seed, waitNode) {
+  const entry = takeoverEntry(dsl)
+  if (!entry || !object(seed?.results)) return null
+  const results = cloneJson(seed.results)
+  for (const n of dsl.nodes) if (n?.verifyBranch) delete results[n.id]
+  for (const e of dsl.edges || []) if (e?.to === '$human-decision') delete results[e.from]
+  if (waitNode) delete results[waitNode]
+  return { ...seed, entry, results }
+}
+
 function seedFromGate(entry, src, value, resultsNow) {
   const num = k => (typeof (src && src[k]) === 'number' ? src[k] : (typeof (value && value[k]) === 'number' ? value[k] : null))
   return {
@@ -308,4 +325,4 @@ function seedFromGate(entry, src, value, resultsNow) {
   }
 }
 
-module.exports = { submit, execute, config, unstartedRuns, recoveryPlan, seedFromCheckpoint, seedFromGate }
+module.exports = { submit, execute, config, unstartedRuns, recoveryPlan, seedFromCheckpoint, seedFromGate, takeoverEntry, takeoverSeed }

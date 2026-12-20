@@ -7,7 +7,7 @@ import {
   enforceWrite, enforceRead, writeInZone, readInZone,
   publishProbe, runPrivilegeProbes, verifyCandidateUnchanged, canIssueIndependentProof,
 } from './node-isolation.mjs'
-import { getRunWorkspace } from './workspace-isolation.mjs'
+import { getRunWorkspace, captureRunCandidate } from './workspace-isolation.mjs'
 import { loadRegistryFromWorkRoot } from './workspace-isolation-host-helpers.mjs'
 import { createProviderRoutes } from './node-provider-routes.mjs'
 import { prepareNodeArtifacts, publishNodeArtifacts, failNodeArtifacts, constructionPreflightReport } from './node-artifacts.mjs'
@@ -68,6 +68,18 @@ try {
         isolation_guarantee: isolation_guarantee || ISOLATION_GUARANTEE.UNAVAILABLE,
         execution,
       })
+      // #400：审核/测试（verifyBranch）节点在隔离 DSH 内没有 vwf_workspace 工具，无法自行
+      // 调用 captureCandidate；宿主在节点启动前机械捕获候选并注入只读证明（candidate_sha256），
+      // 节点只需原样引用该值，权威比较仍由宿主在节点结束后实况捕获完成。捕获失败时不注入
+      // （fail closed：节点无候选证明会被 claimError 拒绝，不会静默放行）。
+      if (node && node.verifyBranch && !ctx.candidate_sha256) {
+        try {
+          const cand = captureRunCandidate(ws)
+          if (cand && cand.version && typeof cand.version.content_sha256 === 'string' && cand.version.content_sha256) {
+            ctx.candidate_sha256 = cand.version.content_sha256
+          }
+        } catch { /* 候选捕获失败：保持未注入，由 claimError 拒绝 */ }
+      }
       out({ ok: true, ...(artifact_binding ? prepareNodeArtifacts(ws, ctx, artifact_binding, node) : { context: ctx }) })
       break
     }

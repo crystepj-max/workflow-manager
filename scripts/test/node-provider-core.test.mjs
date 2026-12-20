@@ -4,7 +4,7 @@ import { createRequire } from 'node:module'
 import { createProviderRoutes } from '../node-provider-routes.mjs'
 
 const require = createRequire(import.meta.url)
-const { createRouteRegistry, issueRun, start, clearRun } = require('../node-provider-core.cjs')
+const { createRouteRegistry, issueRun, start, clearRun, injectCandidateProof } = require('../node-provider-core.cjs')
 const tokenA = 'a'.repeat(64)
 const tokenB = 'b'.repeat(64)
 
@@ -359,6 +359,21 @@ test('node-provider core maps post-acceptance worker failure to an error result'
     }),
   })
   assert.deepEqual(await run.result, { output: [], diagnostic: 'transport token=[redacted]', stopReason: 'error' })
+})
+
+test('#400 宿主机械注入候选证明：candidate_sha256 存在时追加提示，缺失时 fail closed 不注入', () => {
+  const prompt = [{ type: 'text', text: 'Review the candidate.' }]
+  const sha = 'a'.repeat(64)
+  const injected = injectCandidateProof(prompt, sha)
+  assert.equal(injected.length, 2)
+  assert.equal(injected[0], prompt[0], '原提示片段保留')
+  assert.ok(injected[1].text.includes('candidate_sha256 = ' + sha), '提示携带宿主机械捕获的候选摘要')
+  assert.ok(injected[1].text.includes('禁止自行编造'), '提示明确禁止模型自报/编造候选摘要')
+
+  // 捕获失败（未注入）：提示原样返回，不注入虚假证明（fail closed，由 claimError 拒绝）
+  assert.deepEqual(injectCandidateProof(prompt, undefined), prompt)
+  assert.deepEqual(injectCandidateProof(prompt, ''), prompt)
+  assert.deepEqual(injectCandidateProof(prompt, null), prompt)
 })
 
 test('A2 宿主绝对路径守卫（routes + issueRun）：POSIX 拒绝盘符路径，Windows 接受完整盘符路径并拒绝盘符相对路径', async () => {
