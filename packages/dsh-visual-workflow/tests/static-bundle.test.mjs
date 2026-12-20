@@ -575,3 +575,16 @@ test('T3 实证：真实 dist/host-entry.mjs 注入 14 内核后 RPC 零 .cjs �
   assert.equal(reads.some((p) => p.endsWith('.cjs')), false, '不得通过 fs.readText 读取任何 .cjs 内核：' + reads.join(', '))
   assert.ok(reads.some((p) => p.endsWith('builtin-roles.json')), '非 .cjs 资产仍须经 fs.readText 读取')
 })
+
+test('T3 动态瘦身：动态 client 的 --vwf-* 变量整词缩短且定义/引用一致，静态产物不受影响', () => {
+  const dynamicClient = readFileSync(join(here, '..', 'dist', 'dynamic', 'client.js'), 'utf8')
+  const staticClient = readFileSync(distClient, 'utf8')
+  assert.doesNotMatch(dynamicClient, /--vwf-/, '动态 client 的 --vwf-* 变量应整体同步缩短')
+  const defined = new Set([...dynamicClient.matchAll(/--([a-z]{2})\s*:/g)].map((m) => m[1]))
+  const referenced = new Set([...dynamicClient.matchAll(/var\(--([a-z]{2})\)/g)].map((m) => m[1]))
+  assert.ok(defined.size >= 20, '动态 CSS 变量定义应完成整词缩短：' + defined.size)
+  assert.ok(referenced.size >= 20, '动态 CSS 变量引用应完成整词缩短：' + referenced.size)
+  for (const name of referenced) assert.ok(defined.has(name), '动态 CSS 变量引用必须有同产物定义：--' + name)
+  assert.ok(staticClient.includes('--vwf-'), '静态 dist/client.js 必须保留 --vwf-* 原名')
+  assert.ok(staticClient.includes('.vwf-'), '静态 dist/client.js 必须保留 .vwf-* 原名')
+})

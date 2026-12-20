@@ -118,10 +118,78 @@ function mapClientStylesInsert(src, transform) {
   return src.slice(0, cssStart) + transform(src.slice(cssStart, end)) + src.slice(end)
 }
 
+function quotedDynamicTokenIsConcatenated(src, token) {
+  for (const q of ["'", '"', '`']) {
+    const needle = q + token + q
+    let from = 0
+    while (from < src.length) {
+      const at = src.indexOf(needle, from)
+      if (at < 0) break
+      let j = at + needle.length
+      while (src[j] === ' ' || src[j] === '\n' || src[j] === '\t') j += 1
+      if (src[j] === '+') return true
+      from = at + 1
+    }
+  }
+  return false
+}
+
+// 仅动态 client：整词同步缩短 --vwf-* 颜色变量（定义与引用同一映射）；
+// 源码字面量不动，静态 dist/client.js 仍保留原名。
+function shortenDynamicCssTokens(src) {
+  if (quotedDynamicTokenIsConcatenated(src, '--vwf-')) {
+    console.warn('dynamic client vwf tokens kept: concatenated')
+    return src
+  }
+  const tokens = new Set()
+  const mark = '--vwf-'
+  for (let from = 0; ;) {
+    const at = src.indexOf(mark, from)
+    if (at < 0) break
+    let j = at + mark.length
+    while (isIdentChar(src[j])) j += 1
+    if (j > at + mark.length) tokens.add(src.slice(at, j))
+    from = Math.max(j, at + mark.length)
+  }
+  const alphabet = 'abcdefghijklmnopqrstuvwxyz'
+  const pairs = []
+  let n = 0
+  for (const token of [...tokens].sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0))) {
+    if (quotedDynamicTokenIsConcatenated(src, token)) continue
+    while (n < alphabet.length * 26) {
+      const short = '--' + alphabet[Math.floor(n / 26)] + alphabet[n % 26]
+      n += 1
+      if (src.includes(short)) continue
+      pairs.push([token, short])
+      break
+    }
+  }
+  let out = src
+  for (const [token, short] of pairs) {
+    let next = ''
+    for (let i = 0; i < out.length;) {
+      const at = out.indexOf(token, i)
+      if (at < 0) { next += out.slice(i); break }
+      const prev = at > 0 ? out[at - 1] : ''
+      const after = out[at + token.length] || ''
+      if (isIdentChar(prev) || isIdentChar(after)) {
+        next += out.slice(i, at + 1)
+        i = at + 1
+        continue
+      }
+      next += out.slice(i, at) + short
+      i = at + token.length
+    }
+    out = next
+  }
+  if (pairs.length) console.log('dynamic client vwf tokens shortened:', pairs.length)
+  return out
+}
+
 function prepareClientDynamicSource(src) {
   // 协议键（reasoningEffort 等字段名、RPC/DSL/落盘契约、翻译键）保持原样；
-  // 仅压缩 CSS 并安全替换颜色/小数字面量（源码字面量不动）。
-  return mapClientStylesInsert(minifyCssInStylesInsert(src), shrinkClientCssLiterals)
+  // 仅压缩 CSS、安全替换颜色/小数字面量并同步缩短 --vwf-* 变量（源码字面量不动）。
+  return shortenDynamicCssTokens(mapClientStylesInsert(minifyCssInStylesInsert(src), shrinkClientCssLiterals))
 }
 
 // dist 侧类名同步缩短：样式选择器与 DOM/查询字符串一起改名（同一映射），保证
