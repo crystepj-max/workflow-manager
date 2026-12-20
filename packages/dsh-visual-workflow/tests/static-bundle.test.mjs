@@ -31,6 +31,21 @@ function invokeStaticRpc(route, method, payload = {}) {
   })
 }
 
+async function withNewFunctionCounter(fn) {
+  const OriginalFunction = globalThis.Function
+  let count = 0
+  globalThis.Function = new Proxy(OriginalFunction, {
+    construct(target, args, newTarget) { count += 1; return Reflect.construct(target, args, newTarget) },
+    apply(target, thisArg, args) { count += 1; return Reflect.apply(target, thisArg, args) },
+  })
+  try {
+    const result = await fn()
+    return { result, count }
+  } finally {
+    globalThis.Function = OriginalFunction
+  }
+}
+
 test('T3：静态 bundle dist 含 formal-artifacts.cjs（#69 正式安装路径）', () => {
   const formalDist = join(here, '..', 'dist', 'formal-artifacts.cjs')
   assert.ok(existsSync(formalDist), 'dist/formal-artifacts.cjs 必须存在（build 时从 scripts/ 复制）')
@@ -398,4 +413,165 @@ test('Issue #37：消费者先进入 Cordis，webServer/tools 后出现时才一
   await disposeToolsAgain()
   await disposeWebServer()
   await Promise.all(serviceDisposers.map((dispose) => dispose()))
+})
+
+test('T3 Option 1：dist/client.js 整段压缩体积达标、可注册并保留 CSS 契约与可读标识符', () => {
+  assert.ok(existsSync(distClient), 'dist/client.js 必须存在（源码变更后须重新 build）')
+  const distText = readFileSync(distClient, 'utf8')
+  const rawClient = readFileSync(join(here, '..', 'src', 'client.js'), 'utf8')
+  assert.ok(
+    Buffer.byteLength(distText) < Buffer.byteLength(rawClient) * 0.75,
+    `dist/client.js 体积必须小于源码 75%：${Buffer.byteLength(distText)} / ${Buffer.byteLength(rawClient)}`,
+  )
+  assert.ok(distText.startsWith('// 由 scripts/build-bundle.mjs 生成——勿手改；源：src/client.js\n'), '必须保留生成头部注释')
+  for (const name of ['layoutGraph', 'computeEdgeRoutes', 'canReachInAdj', 'Field', 'HelpDot', 'roleSummaryOf', 'ingestEditorJson', 'applyRoutingWrite']) {
+    assert.match(distText, new RegExp('\\b' + name + '\\b'), 'minifyIdentifiers=false 必须保留可读标识符：' + name)
+  }
+  assert.doesNotMatch(distText, /\b(?:waa|wab)\b/, '不得出现短随机压缩标识符痕迹')
+  assert.ok(distText.includes('url(#vwf-dots)'), 'SVG url(#vwf-dots) 必须保持原样')
+  assert.ok(distText.includes('url(#vwf-arrow'), 'SVG url(#vwf-arrow...) 必须保持原样')
+
+  const registrations = []
+  const insertedStyles = []
+  const context = vm.createContext({
+    window: {
+      __ModuleLoader__: {
+        load(registration) { registrations.push(registration) },
+      },
+    },
+    document: {
+      createElement(tag) {
+        assert.equal(tag, 'style')
+        return { dataset: {}, textContent: '' }
+      },
+      head: {
+        appendChild(el) { insertedStyles.push(el.textContent) },
+      },
+    },
+  })
+  vm.runInContext(distText, context, { filename: distClient })
+  assert.equal(registrations.length, 1, '压缩后的客户端 bundle 必须注册一次')
+  assert.equal(registrations[0].id, 'dsh-visual-workflow')
+  const plugin = registrations[0].factory((specifier) => {
+    assert.equal(specifier, 'react')
+    return {}
+  })
+  assert.equal(typeof plugin.apply, 'function')
+
+  let slotRegistered = 0
+  const slots = {
+    inject(name, fn) {
+      assert.equal(name, 'settings.section')
+      return fn()
+    },
+    register(meta, component) {
+      slotRegistered += 1
+      assert.equal(meta.id, 'workflow-visual')
+      assert.equal(typeof component, 'function')
+      return () => {}
+    },
+  }
+  const ctx = { get(name) { return name === 'slots' ? slots : undefined } }
+  assert.doesNotThrow(() => plugin.apply(ctx))
+  assert.equal(slotRegistered, 1, '压缩后 apply() 仍须注册设置页 section')
+  assert.equal(insertedStyles.length, 1, '压缩后 apply() 仍须向宿主插入样式')
+  const css = insertedStyles[0]
+  assert.ok(css.length > 5000, 'styles.insert CSS 必须非空且完整')
+  assert.ok(css.includes('--vwf-'), 'CSS 变量 --vwf-* 必须保留原名')
+  assert.ok(css.includes('.vwf-'), '组件类名 .vwf-* 必须保留原名')
+})
+
+test('T3 内核清单：__VWF_KERNELS__ 覆盖 14 个 .cjs 一一对应，原型安全且不含 JSON/MD 资产', () => {
+  const hostSrc = readFileSync(distEntry, 'utf8')
+  assert.ok(hostSrc.includes("import { createRequire } from 'node:module';"), '必须使用 createRequire 静态 require')
+  assert.ok(hostSrc.includes('const __vwfRequire = createRequire(import.meta.url);'))
+  assert.ok(hostSrc.includes('const __VWF_KERNELS__ = Object.freeze(Object.assign(Object.create(null), {'), '必须冻结并采用 null 原型')
+  assert.ok(hostSrc.includes("const isDynamicHost = typeof harness !== 'undefined'"), 'host-entry 不得被压缩，须保留原判定行')
+  const block = hostSrc.match(/const __VWF_KERNELS__ = Object\.freeze\(Object\.assign\(Object\.create\(null\), \{([\s\S]*?)\n\}\)\);/)
+  assert.ok(block, '必须能定位 __VWF_KERNELS__ 注入块')
+  assert.doesNotMatch(block[1], /\.(?:json|md)\b/i, '__VWF_KERNELS__ 严禁混入 .json/.md 资产')
+  const entries = [...block[1].matchAll(/"([^"]+)": __vwfRequire\('\.\/([^']+)'\),/g)]
+  const expected = [
+    'formal-artifacts.cjs', 'attempt-ledger.cjs', 'validate-core.cjs', 'schema-protocol-core.cjs',
+    'projection-core.cjs', 'evaluation-baseline.cjs', 'ui-resume.cjs', 'state-recovery-core.cjs',
+    'artifact-manifest.cjs', 'route.cjs', 'node-isolation-host-client.cjs', 'node-model-policy.cjs',
+    'dashboard-projection.cjs', 'role-library.cjs',
+  ]
+  assert.equal(entries.length, 14, '__VWF_KERNELS__ 必须恰好注入 14 个内核')
+  assert.deepEqual(entries.map((m) => m[1]).sort(), [...expected].sort(), '内核键名必须与 14 个 dist .cjs 一一对应')
+  for (const match of entries) {
+    assert.equal(match[1], match[2], '键名与 require 文件必须一致：' + match[1])
+    assert.ok(match[1].endsWith('.cjs'), '只允许注入 .cjs：' + match[1])
+    assert.ok(existsSync(join(here, '..', 'dist', match[1])), 'dist 必须实际存在内核：' + match[1])
+  }
+  assert.ok(!entries.some((m) => m[1] === 'node-provider-core.cjs'), 'scripts/node-provider-core.cjs 的 dist 键名必须是 route.cjs')
+})
+
+test('T3 死代码清理：build-bundle.mjs 删除 shortenClientVwfTokens 簇且保留 isIdentChar 与动态策略', () => {
+  const builderSrc = readFileSync(join(here, '..', 'scripts', 'build-bundle.mjs'), 'utf8')
+  for (const name of ['collectClientVwfTokens', 'quotedTokenIsConcatenated', 'assignClientVwfShortNames', 'replaceWholeToken', 'shortenClientVwfTokens']) {
+    assert.doesNotMatch(builderSrc, new RegExp('function\\s+' + name + '\\b'), '死函数必须删除：' + name)
+  }
+  assert.match(builderSrc, /function\s+isIdentChar\s*\(/, '活跃函数 isIdentChar 必须保留')
+  assert.match(builderSrc, /function\s+shortenClientVwfClasses\s*\(/, '动态 dist 类名缩短策略必须保留')
+  assert.match(builderSrc, /function\s+minifyDynamicClosure\s*\(/, '动态闭包压缩策略必须保留')
+})
+
+test('T3 实证：真实 dist/host-entry.mjs 注入 14 内核后 RPC 零 .cjs 读盘、零 new Function', async (t) => {
+  assert.ok(existsSync(distEntry), 'dist/host-entry.mjs 必须存在')
+  try {
+    await import('@deepseek-ai/dsh-tools')
+  } catch {
+    t.skip('未安装 @deepseek-ai/dsh-tools，跳过真实 ESM 加载')
+    return
+  }
+  const pluginRoot = join(here, '..')
+  const manifestKey = pluginRoot + '/dist/builtin-roles.json'
+  const fs = makeFs({ [manifestKey]: readFileSync(join(pluginRoot, 'dist', 'builtin-roles.json'), 'utf8') })
+  const reads = []
+  const baseReadText = fs.readText.bind(fs)
+  fs.readText = async (target) => {
+    reads.push(String(target && (target.displayPath || target.targetKey)))
+    return baseReadText(target)
+  }
+  const mod = await import(pathToFileURL(distEntry).href + '?kernels=' + Date.now() + Math.random())
+  const registered = []
+  const ctx = {
+    get(name) {
+      if (name === 'webServer') return { register(route) { registered.push(route) } }
+      if (name === 'fs') return fs
+      if (name === 'subprocess') return makeSubprocess({ fs })
+      if (name === 'sandboxPolicy') return sandboxPolicy
+      if (name === 'subagents') return { registerProvider() { return () => {} } }
+      if (name === 'agents') return { currentInitiator: () => null, requireInitiator: () => ({}) }
+      if (name === 'credentials') return { resolve() { return undefined } }
+      return undefined
+    },
+    on() {},
+    effect(fn) { fn(); return () => {} },
+  }
+  const { count } = await withNewFunctionCounter(async () => {
+    mod.apply(ctx)
+    assert.equal(registered.length, 1)
+    const route = registered[0]
+    const validate = await invokeStaticRpc(route, 'vwf.validate', {
+      dsl: {
+        id: 'kernel-injected',
+        name: '注入内核校验',
+        entry: 'n1',
+        control: { maxRounds: 3 },
+        nodes: [{ id: 'n1', profile: 'dev', label: '节点', goal: 'g', model: { provider: 'p', model: 'm' } }],
+        edges: [{ from: 'n1', to: '$end', on: 'success' }],
+      },
+    })
+    assert.equal(validate.ok, true, JSON.stringify(validate.errors))
+    const runs = await invokeStaticRpc(route, 'vwf.runs.list', {})
+    assert.ok(Array.isArray(runs.runs), 'vwf.runs.list 必须返回 runs 数组')
+    const roles = await invokeStaticRpc(route, 'vwf.roles', {})
+    assert.ok(Array.isArray(roles.roles), 'vwf.roles 必须返回 roles 数组')
+    assert.ok(roles.roles.length >= 12, '内置角色必须经注入内核与 fs 角色清单成功列出')
+  })
+  assert.equal(count, 0, '静态注入后不得再经 new Function 求值内核')
+  assert.equal(reads.some((p) => p.endsWith('.cjs')), false, '不得通过 fs.readText 读取任何 .cjs 内核：' + reads.join(', '))
+  assert.ok(reads.some((p) => p.endsWith('builtin-roles.json')), '非 .cjs 资产仍须经 fs.readText 读取')
 })

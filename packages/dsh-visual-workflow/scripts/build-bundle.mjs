@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync, statSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createRequire } from 'node:module'
 import { transformSync } from 'esbuild'
 
 // 动态闭包必须保持 `return { name, inject?, apply }` 形态。包一层 IIFE 让 esbuild
@@ -26,8 +27,8 @@ function minifyCssInStylesInsert(src) {
     return 'styles.insert(`' + min + '`)'
   })
 }
-// 仅动态 client：已压缩 CSS 再做安全替换，并把成对的 --vwf-* 整段换成短名。
-// 源码字面量不动。长名字先换，避免把 --vwf-border-strong、--vwf-text-2 截断。
+// 仅静态/动态 client：已压缩 CSS 再做安全替换，保留 --vwf-* 颜色变量原名。
+// 源码字面量不动。
 function isCssValuePrefix(ch) {
   return ch === ':' || ch === ' ' || ch === ',' || ch === '('
 }
@@ -107,102 +108,6 @@ function shrinkClientCssLiterals(css) {
   return shortenCssDecimals(shortenCssHex(named))
 }
 
-function collectClientVwfTokens(src) {
-  const found = new Set()
-  const mark = '--vwf-'
-  let from = 0
-  while (from < src.length) {
-    const at = src.indexOf(mark, from)
-    if (at < 0) break
-    let j = at + mark.length
-    while (j < src.length && isIdentChar(src[j])) j += 1
-    if (j > at + mark.length) found.add(src.slice(at, j))
-    from = Math.max(j, at + mark.length)
-  }
-  return [...found].sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0))
-}
-
-function quotedTokenIsConcatenated(src, token) {
-  const quotes = ["'", '"', '`']
-  for (const q of quotes) {
-    const needle = q + token + q
-    let from = 0
-    while (from < src.length) {
-      const at = src.indexOf(needle, from)
-      if (at < 0) break
-      let j = at + needle.length
-      while (src[j] === ' ' || src[j] === '\n' || src[j] === '\t') j += 1
-      if (src[j] === '+') return true
-      from = at + 1
-    }
-  }
-  return false
-}
-
-function assignClientVwfShortNames(src, tokens) {
-  const alphabet = 'abcdefghijklmnopqrstuvwxyz'
-  const pairs = []
-  let n = 0
-  while (pairs.length < tokens.length) {
-    if (n >= alphabet.length * alphabet.length) throw new Error('没有足够的短颜色变量名')
-    const short = '--' + alphabet[Math.floor(n / 26)] + alphabet[n % 26]
-    n += 1
-    if (src.includes(short)) continue
-    pairs.push([tokens[pairs.length], short])
-  }
-  return pairs
-}
-
-function replaceWholeToken(src, token, short) {
-  let out = ''
-  let count = 0
-  let i = 0
-  while (i < src.length) {
-    const at = src.indexOf(token, i)
-    if (at < 0) {
-      out += src.slice(i)
-      break
-    }
-    const prev = at > 0 ? src[at - 1] : ''
-    const next = src[at + token.length] || ''
-    if (isIdentChar(prev) || isIdentChar(next)) {
-      out += src.slice(i, at + 1)
-      i = at + 1
-      continue
-    }
-    out += src.slice(i, at) + short
-    count += 1
-    i = at + token.length
-  }
-  return { text: out, count }
-}
-
-function shortenClientVwfTokens(src) {
-  if (quotedTokenIsConcatenated(src, '--vwf-')) {
-    console.warn('client vwf tokens kept: concatenated')
-    return src
-  }
-  const skipped = []
-  const tokens = collectClientVwfTokens(src).filter((token) => {
-    if (quotedTokenIsConcatenated(src, token)) {
-      skipped.push(token)
-      return false
-    }
-    return true
-  })
-  if (skipped.length) console.warn('client vwf tokens skipped:', skipped.join(' '))
-  const pairs = assignClientVwfShortNames(src, tokens)
-  let out = src
-  let count = 0
-  pairs.forEach((pair) => {
-    const next = replaceWholeToken(out, pair[0], pair[1])
-    out = next.text
-    count += next.count
-  })
-  console.log('client vwf tokens:', pairs.length, 'replacements:', count)
-  return out
-}
-
 function mapClientStylesInsert(src, transform) {
   const startMark = 'styles.insert(`'
   const start = src.indexOf(startMark)
@@ -215,7 +120,7 @@ function mapClientStylesInsert(src, transform) {
 
 function prepareClientDynamicSource(src) {
   // 协议键（reasoningEffort 等字段名、RPC/DSL/落盘契约、翻译键）保持原样；
-  // 仅 CSS 变量做 dist 侧缩短（源码字面量不动，见 shortenClientVwfTokens 同域）。
+  // 仅压缩 CSS 并安全替换颜色/小数字面量（源码字面量不动）。
   return mapClientStylesInsert(minifyCssInStylesInsert(src), shrinkClientCssLiterals)
 }
 
@@ -226,7 +131,7 @@ function collectClientVwfClasses(minified) {
   const re = /vwf-[a-z0-9-]+/g
   let m
   while ((m = re.exec(minified))) found.add(m[0])
-  // CSS 变量 --vwf-* 不是类名，必须排除（其缩短走 shortenClientVwfTokens 域）
+  // CSS 变量 --vwf-* 不是类名，必须排除
   let list = [...found].filter((t) => !minified.includes('--' + t))
   // SVG 片段引用（url(#id) / id 键值与运行时拼接的 '-sel'/'-fail'/'-tech'）不是类名：
   // 改名会让 marker-end 解析不到同一 SVG 内的 marker（连线丢方向箭头），整体保留。
@@ -348,6 +253,25 @@ const outcomePresetsSrc = join(root, '..', '..', 'docs', 'design', 'outcome-pres
 const dashboardProjectionSrc = join(root, '..', '..', 'scripts', 'dashboard-projection.cjs')
 const localesSrc = join(root, 'locales')
 const rolesSrc = join(root, '..', '..', 'dsh', 'roles')
+
+// 静态 bundle 的 14 个 .cjs 内核：同一张表同时驱动 dist 复制与 host-entry
+// __VWF_KERNELS__ 的静态 require 注入，避免清单与产物漂移。JSON/MD 资产不走内核。
+const KERNEL_ARTIFACTS = [
+  [formalArtifactsSrc, 'formal-artifacts.cjs'],
+  [attemptLedgerSrc, 'attempt-ledger.cjs'],
+  [validateCoreSrc, 'validate-core.cjs'],
+  [schemaProtocolCoreSrc, 'schema-protocol-core.cjs'],
+  [projectionCoreSrc, 'projection-core.cjs'],
+  [evaluationBaselineSrc, 'evaluation-baseline.cjs'],
+  [uiResumeSrc, 'ui-resume.cjs'],
+  [stateRecoveryCoreSrc, 'state-recovery-core.cjs'],
+  [artifactManifestSrc, 'artifact-manifest.cjs'],
+  [nodeProviderCoreSrc, 'route.cjs'],
+  [nodeIsolationHostClientSrc, 'node-isolation-host-client.cjs'],
+  [nodeModelPolicySrc, 'node-model-policy.cjs'],
+  [dashboardProjectionSrc, 'dashboard-projection.cjs'],
+  [roleLibrarySrc, 'role-library.cjs'],
+]
 
 const hostBody = readFileSync(hostPath, 'utf8')
 const clientBody = readFileSync(clientPath, 'utf8')
@@ -497,14 +421,53 @@ if (!force && distUpToDate()) {
 
 mkdirSync(dist, { recursive: true })
 
+// 先完成全部复制（尤其 14 个 .cjs 内核），再写生成的入口与压缩产物；
+// .src-stamp.json 最后落盘，确保 stamp 只在全部产物就绪后才出现。
+for (const [srcPath, distName] of KERNEL_ARTIFACTS) {
+  copyFileSync(srcPath, join(dist, distName))
+}
+copyFileSync(nodeIsolationSrc, join(dist, 'node-isolation.mjs'))
+copyFileSync(nodeArtifactsSrc, join(dist, 'node-artifacts.mjs'))
+copyFileSync(exploreHandoffSrc, join(dist, 'explore-handoff.mjs'))
+copyFileSync(exploreHandoffTemplateSrc, join(dist, 'explore-handoff-template.json'))
+copyFileSync(nodeIsolationLauncherSrc, join(dist, 'node-isolation-launcher.mjs'))
+copyFileSync(cwfValidateSrc, join(dist, 'cwf-validate.mjs'))
+copyFileSync(nodeIsolationSchemaSrc, join(dist, 'node-isolation-schema.json'))
+// WFM-79：handoff schema 随插件分发；cwf-run-init 据此建立 run 私有冻结副本
+copyFileSync(handoffSchemaSrc, join(dist, 'handoff.schema.json'))
+copyFileSync(outcomePresetsSrc, join(dist, 'outcome-presets.json'))
+copyFileSync(structuredOutputSrc, join(dist, 'structured-output.mjs'))
+copyFileSync(nodeProviderWorkerSrc, join(dist, 'node-provider-worker.mjs'))
+copyFileSync(nodeProviderProxySrc, join(dist, 'node-provider-loopback-proxy.mjs'))
+copyFileSync(bridgeAdapterSrc, join(dist, 'node-provider-bridge-adapter.mjs'))
+copyFileSync(bridgeProtocolSrc, join(dist, 'node-provider-bridge-protocol.mjs'))
+// 内置角色清单：静态安装的可信加载源（host.js 只从 pluginRoot/dist 加载）
+copyFileSync(roleManifestSrc, join(dist, 'builtin-roles.json'))
+mkdirSync(join(dist, 'locales'), { recursive: true })
+for (const name of listNames(localesSrc, '.json')) {
+  copyFileSync(join(localesSrc, name), join(dist, 'locales', name))
+}
+mkdirSync(join(dist, 'roles'), { recursive: true })
+for (const name of listNames(rolesSrc, '.md')) {
+  copyFileSync(join(rolesSrc, name), join(dist, 'roles', name))
+}
+
+const kernelEntries = KERNEL_ARTIFACTS
+  .map(([, distName]) => `  ${JSON.stringify(distName)}: __vwfRequire('./${distName}'),`)
+  .join('\n')
 writeFileSync(
   join(dist, 'host-entry.mjs'),
   `// 由 scripts/build-bundle.mjs 生成——勿手改；源：src/host.js\n` +
   `import { defineTool as __vwfDefineTool } from '@deepseek-ai/dsh-tools';\n` +
   `import { fileURLToPath } from 'node:url';\n` +
   `import { dirname } from 'node:path';\n` +
+  `import { createRequire } from 'node:module';\n` +
   `const plugin = (() => {\n` +
   `const defineTool = __vwfDefineTool;\n` +
+  `const __vwfRequire = createRequire(import.meta.url);\n` +
+  `const __VWF_KERNELS__ = Object.freeze(Object.assign(Object.create(null), {\n` +
+  `${kernelEntries}\n` +
+  `}));\n` +
   `// 运行时从 bundle 自身位置推导仓库根（import.meta.url），不硬编码构建期路径：\n` +
   `// bundle 位于 <repo>/packages/dsh-visual-workflow/dist/host-entry.mjs，向上 4 层即仓库根。\n` +
   `// 动态模式（cordis_define）无此常量，宿主代码 typeof 检查自动回落到 repoRoot()。\n` +
@@ -520,9 +483,7 @@ writeFileSync(
   `export function apply(ctx) { return plugin.apply(ctx); }\n`
 )
 
-writeFileSync(
-  join(dist, 'client.js'),
-  `// 由 scripts/build-bundle.mjs 生成——勿手改；源：src/client.js\n` +
+const staticClientShell =
   `window.__ModuleLoader__.load({ id: 'dsh-visual-workflow', factory: (require) => {\n` +
   `  var module = { exports: {} };\n` +
   `  var exports = module.exports;\n` +
@@ -532,58 +493,21 @@ writeFileSync(
   `  } };\n` +
   `  const styles = { insert(css) { const el = document.createElement('style'); el.dataset.plugin = 'dsh-visual-workflow'; el.textContent = css; document.head.appendChild(el); } };\n` +
   `  module.exports = (function () {\n` +
-  clientBody + `\n  })();\n` +
+  mapClientStylesInsert(minifyCssInStylesInsert(clientBody), shrinkClientCssLiterals) + `\n  })();\n` +
   `  return module.exports;\n` +
   `} });\n`
+const minifiedClientShell = transformSync(staticClientShell, {
+  minifyWhitespace: true,
+  minifySyntax: true,
+  minifyIdentifiers: false,
+  legalComments: 'none',
+  target: 'es2020',
+  charset: 'utf8',
+}).code.trimEnd()
+writeFileSync(
+  join(dist, 'client.js'),
+  `// 由 scripts/build-bundle.mjs 生成——勿手改；源：src/client.js\n` + minifiedClientShell + '\n'
 )
-
-// 体积闸门必须在写 stamp 之前：否则超限构建留下的 stamp 会让下一次构建「源码未变，跳过」
-// 从而绕过闸门（审查 R5-①）。stamp 在体积校验通过后统一写入。
-copyFileSync(formalArtifactsSrc, join(dist, 'formal-artifacts.cjs'))
-// LOC-029 逐次 attempt 提交内核：段收尾固定顺序推进的宿主侧编排（不占 dynamic 载荷预算）
-copyFileSync(attemptLedgerSrc, join(dist, 'attempt-ledger.cjs'))
-// 校验内核与其引用的投影内核必须同时随 dist 分发：validate-core 声明
-// require('./projection-core.cjs')，宿主加载器求值前按源码预解析同目录引用。
-copyFileSync(validateCoreSrc, join(dist, 'validate-core.cjs'))
-copyFileSync(schemaProtocolCoreSrc, join(dist, 'schema-protocol-core.cjs'))
-copyFileSync(projectionCoreSrc, join(dist, 'projection-core.cjs'))
-// LOC-027 评价基线纯逻辑内核（冻结/核验子进程脚本文本与闸门判定），随 dist 分发
-copyFileSync(evaluationBaselineSrc, join(dist, 'evaluation-baseline.cjs'))
-// LOC-035 产物清单纯逻辑内核，随 dist 分发
-copyFileSync(uiResumeSrc, join(dist, 'ui-resume.cjs'))
-copyFileSync(stateRecoveryCoreSrc, join(dist, 'state-recovery-core.cjs'))
-copyFileSync(artifactManifestSrc, join(dist, 'artifact-manifest.cjs'))
-copyFileSync(nodeProviderCoreSrc, join(dist, 'route.cjs'))
-copyFileSync(nodeIsolationHostClientSrc, join(dist, 'node-isolation-host-client.cjs'))
-copyFileSync(nodeModelPolicySrc, join(dist, 'node-model-policy.cjs'))
-copyFileSync(nodeIsolationSrc, join(dist, 'node-isolation.mjs'))
-copyFileSync(nodeArtifactsSrc, join(dist, 'node-artifacts.mjs'))
-copyFileSync(exploreHandoffSrc, join(dist, 'explore-handoff.mjs'))
-copyFileSync(exploreHandoffTemplateSrc, join(dist, 'explore-handoff-template.json'))
-copyFileSync(nodeIsolationLauncherSrc, join(dist, 'node-isolation-launcher.mjs'))
-copyFileSync(cwfValidateSrc, join(dist, 'cwf-validate.mjs'))
-copyFileSync(nodeIsolationSchemaSrc, join(dist, 'node-isolation-schema.json'))
-// WFM-79：handoff schema 随插件分发；cwf-run-init 据此建立 run 私有冻结副本
-copyFileSync(handoffSchemaSrc, join(dist, 'handoff.schema.json'))
-copyFileSync(outcomePresetsSrc, join(dist, 'outcome-presets.json'))
-// #75 S-4：看板只读投影内核随 dist 分发（loadDist 加载，同目录无额外引用）
-copyFileSync(dashboardProjectionSrc, join(dist, 'dashboard-projection.cjs'))
-copyFileSync(structuredOutputSrc, join(dist, 'structured-output.mjs'))
-copyFileSync(nodeProviderWorkerSrc, join(dist, 'node-provider-worker.mjs'))
-copyFileSync(nodeProviderProxySrc, join(dist, 'node-provider-loopback-proxy.mjs'))
-copyFileSync(bridgeAdapterSrc, join(dist, 'node-provider-bridge-adapter.mjs'))
-copyFileSync(bridgeProtocolSrc, join(dist, 'node-provider-bridge-protocol.mjs'))
-// 角色库内核 + 内置角色清单：静态安装的可信加载源（host.js 只从 pluginRoot/dist 加载）
-copyFileSync(roleLibrarySrc, join(dist, 'role-library.cjs'))
-copyFileSync(roleManifestSrc, join(dist, 'builtin-roles.json'))
-mkdirSync(join(dist, 'locales'), { recursive: true })
-for (const name of listNames(localesSrc, '.json')) {
-  copyFileSync(join(localesSrc, name), join(dist, 'locales', name))
-}
-mkdirSync(join(dist, 'roles'), { recursive: true })
-for (const name of listNames(rolesSrc, '.md')) {
-  copyFileSync(join(rolesSrc, name), join(dist, 'roles', name))
-}
 
 mkdirSync(join(dist, 'dynamic'), { recursive: true })
 // 动态产物头部注入（backlog dev-plugin-sync-gap 方案 A）：cordis 动态沙箱不注入
@@ -645,6 +569,8 @@ if (hostBytes + clientBytes > PAYLOAD_LIMIT) {
   try { rmSync(join(dist, '.src-stamp.json'), { force: true }) } catch (e) { /* 无 stamp 可删 */ }
   process.exit(1)
 }
+// 体积闸门必须在写 stamp 之前：否则超限构建留下的 stamp 会让下一次构建「源码未变，跳过」
+// 从而绕过闸门（审查 R5-①）。stamp 在体积校验通过后统一写入。
 writeFileSync(join(dist, '.src-stamp.json'), JSON.stringify(stamp, null, 2) + '\n')
 
 console.log('built:', join(dist, 'host-entry.mjs'))
