@@ -1812,29 +1812,40 @@ return {
       const projOf = projKernel && typeof projKernel.dashboardProjectionOf === 'function'
         ? projKernel.dashboardProjectionOf
         : () => null
+      const rwOf = projKernel && typeof projKernel.reworkSummaryOf === 'function' ? projKernel.reworkSummaryOf : () => null
       const dashCache = new Map()
+      // WFM-595 R2：读取即缓存 Promise；仅调用索引缺 retry_kind 时精简查询 Store。
+
       const dashOf = (lrId) => {
-        if (!dashCache.has(lrId)) dashCache.set(lrId, projOf(logicalRuns.get(lrId) || null, (rid) => runs.get(String(rid))))
+        if (!dashCache.has(lrId)) {
+          dashCache.set(lrId, (async () => {
+            const lr = logicalRuns.get(lrId) || null
+            const getRun = (rid) => runs.get(String(rid))
+            const store = needStore(lr) ? await readStore(lrId, projKernel) : null
+            return [projOf(lr, getRun), rwOf(lr, getRun, store)]
+          })())
+        }
         return dashCache.get(lrId)
       }
-      const out = Array.from(runs.values()).map((rec) => {
+      const out = await Promise.all(Array.from(runs.values()).map(async (rec) => {
         const row = summary(rec)
         // #79：逻辑运行 join（第 N 段呈现数据源；旧记录无逻辑运行归属时不加字段）
         const lj = logicalJoinForRun(rec.id)
         if (lj) {
           Object.assign(row, lj)
-          // #75 S-4：只读看板投影（lifecycle 已在 join；此处补预算/快照/最近结果/最近事件）
-          row.dashboard = dashOf(lj.logical_run_id)
-          // T2d：行级逻辑摘要（看板列表不再逐行调 vwf.logicalRuns.get 预取）
+          // #75 S-4 + WFM-595：只读看板投影、行级逻辑摘要与权威返工/索引分类（Store 补齐为异步）
+          const [d, rw] = await dashOf(lj.logical_run_id)
+          row.dashboard = d
+          row.rework = rw
           const lrec = logicalRuns.get(lj.logical_run_id)
           if (lrec && projKernel && typeof projKernel.logicalSummaryOf === 'function') row.logical_summary = projKernel.logicalSummaryOf(lrec)
         }
         return row
-      })
+      }))
       // T2d：投影内核可选；摘要函数仅在成功加载时下传，缺失时未起段行仍列出（无 logical_summary）
       const summaryOf = projKernel && typeof projKernel.logicalSummaryOf === 'function' ? projKernel.logicalSummaryOf : null
       out.push(...(await uiResume()).unstartedRuns(logicalRuns.values(), summaryOf))
-      if (projKernel) out.push(...projKernel.unstartedIsolationRuns(logicalRuns.values()))
+      if (projKernel && typeof projKernel.unstartedIsolationRuns === 'function') out.push(...projKernel.unstartedIsolationRuns(logicalRuns.values()))
       out.sort((a, b) => ((b.startedAt || 0) - (a.startedAt || 0)) || byId(b.id, a.id))
       return { runs: out }
     }
@@ -1850,6 +1861,12 @@ return {
       const record = await logicalRunPayload(rec)
       const parked = runs.get((rec.segments[rec.segments.length - 1] || {}).run_id)
       record.recovery = (await uiResume()).recoveryPlan(rec, parked)
+      let pk = null
+      try { pk = await proj() } catch (e) { pk = null }
+      if (pk && typeof pk.reworkSummaryOf === 'function') {
+        const store = needStore(rec) ? await readStore(id, pk) : null
+        record.rework = pk.reworkSummaryOf(rec, (rid) => runs.get(String(rid)), store)
+      } else record.rework = null
       return { found: true, record }
     })
     // LOC-008：Formal Records 单一提交/查询通道（commit 同时供 wf_run 收尾与
@@ -2502,6 +2519,27 @@ return {
       dir: 'records_dir', dirField: 'recordsDir', noHome: '无法解析 DSH Home：records 目录不可用',
       graceMs: 30000, maxBytes: 1024 * 1024,
     })
+    // WFM-595 审查 R4-②：补齐只针对缺标记的调用记录（含无法分类的旧索引）；
+    // item / logical 汇总 / 机械步骤在生成器中本就没有 retry_kind，不触发查询。
+    const needStore = (lr) => !!(lr && (lr.node_attempts || []).some((a) => a && !a.evidence_source && !a.retry_kind && (a.kind === 'call' || !a.kind)))
+    // WFM-595 R5/R7：复用调用方已加载的投影实例，按页读全才采用；投影不可用或
+    // 归档读取异常一律按补齐失败降级为 null（保留原索引），不阻断列表与详情。
+    const readStore = async (id, k) => {
+      try {
+        if (!k || typeof k.collectAttemptEvidence !== 'function') return null
+        return await storeListSemaphore(() => k.collectAttemptEvidence((page) => recordsHostCall('list', page), id))
+      } catch (e) { return null }
+    }
+    // WFM-595 R2：Store 补齐查询限流（≤2 并发）。
+    const storeListSemaphore = (() => {
+      let active = 0
+      const queue = []
+      return (fn) => new Promise((resolve, reject) => {
+        const run = () => { active++; Promise.resolve(fn()).then(resolve, reject).finally(() => { active--; const next = queue.shift(); if (next) next() }) }
+        if (active < 2) run()
+        else queue.push(run)
+      })
+    })()
     // LOC-032：操作账本进程边界（与 recordsHostCall 同模式）。外部交付动作可能慢，
     // graceMs 放宽到 120s；业务受阻（NEEDS_RECONCILIATION 等）透传 code。
     const operationsHostCall = makeHostCall({

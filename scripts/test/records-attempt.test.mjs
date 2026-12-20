@@ -25,7 +25,7 @@ const recordsDir = () => mkdtempSync(join(tmpdir(), 'vwf-attempt-'))
 function cli(cmd, input) {
   let stdout
   try {
-    stdout = execFileSync(process.execPath, [RECORDS_HOST, cmd, JSON.stringify(input)], { encoding: 'utf8' })
+    stdout = execFileSync(process.execPath, [RECORDS_HOST, cmd, JSON.stringify(input)], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
   } catch (e) {
     if (e.status === 1 && e.stdout) return JSON.parse(String(e.stdout))
     throw e
@@ -223,4 +223,64 @@ test('异常与边界：缺字段/非法事件拒绝；attempt 视图可按 node
   const byAttempt = cli('list', { records_dir: dir, logical_run_id: 'run-edge', attempt_id: 'a1k2' })
   assert.equal(byAttempt.attempts.length, 1, '按 Attempt 过滤')
   assert.equal(byAttempt.attempts[0].node, 'review')
+})
+
+test('WFM-595 R3-①：attempts_only 返回最小摘要；4,096 条上限归档响应不超 1MiB 采集上限', () => {
+  const dir = recordsDir()
+  const N = 4096
+  for (let i = 1; i <= N; i++) {
+    cli('attempt', attemptInput(dir, 'run-wfm595-big', 'a1k' + i, callEnd(i, 'impl', i % 3 === 0 ? 'REJECTED' : 'PASS', { rk: 'normal' })))
+  }
+  const full = cli('list', { records_dir: dir, logical_run_id: 'run-wfm595-big' })
+  const slimRows = []
+  let off = 0
+  for (;;) {
+    const page = cli('list', { records_dir: dir, logical_run_id: 'run-wfm595-big', attempts_only: true, offset: off })
+    assert.equal(page.ok, true)
+    const pageBytes = Buffer.byteLength(JSON.stringify(page), 'utf8')
+    assert.ok(pageBytes < 1024 * 1024, `attempts_only 每页 ${pageBytes}B 必须低于宿主采集上限 1MiB（完整模式 ${Buffer.byteLength(JSON.stringify(full), 'utf8')}B 可超）`)
+    slimRows.push(...page.attempts)
+    if (page.next_offset == null) break
+    off = page.next_offset
+  }
+  assert.equal(slimRows.length, N, '分页合计覆盖全部逐次记录')
+  // 最小摘要字段：补齐 retry_kind 所需证据齐全，无正文/记录引用
+  const row = slimRows[0]
+  for (const k of ['attempt_id', 'node', 'kind', 'status', 'outcome', 'retry_kind', 'segment']) assert.ok(k in row, `摘要含 ${k}`)
+  assert.equal(row.retry_kind, 'normal')
+  assert.equal('record' in row, false, '摘要不带 record 引用')
+  assert.equal('usage' in row, false, '摘要不带 usage 正文')
+  // 完整模式仍返回 attemptEntryOf 全字段（record 引用保留），其它调用方不受影响
+  const fullRow = full.attempts[0]
+  assert.ok(fullRow.record && fullRow.record.record_id, '完整模式保留 record 引用')
+})
+
+test('WFM-595 R4-①：attempts_only 分页读取多段大归档，逐页低于 1MiB 且分页无重无漏', () => {
+  const dir = recordsDir()
+  const segs = [1, 2, 3]
+  const per = 200
+  for (const sg of segs) {
+    for (let i = 1; i <= per; i++) {
+      cli('attempt', attemptInput(dir, 'run-wfm595-page', 'a' + sg + 'k' + i, callEnd(i, 'impl', i % 2 ? 'PASS' : 'REJECTED', { rk: i === 5 ? 'technical_retry' : 'normal' }), { segment: sg }))
+    }
+  }
+  const seen = []
+  let off = 0
+  let pages = 0
+  for (;;) {
+    const r = cli('list', { records_dir: dir, logical_run_id: 'run-wfm595-page', attempts_only: true, offset: off, limit: 250 })
+    assert.equal(r.ok, true)
+    assert.ok(Buffer.byteLength(JSON.stringify(r), 'utf8') < 1024 * 1024, '每页响应必须低于宿主 1MiB 采集上限')
+    assert.ok(r.attempts.length <= 250, '单页不超过 limit')
+    seen.push(...r.attempts)
+    pages++
+    if (r.next_offset == null) break
+    assert.equal(r.next_offset, off + 250, 'next_offset 按页推进')
+    off = r.next_offset
+  }
+  assert.equal(pages, 3, '600 条按 250/页分 3 页')
+  assert.equal(seen.length, 600, '分页合计无遗漏')
+  assert.equal(new Set(seen.map((x) => x.attempt_id)).size, 600, '分页无重复')
+  assert.equal(seen.filter((x) => x.retry_kind === 'technical_retry').length, 3, '跨段技术重试证据完整')
+  assert.equal(seen[0].segment, 1, '跨段按段号有序')
 })

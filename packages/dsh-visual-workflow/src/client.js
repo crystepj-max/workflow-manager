@@ -3627,26 +3627,57 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       : state ? t('rdAttemptOption', { n, state }) : t('rdAttemptOptionNoState', { n })
     const attemptMeta = (v) => t('rdAttemptMeta', { segment: v.segment, revision: v.snapshot_revision, provider: v.provider, model: v.model })
       + (isSegmentScan(v) ? ' · ' + scanText() : (isOrderUnclear(v) ? ' · ' + t('rdOrderUnclear') : ''))
-    // 返工深度只对逐次证据计数；段末快照无法回答本段真实调用次数。
-    function reworkTextOf(record) {
-      const counts = new Map()
-      let max = 0
-      for (const a of (record && record.node_attempts) || []) {
-        if (isSegmentScan(a)) return scanText()
-        if (!a || !a.node) continue
-        const n = (counts.get(a.node) || 0) + 1
-        counts.set(a.node, n)
-        max = Math.max(max, n)
+    // WFM-595：优先消费宿主 dist 投影（rework.summary_parts / index_parts，不占动态载荷预算）；
+    // 旧宿主/无投影时按段末扫描 → 预算 → 蓝图 countRound 边回退兜底，不按节点总行数 max-1 猜测。
+    const fmtParts = (parts) => parts.map(([k, v]) => t(k, v)).join(' · ')
+    function formatReworkText(rw, record, dash, state, dsl) {
+      if (rw && Array.isArray(rw.summary_parts)) return fmtParts(rw.summary_parts)
+      const atts = (record && record.node_attempts) || []
+      if (atts.some(isSegmentScan)) return scanText()
+      const sup = (record && record.template_id === 'wf-explore') || (dsl && dsl.id === 'wf-explore')
+      const lbl = (n) => n > 0 ? t(sup ? 'dashSupplementCount' : 'dashReworkCount', { n }) : t('dashFirstRun')
+      const int = (v) => Number.isInteger(v) && v >= 0 ? v : null
+      const bu = int(state && state.budgetUsed) ?? int(dash && dash.budget_used)
+      if (bu !== null) return lbl(bu)
+      const unk = () => t('dashReworkUnknown')
+      if (!dsl) return 1 < atts.length ? unk() : lbl(0)
+      // WFM-595 R1-④：回放核实真实边；目标未执行（证据不足）时如实显示未知。
+      const crEdges = (dsl.edges || []).filter((e) => e && e.countRound === true && e.from && e.to && e.outcome !== undefined && e.outcome !== null)
+      if (!crEdges.length) {
+        if (!(dsl.edges || []).some((e) => e && e.on === 'failure')) return lbl(0)
+        const seen = new Set()
+        return atts.some((a) => a && a.node && a.kind !== 'item' && (seen.has(a.node) || !seen.add(a.node))) ? unk() : lbl(0)
       }
-      return max > 1 ? t('dashReworkCount', { n: max - 1 }) : t('dashFirstRun')
+      const targetsOf = (node, outcome) => new Set(crEdges.filter((e) => String(e.from) === String(node) && String(e.outcome) === String(outcome)).map((e) => String(e.to)))
+      const ord = atts.filter((a) => a && a.node && a.kind !== 'item').sort(compareAttemptValues)
+      const done = new Set()
+      let n = 0
+      for (let i = 0; i < ord.length; i++) {
+        const a = ord[i]
+        if (a.outcome == null) continue
+        const targets = targetsOf(a.node, a.outcome)
+        if (!targets.size) continue
+        // WFM-595 R2-①：与宿主投影同口径（有未消费行但目标未出现 → 未知）。
+        let matched
+        let pending
+        for (let j = i + 1; j < ord.length; j++) {
+          if (done.has(j)) continue
+          if (targets.has(String(ord[j].node))) { done.add(j); n++; matched = true; break }
+          pending = true
+        }
+        if (matched || !pending) continue
+        return unk()
+      }
+      return lbl(n)
     }
-    // T2d：看板列表行直接消费 runs.list 行上的 logical_summary.rework（无需整份逻辑运行记录）
-    function reworkTextOfSummary(summary) {
-      const r = summary && summary.rework
-      if (r && r.segment_scan) return scanText()
-      const max = r ? Number(r.max_attempts) || 0 : 0
-      return max > 1 ? t('dashReworkCount', { n: max - 1 }) : t('dashFirstRun')
+    // 旧版轻摘要只记录最大尝试数，不能据此推断业务回退次数。
+    function listReworkText(head, summary) {
+      if (head.rework?.summary_parts) return fmtParts(head.rework.summary_parts)
+      if (!summary) return t('dashRuntimeLabel')
+      return summary.rework?.segment_scan ? scanText() : t('dashReworkUnknown')
     }
+    const formatIndexSummary = (rw) => rw && rw.index_total > 0 && Array.isArray(rw.index_parts) && rw.index_parts.length
+      ? t('rdIndexSummary', { total: rw.index_total, parts: fmtParts(rw.index_parts) }) : ''
     function outcomeValuesOf(record) {
       const bo = (record && record.business_outcomes) || {}
       const set = new Set()
@@ -4036,7 +4067,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
           h('p', { className: 'vwf-run-row-note' }, m.summary && m.summary.title ? String(m.summary.title) : (m.head.name || m.head.workflowId || '—')),
           dashInfo ? h('small', { className: mutedSmClass }, dashInfo) : null,
           h('div', { className: rowClass, style: { justifyContent: 'space-between' } },
-            h('small', null, (m.head.name || m.head.workflowId || '—') + ' · ' + (m.summary ? reworkTextOfSummary(m.summary) : t('dashRuntimeLabel'))),
+            h('small', null, (m.head.name || m.head.workflowId || '—') + ' · ' + listReworkText(m.head, m.summary)),
             h('small', null, m.task.segmentCount > 1 ? t('dashSegment', { n: (m.head.segment || m.task.segmentCount), total: m.task.segmentCount }) + ' · ' : '')
           ),
           h('div', { className: rowClass, style: { justifyContent: 'space-between' } },
@@ -4057,6 +4088,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const head = task.head || {}
       const lrId = task.logicalRunId
       const [lr, setLr] = React.useState(props.lrInitial || null)
+      const [lrRework, setLrRework] = React.useState(null)
       const [lrError, setLrError] = React.useState(props.lrError || '')
       const [recs, setRecs] = React.useState(null)
       const [recErr, setRecErr] = React.useState('')
@@ -4079,7 +4111,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       const fetchLr = React.useCallback(() => {
         if (!lrId) return
         host.call('vwf.logicalRuns.get', { logical_run_id: lrId }).then((r) => {
-          if (r && r.found && r.record) { setLr(r.record); setLrError('') } else { setLr(null); setLrError(t('rdWsNoRecord')) }
+          if (r && r.found && r.record) { setLr(r.record); if (r.record.rework) setLrRework(r.record.rework); setLrError('') } else { setLr(null); setLrError(t('rdWsNoRecord')) }
         }).catch((e) => { setLr(null); setLrError(String((e && e.message) || e)) })
       }, [lrId, wsTick])
       // T2a：records.list 按宿主下发的 records_version 门控——仅首次加载、手动刷新（wsTick）、
@@ -4399,7 +4431,9 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       )
       // 返工深度与生命周期状态：页头操作与状态条共用同一口径
       const lstate = lr && lr.lifecycle ? String(lr.lifecycle.state) : ''
-      const reworkText = reworkTextOf(lr)
+      const rwSummary = lrRework || head.rework || null
+      const reworkText = formatReworkText(rwSummary, lr, head.dashboard, snapState, dsl)
+      const indexText = formatIndexSummary(rwSummary)
       const reload = () => { setWsTick((n) => n + 1) }
       // 详情域工作区层（原型 workspace-shell）：页头 + 状态条 + 三栏工作台（步骤 / 画布 / 详情），
       // 运行级记录留在工作台下方。能力出口不变：唯一选中节点、三页签、决策卡、恢复卡、attempt 切换。
@@ -4458,6 +4492,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
               h('div', { className: 'vwf-rd-kv vwf-row', style: { gap: 6 } }, mutedSpan(t('rdLifecycleLabel')), tierBadgeOf(lr && lr.lifecycle ? lr.lifecycle.state : '')),
               h('div', { className: kvClass }, mutedSpan(t('rdCompletionLabel') + '：' + (lr && lr.completion && lr.completion.type ? displayWord(lr.completion.type) : t('dashCompletionNone')))),
               h('div', { className: kvClass }, mutedSpan(t('rdReworkLabel') + '：' + (lr ? reworkText : '—'))),
+              indexText ? h('div', { className: kvClass, 'data-vwf-index-summary': '' }, mutedSpan(indexText)) : null,
               // 读取失败不藏进「详细」：定位本身已不可信，必须默认可见并给出重试
               lrError ? h('div', { key: 'wse' },
                 warnNote(t('rdWsReadFailed', { err: lrError })),
