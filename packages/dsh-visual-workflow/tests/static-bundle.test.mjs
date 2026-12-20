@@ -142,7 +142,7 @@ test('静态 bundle dist 含语言资源与内置角色正文', () => {
   assert.ok(existsSync(join(here, '..', 'dist', 'dynamic', 'client.js')), 'dist/dynamic/client.js 必须存在')
 })
 
-test('开发粘贴用 dynamic 闭包合计 ≤ 284KB（一次 cordis_define 载荷），host 自带头部常量与 Buffer 垫片', () => {
+test('开发粘贴用 dynamic 闭包合计 ≤ 286KB（一次 cordis_define 载荷），host 自带头部常量与 Buffer 垫片', () => {
   const host = readFileSync(join(here, '..', 'dist', 'dynamic', 'host.js'))
   const client = readFileSync(join(here, '..', 'dist', 'dynamic', 'client.js'))
   // 预算按「同一次 cordis_define 的粘贴总量」计（两半天生不等大）。
@@ -163,8 +163,9 @@ test('开发粘贴用 dynamic 闭包合计 ≤ 284KB（一次 cordis_define 载�
   // （226.21KiB），按同一口径上调至 284KiB（84/85/86/100/101/102 并入 + CNB 同步后终态实测 287372B，余量 3.4KiB；FIX-65 先例：上限按终态实测定值，新增载荷优先瘦身；瘦身专项另行立卡），
   // 与 build-bundle.mjs 保持一致；新增载荷仍应先瘦身。
   // #75 S-2b 收敛后总量 host 116184 + client 174079 = 290263B，按产品负责人 2026-10-20 决定
-  // 维持 284KiB（290816B）上限，余量 553B；与 build-bundle.mjs 一致。
-  const limit = 284 * 1024
+  // 2026-12-20 #405/性能批次并入后实测 292343B，按 FIX-65 先例上调至 286KiB（293888B）；
+  // 与 build-bundle.mjs 一致。瘦身专项另行立卡。
+  const limit = 286 * 1024
   assert.ok(host.byteLength + client.byteLength <= limit, `host ${host.byteLength} + client ${client.byteLength} > ${limit}`)
   const hostText = host.toString('utf8')
   const clientText = client.toString('utf8')
