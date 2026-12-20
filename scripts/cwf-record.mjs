@@ -10,12 +10,13 @@
 
 import { execFileSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { join, resolve } from 'node:path'
 import { validateRecord, deepEqual } from './cwf-validate.mjs'
 import { parseBudget } from './cwf-run-init.mjs'
 import { generateEvidenceSummary } from './workspace-evidence-summary.mjs'
 import { mainCheckout, worktreePathFor } from './workspace-paths.mjs'
+import { resolveSchemaForRun } from './handoff-schema-source.mjs'
+import { verifyEvidenceChain } from './cwf-evidence-verify.mjs'
 
 const RECORD_TYPES = [
   'requirements_baseline',
@@ -32,17 +33,21 @@ function repoRoot(runDir) {
   return resolve(runDir, '..', '..')
 }
 
-function schemaPath(runDir) {
-  // 三级兜底：run 目录提供副本 → 仓库 docs 版 → 随 skill 分发的资产副本（归档态/外仓库）
-  const provisioned = join(runDir, '..', 'schema', 'handoff.schema.json')
-  if (existsSync(provisioned)) return provisioned
-  const repoPath = join(repoRoot(runDir), 'docs/design/construction-workflow/handoff.schema.json')
-  if (existsSync(repoPath)) return repoPath
-  return join(dirname(fileURLToPath(import.meta.url)), 'handoff.schema.json')
-}
-
-function loadSchema(runDir) {
-  return JSON.parse(readFileSync(schemaPath(runDir), 'utf-8'))
+/**
+ * 解析本 Run 应使用的 handoff schema（WFM-79）。
+ *
+ * 顺序：run 私有副本（冻结）→ 插件资产（本仓内须与 docs 哈希一致）→ 仓库 docs 真源
+ * → fail closed。旧实现的「优先共享 `.agent-runs/schema/`」已移除：那是跨 Run 覆盖的
+ * 影子副本，会让校验依据取决于「谁最后初始化」。
+ */
+function loadSchemaResolution(runDir) {
+  const resolution = resolveSchemaForRun(runDir, { repoRoot: repoRoot(runDir) })
+  for (const warning of resolution.warnings) console.error(`[warn] ${warning}`)
+  if (!resolution.buffer) {
+    console.error(resolution.failReason || 'handoff schema 真源不可用，已拒绝继续（fail closed）')
+    process.exit(1)
+  }
+  return { schema: JSON.parse(resolution.buffer.toString('utf-8')), resolution }
 }
 
 function loadRun(runDir) {
@@ -51,6 +56,17 @@ function loadRun(runDir) {
 
 function saveRun(runDir, run) {
   writeFileSync(join(runDir, 'run.json'), JSON.stringify(run, null, 2) + '\n')
+}
+
+// 整链校验的调用封装（WFM-73）。引擎抛错 = 无法评估，按失败关闭处理：
+// 不得把「校验跑不起来」当成「校验通过」（规格 V3 E-6）。
+function runEvidenceChain(runDir, run, { acceptancePackage, timepoint }) {
+  try {
+    return verifyEvidenceChain(runDir, { acceptancePackage, runState: run, timepoint })
+  } catch (e) {
+    console.error(`证据链校验无法执行（${e.message}）——按失败关闭处理，拒绝写入`)
+    process.exit(1)
+  }
 }
 
 function cmdWrite(runDir, recordType, payloadPath, flags) {
@@ -64,7 +80,20 @@ function cmdWrite(runDir, recordType, payloadPath, flags) {
     process.exit(2)
   }
   const run = loadRun(runDir)
-  const schema = loadSchema(runDir)
+  // 整链校验用的 run 视图必须保留**落盘值**：本次 write 会用工作区真实 HEAD 刷新内存中的
+  // run.current_head，而独立 CLI 看到的是盘上值。若把刷新后的值交给引擎，「run.json current_head
+  // 落后于实况——先 reverify」这一条就会被掩盖，自动门禁反而比人工 CLI 更宽松（违反 WFM-73 R-7，
+  // PR #401 审查 A-1）。故校验用落盘快照，写入用刷新值。
+  const runForChainCheck = JSON.parse(JSON.stringify(run))
+  const { schema, resolution } = loadSchemaResolution(runDir)
+  // 历史 Run（建副本机制之前建立）没有私有副本，按回落来源校验并如实标注。
+  // 不在这里补造副本：当时代的规则已不可追溯，事后写一份等于伪造溯源（规格 R-5）。
+  if (!resolution.frozen) {
+    console.error(
+      `[提示] 非冻结校验：本 Run 无私有 schema 副本，按「${resolution.sourceLabel}」校验。`
+      + ' 该结论不能作为「按当时代规则通过」的合规依据。',
+    )
+  }
   if (flags.stage) run.stage = flags.stage
   if (flags.attempt !== undefined) {
     // attempt 只许前进：过期覆盖会毁掉旧 attempt 的 proof（§8.5 保留纪律）
@@ -167,6 +196,10 @@ function cmdWrite(runDir, recordType, payloadPath, flags) {
     }
   }
 
+  // 写入前整链校验（WFM-73 / 契约 §8.3）：签收与收口这两个「必须校验」的时刻不再依赖人工跑 CLI。
+  // 触发面严格限定为 acceptance_package(decided) 与 closeout_summary；awaiting_decision 不触发
+  // （呈递时刻 proof 未必齐，跑了只会产生必然失败的噪声，裁定见规格 V3 §6）。
+  let evidenceChain = null
   // closeout 收口双重校验（契约 §8.3）：所引验收包必须已 decided、非 reject、
   // 且 decision 与 acceptance_outcome 一致——不得归档无效或错配的完结
   if (recordType === 'closeout_summary') {
@@ -190,17 +223,55 @@ function cmdWrite(runDir, recordType, payloadPath, flags) {
       for (const p2 of problems) console.error(`  ${p2}`)
       process.exit(1)
     }
+    // 收口引用的是盘上已签记录：按签收时点快照口径判，并把被引用包作为评估对象（E-4）
+    evidenceChain = { acceptancePackage: ap, timepoint: 'snapshot' }
+  } else if (recordType === 'acceptance_package' && record.payload?.status === 'decided') {
+    // 签收动作：评估对象是本轮待写 payload（尚未落盘），且必须按实况判——
+    // 注入 decided 会被引擎的自动分流当成「已签收」而转快照口径，那样签收会比实况校验更宽松
+    // （规格 V3 §17）。故这里显式指定 timepoint=live。
+    evidenceChain = { acceptancePackage: record, timepoint: 'live' }
+  }
+
+  if (evidenceChain) {
+    const result = runEvidenceChain(runDir, runForChainCheck, evidenceChain)
+    const failed = result.checks.filter((c) => !c.ok)
+    if (!result.ok) {
+      console.error(`${recordType} 写入前整链校验未通过，拒绝写入（契约 §8.3）：`)
+      for (const c of failed) console.error(`  [${c.id}] ${c.name}：${c.detail}`)
+      // 与独立 CLI 同构的机器可解析输出（V-7）
+      console.log(JSON.stringify(result, null, 2))
+      process.exit(1)
+    }
+    console.log(`整链校验通过（${result.checks.length} 项）`)
   }
 
   // attempt 戳文件名 + index 索引：回退重跑的旧记录不得被覆盖（契约 §8.5）
   const fileName = `${recordType}.a${run.attempt}.json`
   const out = join(runDir, fileName)
-  writeFileSync(out, JSON.stringify(record, null, 2) + '\n')
+  // 索引必须在**任何写入之前**读取并验证：索引损坏时若先写记录再解析，会留下一条已终结态、
+  // 索引却未更新的记录，重试又被终结态保护拦住，人只能手工清理（违反 E-6/E-7，PR #401 审查 A-2）。
   const indexPath = join(runDir, 'index.json')
-  const index = existsSync(indexPath)
-    ? JSON.parse(readFileSync(indexPath, 'utf-8'))
-    : {}
+  let index = {}
+  if (existsSync(indexPath)) {
+    let parsed
+    try {
+      parsed = JSON.parse(readFileSync(indexPath, 'utf-8'))
+    } catch (e) {
+      console.error(`index.json 无法解析（${e.message}）——拒绝写入，记录与运行态均保持不变`)
+      process.exit(1)
+    }
+    // 结构必须是「非 null 的普通对象」：数组/标量能通过 JSON.parse，但 `index[recordType] = x`
+    // 在数组上只是挂了一个非索引属性，JSON.stringify 会把它丢掉——记录照样落盘，索引却丢了这个
+    // 入口，同一 attempt 重试又被终结态保护拦住（PR #401 审查第 3 轮阻断项）。
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      const kind = parsed === null ? 'null' : Array.isArray(parsed) ? '数组' : typeof parsed
+      console.error(`index.json 结构非法（实际为 ${kind}，须为非 null 的 JSON 对象）——拒绝写入，记录与运行态均保持不变`)
+      process.exit(1)
+    }
+    index = parsed
+  }
   index[recordType] = fileName
+  writeFileSync(out, JSON.stringify(record, null, 2) + '\n')
   writeFileSync(indexPath, JSON.stringify(index, null, 2) + '\n')
   saveRun(runDir, run)
   console.log(`${out} valid（stage=${run.stage} attempt=${run.attempt}）`)
@@ -285,7 +356,15 @@ function isFinalized(existing) {
 }
 
 function cmdCheck(runDir, files) {
-  const schema = loadSchema(runDir)
+  const { schema, resolution } = loadSchemaResolution(runDir)
+  // 历史 Run 无私有副本时按回落来源校验，必须如实标注为非冻结校验（规格 R-5）：
+  // 当时代的规则已不可追溯，该结论不得作为合规放行依据。
+  if (!resolution.frozen) {
+    console.error(
+      `[提示] 非冻结校验：本 Run 无私有 schema 副本，按「${resolution.sourceLabel}」校验（${resolution.path}）。`
+      + ' 该结论不能作为「按当时代规则通过」的合规依据。',
+    )
+  }
   let allOk = true
   for (const f of files) {
     const errors = validateRecord(schema, JSON.parse(readFileSync(f, 'utf-8')))
@@ -408,12 +487,10 @@ function cmdArchive(runDir) {
   }
   const dest = join(mainRoot, '.agent-runs', run.run_id)
   mkdirSync(dest, { recursive: true })
+  // `cpSync(runDir, dest)` 已连同 run 目录内的私有 schema 副本一起归档，
+  // 归档后仍可按冻结副本复核（WFM-79）。旧实现另外把共享 `.agent-runs/schema/`
+  // 复制回主检出，那会把跨 Run 覆盖的影子副本继续沿用，故不再连带归档。
   cpSync(runDir, dest, { recursive: true })
-  // 连带归档提供到 run 侧的 schema（worktree 移除后归档记录仍可被校验）
-  const schemaSrcDir = join(wt, '.agent-runs', 'schema')
-  if (existsSync(schemaSrcDir)) {
-    cpSync(schemaSrcDir, join(mainRoot, '.agent-runs', 'schema'), { recursive: true })
-  }
   console.log(`已归档 ${runDir} -> ${dest}（worktree 可安全移除，证据随主检出保留）`)
 }
 

@@ -36,6 +36,19 @@ test('TASK_ID：FIX-72 起认新编号前缀（CNB 远端发号对齐）', () =>
   assert.equal(isTaskId('Fix-65'), false, '大小写敏感');
 });
 
+test('TASK_ID/RUN_ID：WFM 为 Multica Task 标识前缀，属在用轨道', () => {
+  // 仓库 AGENTS.md 明确以 `WFM-120` 作为交付 Task 的可路由 key 示例。
+  assert.equal(isTaskId('WFM-120'), true);
+  assert.equal(isTaskId('WFM-1330'), true);
+  assert.equal(isTaskId('WFM-TASK'), false, 'identifier 中的占位名不是 TASK_ID');
+  assert.equal(isTaskId('wfm-1330'), false, '大小写敏感：小写属 RUN_ID 体系');
+  assert.equal(isRunId('wfm-1330-r1'), true);
+  assert.equal(isRunId('wfm-1330-r2'), true);
+  assert.equal(isRunId('wfm-1330'), false, '缺 -r<n>');
+  assert.equal(isResolvableRunDir('wfm-1330-r1'), true);
+  assert.equal(isResolvableRunDir('WFM-1330'), true);
+});
+
 test('RUN_ID：<task_id 小写>-r<n>，允许切片后缀', () => {
   assert.equal(isRunId('loc-018-r1'), true);
   assert.equal(isRunId('cwf-185-r1'), true);
@@ -157,4 +170,20 @@ test('scopeOfPath：例外区（外部运行时 / 编辑器 / 临时目录）识
   assert.equal(scopeOfPath('/private/tmp/wmlist', opts), 'external');
   assert.equal(scopeOfPath('/w/proj/.scratch/worktrees/dev-a-r1', opts), 'governed');
   assert.equal(scopeOfPath('/w/proj-worktrees/dev-a-r1', opts), 'governed');
+});
+
+test('A3 scopeOfPath：POSIX 字面反斜线文件名不得触发例外区路径段匹配，Windows 正常归一分隔符', () => {
+  const opts = {
+    homedir: '/Users/x',
+    exemptAbsPrefixes: ['/private/tmp/', '/tmp/'],
+    exemptPathSegments: ['.dsh/workspaces', '.cursor/worktrees', '.codex/worktrees'],
+  };
+  // POSIX 语义：目录名里含字面反斜线不得被拆成例外区段
+  assert.equal(scopeOfPath('/w/proj/.cursor\\worktrees/dev-a-r1', { ...opts, platform: 'linux' }), 'governed');
+  assert.equal(scopeOfPath('/w/proj/x\\.codex\\worktrees\\repo', { ...opts, platform: 'darwin' }), 'governed');
+  assert.equal(scopeOfPath('/Users/x/.cursor/worktrees/proj/hplt', { ...opts, platform: 'linux' }), 'external');
+  // Windows 语义：反斜线分隔符正常归一并命中例外区
+  assert.equal(scopeOfPath('C:\\Users\\x\\.cursor\\worktrees\\proj\\hplt', { ...opts, homedir: 'C:\\Users\\x', platform: 'win32' }), 'external');
+  assert.equal(scopeOfPath('C:\\Users\\x\\.codex\\worktrees\\abc\\repo', { ...opts, homedir: 'C:\\Users\\x', platform: 'win32' }), 'external');
+  assert.equal(scopeOfPath('D:\\workspace\\proj-worktrees\\dev-a-r1', { ...opts, homedir: 'C:\\Users\\x', platform: 'win32' }), 'governed');
 });

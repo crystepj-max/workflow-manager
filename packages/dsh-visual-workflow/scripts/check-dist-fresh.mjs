@@ -15,6 +15,9 @@ const uiResumePath = join(root, '..', '..', 'scripts', 'ui-resume.cjs')
 const stateRecoveryCorePath = join(root, '..', '..', 'scripts', 'state-recovery-core.cjs')
 const nodeArtifactsPath = join(root, '..', '..', 'scripts', 'node-artifacts.mjs')
 const roleManifestPath = join(root, '..', '..', 'dsh', 'roles', 'builtin-roles.json')
+// WFM-79：handoff schema 随插件分发，是建设证据的判定规范真源；
+// 未重建 dist 时若沿用旧副本，`cwf-record` 会按过期规则校验（影子副本的另一种形态）。
+const handoffSchemaPath = join(root, '..', '..', 'docs', 'design', 'construction-workflow', 'handoff.schema.json')
 const stampPath = join(root, 'dist', '.src-stamp.json')
 const distHost = join(root, 'dist', 'host-entry.mjs')
 const distClient = join(root, 'dist', 'client.js')
@@ -79,6 +82,13 @@ if (stamp.projectionCore !== projectionCore || stamp.stateRecoveryCore !== state
 }
 
 if (stamp.uiResume !== sha256(uiResumePath) || !existsSync(join(root, 'dist', 'ui-resume.cjs')) || sha256(join(root, 'dist', 'ui-resume.cjs')) !== sha256(uiResumePath)) fail('界面续跑内核缺失或未重建')
+
+// WFM-79：handoff schema 必须与仓库真源字节一致——否则 dist 里的那份又成了滞后影子。
+const distHandoffSchema = join(root, 'dist', 'handoff.schema.json')
+if (!existsSync(distHandoffSchema)) fail('dist/handoff.schema.json 缺失（handoff 规范资产未随包分发）')
+if (stamp.handoffSchema !== sha256(handoffSchemaPath) || sha256(distHandoffSchema) !== sha256(handoffSchemaPath)) {
+  fail('dist/handoff.schema.json 与仓库真源不一致（handoff 规范资产未重建）')
+}
 
 const body = readFileSync(distHost, 'utf8')
 if (!body.includes("typeof harness !== 'undefined'") || !body.includes('webServer')) {

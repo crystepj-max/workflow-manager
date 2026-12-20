@@ -924,7 +924,16 @@ test('PR#393 R5 A6：首次安装以单次原子拒绝覆盖发布，中断任�
     const driver = path.join(tmp, 'drive.sh')
     const fnSrc = src.slice(src.indexOf('atomic_publish_exclusive() {'), src.indexOf('\n}', src.indexOf('atomic_publish_exclusive() {')) + 2)
     fs.writeFileSync(driver, 'set -uo pipefail\n' + fnSrc + '\natomic_publish_exclusive "$1" "$2"\necho "rc=$?"\n', 'utf8')
-    const runDriver = (stage, dest, env) => spawnSync('bash', [driver, stage, dest], { encoding: 'utf8', ...(env ? { env } : {}) })
+    const bashBin = (() => {
+      if (spawnSync('bash', ['--version'], { stdio: 'ignore' }).status === 0) return 'bash'
+      if (process.platform === 'win32') {
+        for (const p of ['C:\\Program Files\\Git\\bin\\bash.exe', 'C:\\Program Files\\Git\\usr\\bin\\bash.exe']) {
+          if (fs.existsSync(p)) return p
+        }
+      }
+      return 'bash'
+    })()
+    const runDriver = (stage, dest, env) => spawnSync(bashBin, [driver, stage, dest], { encoding: 'utf8', ...(env ? { env } : {}) })
 
     if (supportsExclusiveRename) {
       // 行为 1：目标不存在 → 单次发布成功，正式入口一次成型（无空目录中间态可观察）
@@ -962,9 +971,11 @@ test('PR#393 R5 A6：首次安装以单次原子拒绝覆盖发布，中断任�
     // 行为 3：能力不可用（无 python3）→ rc=1，且在创建正式入口前失败（目标始终不存在）
     const noPyBin = path.join(tmp, 'nopy')
     fs.mkdirSync(noPyBin, { recursive: true })
-    for (const tool of ['bash']) {
-      const resolved = spawnSync('which', [tool], { encoding: 'utf8' }).stdout.trim()
-      if (resolved && fs.existsSync(resolved)) fs.symlinkSync(resolved, path.join(noPyBin, tool))
+    if (process.platform !== 'win32') {
+      for (const tool of ['bash']) {
+        const resolved = spawnSync('which', [tool], { encoding: 'utf8' }).stdout.trim()
+        if (resolved && fs.existsSync(resolved)) fs.symlinkSync(resolved, path.join(noPyBin, tool))
+      }
     }
     const s3 = path.join(tmp, 'nopy-case/.stage')
     fs.mkdirSync(s3, { recursive: true })

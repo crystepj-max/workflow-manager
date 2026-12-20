@@ -133,7 +133,7 @@ dsh --profile web --dump-config | grep visual-workflow   # 可见 patch 层
 | `vwf.state` | 运行状态（runId → status/phase/agents/logs） |
 | `vwf.models` | 对接 DSH 宿主 `llm` 服务的 provider/model 列表（编辑器的 Agent/模型下拉数据源） |
 | `vwf.outcomePresets.list` | 内置业务结果预设（Outcome Presets）清单 |
-| `vwf.roles / roles.get / roles.usage / roles.validate` | 角色库（issue-58/81）：内置 12 角色（清单事实源 `dsh/roles/builtin-roles.json`）+ 自定义（工作区 `dsh/roles/*.md`）+ 打包回退；决策内核 `scripts/role-library.cjs`（名称规则/来源优先级/摘要/引用统计/CRUD 裁决），`vwf.roles.validate` 为客户端权威名称校验；core 不可用时降级为内置只读清单 |
+| `vwf.roles / roles.get / roles.usage / roles.validate` | 角色库（issue-58/81）：内置 12 角色（清单事实源 `dsh/roles/builtin-roles.json`）+ 自定义（工作区 `dsh/roles/*.md`）；T6 起打包角色包回退已退役；决策内核 `scripts/role-library.cjs`（名称规则/来源优先级/摘要/引用统计/CRUD 裁决），`vwf.roles.validate` 为客户端权威名称校验；core 不可用时降级为内置只读清单 |
 | `vwf.roles.create / update / remove` | 自定义角色生命周期：内核裁决（内置只读、重命名零引用、引用阻止删除）→ Host 适配器执行（写盘/重命名回滚/删除） |
 
 配套 AI 工具 `vwf_author`（在 `agents` 可用时随宿主一起注册）直接复用上述 17 个权威 RPC，与 `dsh/skills/workflow-authoring/` 共同构成对话式工作流与角色构建闭环。

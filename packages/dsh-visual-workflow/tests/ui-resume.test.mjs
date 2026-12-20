@@ -2,11 +2,20 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
-import { pathToFileURL } from 'node:url'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { loadHost } from './helpers/load-host.mjs'
 import { REPO, DSH_HOME, USER_DIR, SKILL_ROOT, asModelOnlyLlm, makeFs, makeIsolatedSubprocess, sandboxPolicy } from './helpers/fake-services.mjs'
+import { recordsAttempt, recordsList, recordsCommit, recordsGet } from '../../../scripts/records-host.mjs'
+
+const here = fileURLToPath(new URL('.', import.meta.url))
+const recordsHostSrc = readFileSync(join(here, '..', '..', '..', 'scripts', 'records-host.mjs'), 'utf8')
+const RECORDS_COMMANDS = { commit: recordsCommit, list: recordsList, get: recordsGet, attempt: recordsAttempt }
 
 const require = createRequire(new URL('../package.json', import.meta.url))
+const { logicalSummaryOf } = require('../../scripts/dashboard-projection.cjs')
 const { AgentRegistry } = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-agent')))
 const { Context } = await import(pathToFileURL(require.resolve('@deepseek-ai/cordis')))
 const BLUEPRINT = {
@@ -24,6 +33,10 @@ const drain = async () => { for (let i = 0; i < 4; i++) await new Promise(r => s
 async function until(fn) { for (let i = 0; i < 800; i++) { if (fn()) return; await new Promise(r => setTimeout(r, 5)) } throw Error('未收到启动回执') }
 
 async function env(t, { seed = {} } = {}) {
+  // T6：结果、Proof 与业务结果由逐次 [vwf-attempt] 事件落入真实 Records Store（临时目录）
+  const recordsDir = mkdtempSync(join(tmpdir(), 'vwf-ui-resume-records-'))
+  t.after(() => { try { rmSync(recordsDir, { recursive: true, force: true }) } catch { /* ignore */ } })
+  const testRecordsHost = (cmd, input) => RECORDS_COMMANDS[cmd]({ ...input, records_dir: recordsDir })
   const ctx = new Context()
   const fiber = await ctx.plugin(AgentRegistry)
   let owner = { id: 'original-session', ctx, session: { id: 'original-session', header: { cwd: REPO } } }
@@ -31,11 +44,11 @@ async function env(t, { seed = {} } = {}) {
   const pending = new Map()
   let startError = null
   const engine = { starts: [], start(req) { if (startError) { const error = startError; startError = null; throw error }; this.starts.push(req); const id = 'ui-run-' + this.starts.length; const result = new Promise(resolve => pending.set(id, resolve)); return { id, result } } }
-  const fs = makeFs({ [USER_DIR + '/ui-resume-spec.json']: JSON.stringify(BLUEPRINT), [SKILL_ROOT + '/ui-resume-spec/script.mjs']: '//FROZEN-UI-SCRIPT', ...seed })
+  const fs = makeFs({ [USER_DIR + '/ui-resume-spec.json']: JSON.stringify(BLUEPRINT), [SKILL_ROOT + '/ui-resume-spec/script.mjs']: '//FROZEN-UI-SCRIPT', [REPO + '/scripts/records-host.mjs']: recordsHostSrc, [REPO + '/packages/dsh-visual-workflow/dist/attempt-ledger.cjs']: readFileSync(join(here, '..', '..', '..', 'scripts', 'attempt-ledger.cjs'), 'utf8'), ...seed })
   const streamModels = []
   let failModel = ''
   const llm = asModelOnlyLlm({ listProviders: () => [{ id: 'p' }], listModels: () => [{ id: 'm1' }, { id: 'm2' }], stream(opts) { streamModels.push(opts.model); return (async function* () { if (opts.model === failModel) yield { type: 'finish', reason: { kind: 'error', failure: { code: 'MODEL_NOT_FOUND', message: 'model unavailable' } } }; else { yield { type: 'text-delta', index: 0, text: 'ok' }; yield { type: 'finish', reason: { kind: 'stop' } } } })() } })
-  const sub = makeIsolatedSubprocess({ fs, compileScript: '//FROZEN-UI-SCRIPT' })
+  const sub = makeIsolatedSubprocess({ fs, compileScript: '//FROZEN-UI-SCRIPT', recordsHost: testRecordsHost })
   let holdContext = false
   const heldContexts = []
   const spawn = sub.spawn.bind(sub)
@@ -51,7 +64,25 @@ async function env(t, { seed = {} } = {}) {
   const services = { fs, subprocess: sub, sandboxPolicy, agents: ctx.agents, agentPresets: { serviceFor(agent, name) { assert.equal(agent, owner, '只能使用服务器解析的原 Agent'); return name === 'workflowEngine' ? engine : undefined } }, llm }
   let host = loadHost(services)
   const read = (id = 'task-ui') => JSON.parse(fs._files.get(DSH_HOME + '/visual-workflow/logical-runs/' + encodeURIComponent(id) + '.json'))
-  const settle = (id, value) => { const resolve = pending.get(id); if (!resolve) return; pending.delete(id); resolve({ stopReason: 'completed', value, agentsStarted: 0 }); host.events.get('workflow/end')({ id }, { stopReason: 'completed' }) }
+  const settle = (id, value) => {
+    const resolve = pending.get(id); if (!resolve) return; pending.delete(id)
+    // T6：结果与业务结果唯一来源是逐次 [vwf-attempt] 事件；假引擎在结束前按真实脚本格式输出。
+    if (value && value.results && typeof value.results === 'object') {
+      let k = 0
+      for (const [n, res] of Object.entries(value.results)) {
+        if (!res || typeof res !== 'object') continue
+        k += 1
+        host.events.get('workflow/log')({ id }, '[vwf-attempt]' + JSON.stringify({ a: 's', k, n, r: 0, t: 'call' }))
+        const ev = { a: 'e', k, n, r: 0, t: 'call', s: 'completed', q: res }
+        const node = BLUEPRINT.nodes.find(x => x.id === n)
+        const path = node && node.output && (node.output.outcomePath || node.output.completionPath)
+        if (path) { const raw = path.indexOf('$.') === 0 ? path.slice(2) : path; let cur = res; for (const key of raw.split('.')) cur = cur && typeof cur === 'object' ? cur[key] : undefined; if (cur !== undefined) { ev.o = cur; ev.u = path } }
+        host.events.get('workflow/log')({ id }, '[vwf-attempt]' + JSON.stringify(ev))
+      }
+    }
+    // 让宿主异步加载的逐次账本先消费完事件，再推进到段收尾（与真实引擎日志先于 end 一致）
+    setImmediate(() => { resolve({ stopReason: 'completed', value, agentsStarted: 0 }); host.events.get('workflow/end')({ id }, { stopReason: 'completed' }) })
+  }
   t.after(async () => { releaseContexts(); for (const id of [...pending.keys()]) settle(id, doneValue); await drain(); detach(); await fiber.dispose() })
   return { fs, engine, owner, registry: ctx.agents, read, settle, streamModels, setFail: m => { failModel = m }, failStartOnce: message => { startError = Error(message) },
     async start(value = waitValue, checkpoints = [], args = {}) { const run = host.definedTools.find(t => t.name === 'wf_run'); const p = ctx.agents.withInitiator(owner, () => run.execute({ templateId: 'ui-resume-spec', taskId: 'task-ui', baseBranch: 'frozen-base', ...args })); await until(() => engine.starts.length === 1); for (const checkpoint of checkpoints) host.events.get('workflow/log')({ id: 'ui-run-1' }, '[pw-ckpt]' + JSON.stringify(checkpoint)); settle('ui-run-1', value); await p; await drain(); return read() },
@@ -495,8 +526,9 @@ test('不可恢复与缺入口 BLOCKED（NEEDS_REDEFINE / EVALUATION_BASELINE_RE
     resumable: true, requires_model_override: false, allow_model_override: true,
     entry_node: 'preflight', reason_code: 'PREFLIGHT_BLOCKED', blocked_reason: null,
   })
-  const unstarted = unstartedRuns([mkRec('PREFLIGHT_BLOCKED'), mkRec('PREFLIGHT_GATE_FAILED'), mkRec('NEEDS_REDEFINE')])
+  const unstarted = unstartedRuns([mkRec('PREFLIGHT_BLOCKED'), mkRec('PREFLIGHT_GATE_FAILED'), mkRec('NEEDS_REDEFINE')], logicalSummaryOf)
   assert.equal(unstarted.length, 2, '仅启动前可查受阻（含 PREFLIGHT_*）进入 unstartedRuns')
+  assert.ok(unstarted.every((r) => r.logical_summary && r.logical_summary.lifecycle_state === 'BLOCKED'), 'T2d：未开段行同样携带 logical_summary')
   // 宿主端对 NEEDS_REDEFINE 的 recovery 投影与拒绝
   const h = await env(t)
   await h.start({ status: 'BLOCKED', node: 'review', termination: { business_outcome: 'REDEF', lifecycle: 'BLOCKED', reason_code: 'NEEDS_REDEFINE', resume_node: 'review', resumable: false } })

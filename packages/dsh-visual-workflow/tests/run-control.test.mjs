@@ -8,8 +8,9 @@
 // （真实引擎经共享信号中止进行中子代理——signal 行为在产品模式 UAT 验证）
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
+import { mkdtempSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { dirname, join } from 'node:path'
 
 import { loadHost } from './helpers/load-host.mjs'
@@ -19,6 +20,13 @@ const here = dirname(fileURLToPath(import.meta.url))
 const RUNS_DIR = DSH_HOME + '/visual-workflow/runs'
 const LOGICAL_DIR = DSH_HOME + '/visual-workflow/logical-runs'
 const validatorCoreSrc = readFileSync(join(here, '..', '..', '..', 'scripts', 'validate-core.cjs'), 'utf8')
+import { recordsAttempt, recordsCommit, recordsList, recordsGet } from '../../../scripts/records-host.mjs'
+const DIST = REPO + '/packages/dsh-visual-workflow/dist'
+const attemptLedgerSrc = readFileSync(join(here, '..', '..', '..', 'scripts', 'attempt-ledger.cjs'), 'utf8')
+const recordsHostSrc = readFileSync(join(here, '..', '..', '..', 'scripts', 'records-host.mjs'), 'utf8')
+const RECORDS_DIR = mkdtempSync(join(tmpdir(), 'vwf-run-control-'))
+const RECORDS_COMMANDS = { commit: recordsCommit, list: recordsList, get: recordsGet, attempt: recordsAttempt }
+const testRecordsHost = (cmd, input) => RECORDS_COMMANDS[cmd]({ ...input, records_dir: RECORDS_DIR })
 
 const SPEC_BLUEPRINT = {
   id: 'logical-run-spec', displayName: '逻辑运行规格图', description: '', entry: 'explore',
@@ -55,12 +63,14 @@ const readRun = (fs, id) => JSON.parse(fs._files.get(RUNS_DIR + '/' + encodeURIC
 function env({ seed = {}, extra = {} } = {}) {
   const base = {
     [REPO + '/scripts/validate-core.cjs']: validatorCoreSrc,
+    [DIST + '/attempt-ledger.cjs']: attemptLedgerSrc,
+    [REPO + '/scripts/records-host.mjs']: recordsHostSrc,
     [USER_DIR + '/logical-run-spec.json']: JSON.stringify(SPEC_BLUEPRINT, null, 2) + '\n',
     [SKILL_ROOT + '/logical-run-spec/script.mjs']: '//MOCK-SCRIPT',
   }
   Object.assign(base, seed)
   const fs = makeFs(base)
-  const sub = makeIsolatedSubprocess({ fs, compileScript: '//MOCK-SCRIPT' })
+  const sub = makeIsolatedSubprocess({ fs, compileScript: '//MOCK-SCRIPT', recordsHost: testRecordsHost })
   const { handlers, definedTools, events, ctx } = loadHost({
     fs, subprocess: sub, sandboxPolicy,
     agents: { requireInitiator: () => ({}), currentInitiator: () => null },
@@ -94,6 +104,15 @@ function settle(eng, events, runId, stopReason, value) {
   events.get('workflow/end')({ id: runId }, { stopReason: stopReason === 'completed' ? 'completed' : stopReason })
 }
 // 投递脚本检查点行（编译产物在节点路由后输出 [pw-ckpt] 日志）
+function attStart(events, runId, k, node) {
+  events.get('workflow/log')({ id: runId }, '[vwf-attempt]' + JSON.stringify({ a: 's', k, n: node, r: 0, t: 'call' }))
+}
+function attEnd(events, runId, k, node, res, path) {
+  const ev = { a: 'e', k, n: node, r: 0, t: 'call', s: 'completed', q: res }
+  if (path) { ev.o = res.verdict; ev.u = path }
+  events.get('workflow/log')({ id: runId }, '[vwf-attempt]' + JSON.stringify(ev))
+}
+function attDone(events, runId, k, node, res, path) { attStart(events, runId, k, node); attEnd(events, runId, k, node, res, path) }
 function ckptLog(events, runId, next, results) {
   events.get('workflow/log')({ id: runId }, '[pw-ckpt]' + JSON.stringify({ c: next, r: results || {}, h: [], rd: 0, fb: '', bu: 0, mr: 9, ds: 0 }))
 }
@@ -108,6 +127,7 @@ test('#80 Safe Pause：RUNNING 暂停 → 段取消翻译 PAUSED + 检查点现�
   events.get('workflow/start')({ id: 'run-1', meta: { name: 'x' } })
   events.get('workflow/phase')({ id: 'run-1' }, '探索')
   ckptLog(events, 'run-1', 'closeout', { explore: { verdict: 'PASS' } })
+  attDone(events, 'run-1', 1, 'explore', { verdict: 'PASS' }, '$.verdict')
 
   // pause：RUNNING 专属；下发后段以 cancelled 收束
   const r1 = JSON.parse(await ctl.execute({ action: 'pause', logical_run_id: 'issue-pause' }))
@@ -153,6 +173,8 @@ test('#80 暂停升级中断：等待检查点期间的 pause 可升级为立即
   await until(() => eng.starts.length >= 1, '启动')
   events.get('workflow/start')({ id: 'run-1', meta: { name: 'x' } })
   ckptLog(events, 'run-1', 'closeout', { explore: { verdict: 'PASS' } })
+  attDone(events, 'run-1', 1, 'explore', { verdict: 'PASS' }, '$.verdict')
+  attStart(events, 'run-1', 2, 'closeout')
   assert.equal(JSON.parse(await ctl.execute({ action: 'pause', logical_run_id: 'issue-up' })).ok, true)
   const up = JSON.parse(await ctl.execute({ action: 'interrupt', logical_run_id: 'issue-up' }))
   assert.equal(up.ok, true)
@@ -163,7 +185,7 @@ test('#80 暂停升级中断：等待检查点期间的 pause 可升级为立即
   assert.equal(out.action, 'interrupt')
   const rec = readLogical(fs, 'issue-up')
   assert.equal(rec.lifecycle.reason.code, 'USER_INTERRUPT')
-  assert.equal(rec.node_attempts.filter((a) => a.outcome === 'INTERRUPTED').length, 1)
+  assert.equal(rec.node_attempts.filter((a) => a.status === 'interrupted').length, 1)
 })
 
 test('#80 Interrupt：进行中 Attempt 记 INTERRUPTED，不产生正式成功结果', async () => {
@@ -175,6 +197,8 @@ test('#80 Interrupt：进行中 Attempt 记 INTERRUPTED，不产生正式成功�
   await until(() => eng.starts.length >= 1, '启动')
   events.get('workflow/start')({ id: 'run-1', meta: { name: 'x' } })
   ckptLog(events, 'run-1', 'closeout', { explore: { verdict: 'PASS' } })
+  attDone(events, 'run-1', 1, 'explore', { verdict: 'PASS' }, '$.verdict')
+  attStart(events, 'run-1', 2, 'closeout')
   const r1 = JSON.parse(await ctl.execute({ action: 'interrupt', logical_run_id: 'issue-int' }))
   assert.equal(r1.ok, true)
   settle(eng, events, 'run-1', 'cancelled', null)
@@ -185,9 +209,10 @@ test('#80 Interrupt：进行中 Attempt 记 INTERRUPTED，不产生正式成功�
   assert.equal(rec.lifecycle.state, 'PAUSED')
   assert.equal(rec.lifecycle.reason.code, 'USER_INTERRUPT')
   // 被中断 Attempt：INTERRUPTED 且不写入 business_outcomes（无正式成功结果）
-  const interrupted = rec.node_attempts.filter((a) => a.outcome === 'INTERRUPTED')
+  const interrupted = rec.node_attempts.filter((a) => a.status === 'interrupted')
   assert.equal(interrupted.length, 1)
   assert.equal(interrupted[0].node, 'closeout')
+  assert.equal(interrupted[0].outcome, null, '中断条目无业务结果')
   assert.ok(!rec.business_outcomes.closeout, '被中断节点不得产生正式业务结果')
   assert.ok(rec.control_events.some((e) => e.type === 'interrupted'))
 })
@@ -201,6 +226,7 @@ test('#80 Guidance：PAUSED 期间多轮 coach + baseline 配对修订（缺要�
   const p1 = wfRun.execute({ templateId: 'logical-run-spec', taskId: 'issue-g' })
   await until(() => eng.starts.length >= 1, '启动')
   events.get('workflow/start')({ id: 'run-1', meta: { name: 'x' } })
+  attDone(events, 'run-1', 1, 'explore', { verdict: 'PASS' }, '$.verdict')
   settle(eng, events, 'run-1', 'completed', {
     status: 'WAITING_HUMAN', node: 'explore', decision_id: 'd1', decision_package: {},
     results: { explore: { verdict: 'PASS' } },
@@ -253,6 +279,8 @@ test('#80 Guidance：PAUSED 期间多轮 coach + baseline 配对修订（缺要�
   assert.ok(String(req3.args.guidance_text).includes('输出用中文'))
   assert.equal(req3.args.baseline_amendment, '范围增加 X 功能')
   events.get('workflow/start')({ id: 'run-3', meta: { name: 'x' } })
+  attDone(events, 'run-3', 1, 'explore', { verdict: 'PASS' }, '$.verdict')
+  attDone(events, 'run-3', 2, 'closeout', { result: 'ok' })
   settle(eng, events, 'run-3', 'completed', { status: 'DONE', results: { explore: { verdict: 'PASS' }, closeout: { result: 'ok' } }, completion: { type: '正常完成', node: 'closeout', path: '' } })
   const out3 = JSON.parse(await p3)
   await drain()
@@ -359,7 +387,7 @@ test('#80 回跳防护：待回跑修订时拒绝显式 entry', async () => {
 
 test('#80 编译产物：节点检查点行 + Guidance/基线修订注入行存在', async () => {
   // 直接调用真编译器（宿主测试环境的编译通道是 mock，不反映生成脚本）
-  const { compileBlueprint } = await import(join(here, '..', '..', '..', 'scripts', 'generate.mjs'))
+  const { compileBlueprint } = await import(pathToFileURL(join(here, '..', '..', '..', 'scripts', 'generate.mjs')).href)
   const { script } = compileBlueprint(JSON.parse(JSON.stringify(SPEC_BLUEPRINT)))
   assert.ok(script.includes('[pw-ckpt]'), '脚本应输出节点检查点行')
   assert.ok(script.includes('function pwCk('), '脚本应定义检查点函数')

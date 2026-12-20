@@ -114,7 +114,25 @@ function makeRuntime(opts) {
         return { roles: ROLES }
       case 'vwf.runs.list':
         // #75 S-4：看板行挂载级样本（options.s4Runs 注入，行为真实 RPC 同形状）
-        return { runs: (options.s4Runs || []).map((r) => ({ ...r })) }
+        // T2d：行级 logical_summary 随 runs.list 下发（从 options.s4Lr 派生，同宿主口径）
+        return {
+          runs: (options.s4Runs || []).map((r) => {
+            const rec = options.s4Lr && r.logical_run_id ? options.s4Lr[r.logical_run_id] : null
+            if (!rec) return { ...r }
+            const ws = rec.workspace || null
+            return {
+              ...r,
+              logical_summary: {
+                title: rec.title || '', updated_at: rec.updated_at || null,
+                lifecycle_state: rec.lifecycle && rec.lifecycle.state ? String(rec.lifecycle.state) : '',
+                completion_type: rec.completion && rec.completion.type ? String(rec.completion.type) : '',
+                outcomes: [], isolation_guarantee: rec.isolation_guarantee || 'unknown',
+                workspace: ws ? { workspace_id: ws.workspace_id || null, workspace_path: ws.workspace_path || null, source_path: ws.source_path || null, mode: ws.mode || ws.workspace_mode || null } : null,
+                rework: { max_attempts: 0, segment_scan: false },
+              },
+            }
+          }),
+        }
       case 'vwf.logicalRuns.get':
         if (options.s4Lr && options.s4Lr[args.logical_run_id]) return { found: true, record: JSON.parse(JSON.stringify(options.s4Lr[args.logical_run_id])) }
         return { found: false, record: null }
@@ -159,10 +177,18 @@ function makeRuntime(opts) {
     inject: (name, fn) => { const r = fn(); if (r && r.__register) return },
     register: (o, Component) => { slotsFake.component = Component; return { __register: true } },
   }
-  const ctxFake = { get: (n) => (n === 'slots' ? slotsFake : undefined), timeout: (fn, delay) => options.kernelValidate && delay === 350 ? (fn(), () => {}) : makeTimeout(fn, delay), interval: () => () => {} }
+  state.timeouts = []
+  const ctxFake = { get: (n) => (n === 'slots' ? slotsFake : undefined), timeout: (fn, delay) => {
+    if (options.captureTimeouts) {
+      const item = { fn, delay }
+      state.timeouts.push(item)
+      return () => { const i = state.timeouts.indexOf(item); if (i >= 0) state.timeouts.splice(i, 1) }
+    }
+    return options.kernelValidate && delay === 350 ? (fn(), () => {}) : makeTimeout(fn, delay)
+  }, interval: () => () => {} }
   const closure = new Function(
     'React', 'console', 'styles', 'host', 'harness', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval',
-    'fetch', 'require', 'process', 'Buffer', src,
+    'fetch', 'require', 'process', 'Buffer', typeof options.patchSrc === 'function' ? options.patchSrc(src) : src,
   )
   const plugin = closure(React, console, styles, host, {}, () => {}, () => {}, () => {}, () => {}, () => {}, () => {}, undefined, undefined)
   plugin.apply(ctxFake)
@@ -2230,3 +2256,238 @@ for (const field of ['outcomePath', 'completionPath']) {
     }
   }
 }
+
+test('T2b 布局只计算一次：Editor 透传 wbLayout，Canvas 与 StepNavigator 不重复调用 layoutGraph', async () => {
+  globalThis.__vwfLayoutCalls = 0
+  const { container } = await mountPage({
+    dsl: JSON.parse(JSON.stringify(DIAG_DSL)),
+    list: [{ id: 'wf-diag', name: '诊断与修复', description: '', builtin: false, dsl: JSON.parse(JSON.stringify(DIAG_DSL)) }],
+    patchSrc: (s) => s.replace(
+      'function layoutGraph(dsl, extraTerminals) {',
+      'function layoutGraph(dsl, extraTerminals) { globalThis.__vwfLayoutCalls = (globalThis.__vwfLayoutCalls || 0) + 1;',
+    ),
+  })
+  try {
+    const editor = await openEditor(container)
+    // 画布与步骤导航都渲染出来了，且透传路径下不重复计算
+    assert.ok(editor.querySelector('g[data-node-id="fix"]'), '画布节点正常渲染')
+    assert.ok(editor.querySelector('.vwf-wb-step[data-node-id="fix"]'), '步骤导航正常渲染')
+    // 编辑一次结构（新增节点 → 触发 wf 变化 → Editor 重新 memo 布局）
+    const addBtn = byText(editor, '新增节点')
+    assert.ok(addBtn, '存在新增节点按钮')
+    const before = globalThis.__vwfLayoutCalls
+    await act(async () => {
+      addBtn.click()
+      await flush(); await flush()
+    })
+    const delta = globalThis.__vwfLayoutCalls - before
+    assert.equal(delta, 1, '一次编辑只计算 1 次布局（旧实现 Editor + Canvas + StepNavigator 各算 1 次 = 3×）：实际 ' + delta)
+    // 仅选择节点（wf 未变）也不重新计算布局
+    await act(async () => {
+      editor.querySelector('g[data-node-id="check"]').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }))
+      await flush(); await flush()
+    })
+    assert.equal(globalThis.__vwfLayoutCalls - before, 1, '仅切换选中节点不重算布局')
+    await act(async () => { byText(editor, '关闭').click(); await flush() })
+  } finally {
+    delete globalThis.__vwfLayoutCalls
+  }
+})
+
+test('T2c JSON 页签隐藏时惰性物化：画布编辑不做整图格式化序列化，切入页签按需生成且非法现场保留', async () => {
+  globalThis.__vwfPrettyCalls = 0
+  const countPretty = (s) => 'const JSON = { parse: globalThis.JSON.parse,'
+    + ' stringify: (v, r, space) => {'
+    + ' if (space === 2 && v && typeof v === "object" && Array.isArray(v.nodes)) globalThis.__vwfPrettyCalls = (globalThis.__vwfPrettyCalls || 0) + 1;'
+    + ' return globalThis.JSON.stringify(v, r, space); } };\n' + s
+  const { container } = await mountPage({
+    dsl: JSON.parse(JSON.stringify(DIAG_DSL)),
+    list: [{ id: 'wf-diag', name: '诊断与修复', description: '', builtin: false, dsl: JSON.parse(JSON.stringify(DIAG_DSL)) }],
+    patchSrc: countPretty,
+  })
+  const jsonTab = () => Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'JSON')
+  const canvasTab = () => Array.from(container.querySelectorAll('button')).find((b) => b.textContent === '画布')
+  const jsonArea = () => container.querySelector('textarea.vwf-json-edit')
+  try {
+    const editor = await openEditor(container)
+    assert.equal(globalThis.__vwfPrettyCalls, 0, '打开编辑器停在画布页签：不得为隐藏的 JSON 页签物化整图')
+    // 画布侧连续结构编辑：每次都不应做 JSON.stringify(wf, null, 2)
+    await act(async () => { byText(editor, '新增节点').click(); await flush(); await flush() })
+    await act(async () => { byText(editor, '新增节点').click(); await flush(); await flush() })
+    assert.equal(globalThis.__vwfPrettyCalls, 0, '画布页签编辑期间隐藏 JSON 页签不序列化整图')
+    // 切入 JSON 页签：才按需物化，内容为当前最新结构
+    await act(async () => { jsonTab().click(); await flush(); await flush() })
+    assert.ok(globalThis.__vwfPrettyCalls >= 1, '切入 JSON 页签时按需生成草稿')
+    const firstText = jsonArea().value
+    assert.ok(firstText.includes('\n'), 'JSON 草稿为可读格式（缩进 2）')
+    assert.equal(JSON.parse(firstText).nodes.length, DIAG_DSL.nodes.length + 2, '草稿包含画布新增的节点')
+    // 切回画布继续编辑：草稿作废且不重新序列化；再切回 JSON 得到最新内容
+    await act(async () => { canvasTab().click(); await flush() })
+    const callsAfterFirstMaterialize = globalThis.__vwfPrettyCalls
+    await act(async () => { byText(editor, '新增节点').click(); await flush(); await flush() })
+    assert.equal(globalThis.__vwfPrettyCalls, callsAfterFirstMaterialize, '画布编辑不因旧草稿作废而立即重新序列化')
+    await act(async () => { jsonTab().click(); await flush(); await flush() })
+    assert.equal(JSON.parse(jsonArea().value).nodes.length, DIAG_DSL.nodes.length + 3, '再次切入 JSON 页签反映最新节点数')
+    // 非法 JSON 现场：JSON → 画布 → JSON（画布无编辑）必须原样保留
+    await act(async () => {
+      const textarea = jsonArea()
+      const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value').set
+      setter.call(textarea, '{"nodes":')
+      textarea.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+      await flush(); await flush()
+    })
+    await act(async () => { canvasTab().click(); await flush(); await flush() })
+    await act(async () => { jsonTab().click(); await flush(); await flush() })
+    assert.equal(jsonArea().value, '{"nodes":', '无画布编辑时非法 JSON 现场保留')
+    await act(async () => { byText(editor, '关闭').click(); await flush() })
+  } finally {
+    delete globalThis.__vwfPrettyCalls
+  }
+})
+
+test('T2c 回归：JSON 页签打开时修改顶部名称同步草稿并可保存新名称', async () => {
+  const { container, root, state } = await mountPage({})
+  try {
+    const editor = await openEditor(container)
+    const btnByText = (text) => Array.from(editor.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === text)
+    await act(async () => { btnByText('JSON').click(); await flush(); await flush() })
+    const area = editor.querySelector('textarea.vwf-json-edit')
+    assert.ok(area && area.value.includes('测试流'), 'JSON 草稿已生成')
+    const nameInput = Array.from(editor.querySelectorAll('input')).find((i) => i.value === '测试流')
+    assert.ok(nameInput, '找到顶部名称输入')
+    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set
+    await act(async () => {
+      setter.call(nameInput, '新名称')
+      nameInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+      await flush(); await flush()
+    })
+    assert.ok(editor.querySelector('textarea.vwf-json-edit').value.includes('新名称'), '顶部改名后 JSON 草稿同步包含新名称，不置空')
+    await act(async () => { btnByText('保存工作流').click(); await flush(); await flush(); await flush() })
+    assert.equal(state.saved.length, 1, '保存未被草稿失效阻断，发出保存 RPC')
+    assert.equal(state.saved[0].name, '新名称', '保存载荷使用最新名称')
+  } finally {
+    await act(async () => { root.unmount() })
+    container.remove()
+  }
+})
+
+test('T2c 回归：画布 ↔ JSON 页签切换后相同 DSL 不产生重复撤销记录', async () => {
+  const { container, root } = await mountPage({})
+  try {
+    const editor = await openEditor(container)
+    const btnByText = (text) => Array.from(editor.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === text)
+    const nameInput = () => Array.from(editor.querySelectorAll('input')).find((i) => i.value === '测试流' || i.value === '临时名')
+    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set
+    const typeName = async (value) => {
+      await act(async () => {
+        setter.call(nameInput(), value)
+        nameInput().dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+        await flush(); await flush()
+      })
+    }
+    // 画布改名再改回原值（产生一条内容等于原值的待入栈记录）
+    await typeName('临时名')
+    await typeName('测试流')
+    // 切到 JSON 再切回画布：自动生成的格式化草稿与紧凑 DSL 快照必须按同一语义去重
+    await act(async () => { btnByText('JSON').click(); await flush(); await flush() })
+    await act(async () => { btnByText('画布').click(); await flush(); await flush() })
+    await act(async () => { byText(editor, '新增节点').click(); await flush(); await flush() })
+    const undoBtn = () => editor.querySelectorAll('.vwf-history-btn')[0]
+    assert.equal(undoBtn().disabled, false, '新增节点后可撤销')
+    await act(async () => { undoBtn().click(); await flush(); await flush() })
+    assert.equal(undoBtn().disabled, true, '撤销新增后没有重复的空撤销记录（相同 DSL 已去重）')
+  } finally {
+    await act(async () => { root.unmount() })
+    container.remove()
+  }
+})
+
+
+test('T2c 回归：合法的手动 JSON 草稿不被自动草稿去重，撤销保留用户原文', async () => {
+  const { container, root, state } = await mountPage({ captureTimeouts: true })
+  const runHistoryDebounce = async () => {
+    const due = state.timeouts.filter((x) => x.delay === 400)
+    state.timeouts = state.timeouts.filter((x) => x.delay !== 400)
+    await act(async () => {
+      for (const item of due) item.fn()
+      await flush(); await flush()
+    })
+  }
+  const setJsonValue = async (value) => {
+    const area = container.querySelector('textarea.vwf-json-edit')
+    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value').set
+    await act(async () => {
+      setter.call(area, value)
+      area.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+      await flush(); await flush()
+    })
+  }
+  try {
+    const editor = await openEditor(container)
+    const btnByText = (text) => Array.from(editor.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === text)
+    await act(async () => { btnByText('JSON').click(); await flush(); await flush() })
+    const autoText = container.querySelector('textarea.vwf-json-edit').value
+    const fourSpace = JSON.stringify(JSON.parse(autoText), null, 4)
+    assert.ok(fourSpace.includes('\n    "id"'), '构造四空格手动缩进草稿')
+    await setJsonValue(fourSpace)
+    await runHistoryDebounce()
+    const renamedFour = JSON.stringify({ ...JSON.parse(fourSpace), name: '手动改名' }, null, 4)
+    await setJsonValue(renamedFour)
+    await runHistoryDebounce()
+    const undoBtn = editor.querySelectorAll('.vwf-history-btn')[0]
+    assert.equal(undoBtn.disabled, false, '手动改名后可撤销')
+    await act(async () => { undoBtn.click(); await flush(); await flush() })
+    const afterUndo = container.querySelector('textarea.vwf-json-edit').value
+    assert.equal(afterUndo, fourSpace, '撤销仅还原名称修改，保留用户四空格 JSON 原文')
+    assert.equal(JSON.parse(afterUndo).name, '测试流', '图模型回到改名之前的名称')
+    assert.notEqual(afterUndo, autoText, '不会退回自动生成的两空格草稿')
+  } finally {
+    await act(async () => { root.unmount() })
+    container.remove()
+  }
+})
+
+
+test('T2c 回归：手动压缩成单行的合法 JSON 草稿不被自动紧凑值去重，撤销保留原文', async () => {
+  const { container, root, state } = await mountPage({ captureTimeouts: true })
+  const runHistoryDebounce = async () => {
+    const due = state.timeouts.filter((x) => x.delay === 400)
+    state.timeouts = state.timeouts.filter((x) => x.delay !== 400)
+    await act(async () => {
+      for (const item of due) item.fn()
+      await flush(); await flush()
+    })
+  }
+  const setJsonValue = async (value) => {
+    const area = container.querySelector('textarea.vwf-json-edit')
+    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value').set
+    await act(async () => {
+      setter.call(area, value)
+      area.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+      await flush(); await flush()
+    })
+  }
+  try {
+    const editor = await openEditor(container)
+    const btnByText = (text) => Array.from(editor.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === text)
+    await act(async () => { btnByText('JSON').click(); await flush(); await flush() })
+    const autoText = container.querySelector('textarea.vwf-json-edit').value
+    const singleLine = JSON.stringify(JSON.parse(autoText))
+    assert.equal(singleLine.includes('\n'), false, '构造单行手动 JSON 草稿')
+    await setJsonValue(singleLine)
+    await runHistoryDebounce()
+    const renamedSingle = JSON.stringify({ ...JSON.parse(singleLine), name: '单行改名' })
+    await setJsonValue(renamedSingle)
+    await runHistoryDebounce()
+    const undoBtn = editor.querySelectorAll('.vwf-history-btn')[0]
+    assert.equal(undoBtn.disabled, false, '单行草稿改名后可撤销')
+    await act(async () => { undoBtn.click(); await flush(); await flush() })
+    const afterUndo = container.querySelector('textarea.vwf-json-edit').value
+    assert.equal(afterUndo, singleLine, '撤销仅还原名称修改，保留用户单行 JSON 原文')
+    assert.equal(JSON.parse(afterUndo).name, '测试流', '图模型回到改名之前的名称')
+    assert.notEqual(afterUndo, autoText, '不会退回自动生成的两空格草稿')
+  } finally {
+    await act(async () => { root.unmount() })
+    container.remove()
+  }
+})

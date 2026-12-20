@@ -37,6 +37,30 @@ test('compareGeneratedFiles：目录不存在 = 全部 missing', () => {
   assert.deepEqual(compareGeneratedFiles(files, path.join(tmpdir(), 'nope')), { missing: ['a/script.mjs'], extra: [], changed: [] })
 })
 
+test('A3 compareGeneratedFiles：仅 Windows 归一分隔符，POSIX 保留字面反斜线不发生键碰撞', () => {
+  const dir = tmpdir()
+  write(path.join(dir, 'a', 'script.mjs'), 'x')
+  const files = new Map([['a/script.mjs', 'x']])
+  if (process.platform === 'win32') {
+    // Windows 下默认（win32）将目录分隔符 `\` 归一为 `/` 判一致
+    assert.deepEqual(compareGeneratedFiles(files, dir, { platform: 'win32' }), { missing: [], extra: [], changed: [] })
+    // POSIX 语义下不做 `\` → `/` 改写，含 `\` 的原始键不得与 `a/script.mjs` 折叠碰撞
+    assert.deepEqual(compareGeneratedFiles(files, dir, { platform: 'linux' }), {
+      missing: ['a/script.mjs'],
+      extra: ['a\\script.mjs'],
+      changed: [],
+    })
+  } else {
+    // POSIX 真实文件系统：同目录同时存在嵌套 `a/script.mjs` 与字面名 `a\script.mjs`，必须报出 extra
+    write(path.join(dir, 'a\\script.mjs'), 'x')
+    assert.deepEqual(compareGeneratedFiles(files, dir), {
+      missing: [],
+      extra: ['a\\script.mjs'],
+      changed: [],
+    })
+  }
+})
+
 test('pruneGenerated：只移除顶层 id 不在 map 内的目录，保留活目录与散文件', () => {
   const dir = tmpdir()
   write(path.join(dir, 'live/script.mjs'), 'x')

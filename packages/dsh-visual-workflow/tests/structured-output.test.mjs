@@ -151,4 +151,14 @@ test('structured profile patch uses a literal absolute module path and JSON sche
   assert.match(patch, /name: "\/opt\/vwf\/dist\/structured-output\.mjs"/)
   assert.ok(patch.includes('schema: ' + JSON.stringify(schema)))
   assert.throws(() => buildStructuredOutputPatch('./relative.mjs', schema), /absolute path/)
+  // A2：POSIX 语义拒绝盘符路径；Windows 语义接受完整盘符路径并拒绝盘符相对路径
+  for (const bad of ['C:\\vwf\\structured-output.mjs', 'C:/vwf/structured-output.mjs', 'C:structured-output.mjs', './relative.mjs']) {
+    assert.throws(() => buildStructuredOutputPatch(bad, schema, { platform: 'linux' }), /absolute path/)
+    assert.throws(() => buildStructuredOutputPatch(bad, schema, { platform: 'darwin' }), /absolute path/)
+  }
+  assert.match(buildStructuredOutputPatch('C:\\vwf\\structured-output.mjs', schema, { platform: 'win32' }), /structured-output\.mjs/)
+  assert.match(buildStructuredOutputPatch('C:/vwf/structured-output.mjs', schema, { platform: 'win32' }), /structured-output\.mjs/)
+  for (const bad of ['C:structured-output.mjs', 'C:dir\\mod.mjs', 'C:dir/mod.mjs', 'relative.mjs', '\\root-only.mjs', '\\\\onlyhost', '//onlyhost']) {
+    assert.throws(() => buildStructuredOutputPatch(bad, schema, { platform: 'win32' }), /absolute path/)
+  }
 })

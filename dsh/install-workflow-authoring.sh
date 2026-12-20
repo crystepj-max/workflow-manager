@@ -18,6 +18,12 @@ else
   SKILL_DEST="$DEFAULT_DEST"
 fi
 
+# Git Bash / MSYS2 调用方可能传入 Windows 盘符路径（如 C:\...）；先经 cygpath -u 统一为
+# 与 $SKILL_SOURCE（pwd 产出）同口径的 POSIX 路径，防止真源包含校验被路径格式差异绕过。
+if command -v cygpath >/dev/null 2>&1; then
+  SKILL_DEST="$(cygpath -u "$SKILL_DEST")"
+fi
+
 SKILL_PARENT="$(dirname "$SKILL_DEST")"
 SKILL_NAME="$(basename "$SKILL_DEST")"
 SKILL_STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -71,7 +77,8 @@ atomic_publish_exclusive() {
   local src="$1"
   local dst="$2"
   command -v python3 >/dev/null 2>&1 || return 1
-  python3 - "$src" "$dst" 2>/dev/null <<'PY'
+  local py_rc=0
+  python3 - "$src" "$dst" 2>/dev/null <<'PY' || py_rc=$?
 import ctypes, os, platform, sys
 src, dst = sys.argv[1].encode(), sys.argv[2].encode()
 sysname = platform.system()
@@ -93,6 +100,10 @@ if rc == 0:
     sys.exit(0)
 sys.exit(2 if ctypes.get_errno() == exists_errno else 1)
 PY
+  if [ "$py_rc" -eq 0 ] || [ "$py_rc" -eq 2 ]; then
+    return "$py_rc"
+  fi
+  return 1
 }
 
 # 用本次调用独占的暂存目录校验软链，再以针对目标路径本身的原子 rename 替换（不跟随旧软链、不落入并发实体目录）。

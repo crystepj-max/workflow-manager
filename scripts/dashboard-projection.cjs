@@ -132,6 +132,49 @@ function logicalRunPayload(rec) {
   }
 }
 
+// T2d：runs.list 行级逻辑摘要（约 180B/行），让客户端不必每行再调 vwf.logicalRuns.get 预取。
+// 字段严格覆盖看板列表行所需：workspace 精简 4 字段 / updated_at / completion_type /
+// outcomes / isolation_guarantee / title / rework 2 字段。纯函数，不修改入参。
+function logicalSummaryOf(rec) {
+  if (!rec || typeof rec !== 'object') return null
+  const ws = rec.workspace && typeof rec.workspace === 'object' ? rec.workspace : null
+  const bo = rec.business_outcomes && typeof rec.business_outcomes === 'object' ? rec.business_outcomes : {}
+  const outcomes = []
+  for (const k of Object.keys(bo)) {
+    const v = bo[k] && bo[k].outcome
+    if (v === undefined || v === null) continue
+    const s = String(v)
+    if (outcomes.indexOf(s) < 0) outcomes.push(s)
+  }
+  outcomes.sort()
+  let maxAttempts = 0
+  let segmentScan = false
+  const counts = new Map()
+  for (const a of rec.node_attempts || []) {
+    if (!a) continue
+    if (a.evidence_source === 'segment_scan') { segmentScan = true; break }
+    if (!a.node) continue
+    const n = (counts.get(a.node) || 0) + 1
+    counts.set(a.node, n)
+    if (n > maxAttempts) maxAttempts = n
+  }
+  return {
+    title: rec.title || '',
+    updated_at: rec.updated_at || null,
+    lifecycle_state: rec.lifecycle && rec.lifecycle.state ? String(rec.lifecycle.state) : '',
+    completion_type: rec.completion && rec.completion.type ? String(rec.completion.type) : '',
+    outcomes,
+    isolation_guarantee: rec.isolation_guarantee || 'unknown',
+    workspace: ws ? {
+      workspace_id: ws.workspace_id || null,
+      workspace_path: ws.workspace_path || null,
+      source_path: ws.source_path || null,
+      mode: ws.mode || ws.workspace_mode || null,
+    } : null,
+    rework: { max_attempts: maxAttempts, segment_scan: segmentScan },
+  }
+}
+
 // 隔离路由建立前已失败的 Logical Run 仍可被用户查到；无引擎段、无节点执行。
 function unstartedIsolationRuns(records) {
   return Array.from(records).filter((r) => !r.segments.length && r.isolation_guarantee === 'unavailable').map((r) => ({
@@ -140,6 +183,7 @@ function unstartedIsolationRuns(records) {
     status: r.lifecycle.state, logical_state: r.lifecycle.state,
     startedAt: r.created_at, segment: null, segment_count: 0, execution_not_started: true,
     isolation_guarantee: r.isolation_guarantee, isolation_probe: r.isolation_probe,
+    logical_summary: logicalSummaryOf(r),
   }))
 }
 
@@ -622,7 +666,7 @@ async function collectAttemptEvidence(fetchPage, runId) {
 module.exports = {
   collectAttemptEvidence,
   reworkSummaryOf,
-  dashboardProjectionOf, logicalRunPayload, unstartedIsolationRuns, runFromDisk, logicalRunFromDisk,
+  dashboardProjectionOf, logicalRunPayload, logicalSummaryOf, unstartedIsolationRuns, runFromDisk, logicalRunFromDisk,
   mergeWorkspaceSnapshot, refreshWorkspaceContext, markWorkspaceLifecycle, syncWorkspaceLifecycle,
   wsFailSuffix, resolveFinalWorkspaceLifecycle,
 }

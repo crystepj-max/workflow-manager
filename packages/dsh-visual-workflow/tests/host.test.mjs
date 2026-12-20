@@ -75,8 +75,7 @@ function seedFs(extra = {}) {
 }
 
 function env({ failPattern, extra = {}, wsHost = null, nodeIsolationHost = null, recordsHost = null, seed = null } = {}) {
-  const fs = seed ? seedFs() : seedFs()
-  if (seed) for (const [k, v] of Object.entries(seed)) fs._files.set(k, v)
+  const fs = seedFs(seed || {})
   // 统一编译器管道（T-IMP-12）：vwf.script 走 CLI compile——模拟输出用真实生成物（存在时）
   const compileScript = REAL_GENERATED_SCRIPT
   const sub = makeSubprocess({ failPattern, fs, compileScript, wsHost, nodeIsolationHost, recordsHost })
@@ -713,66 +712,21 @@ test('自定义角色（非内置）可解析且引用被统计', async () => {
   assert.ok(u.count >= 1, `引用仍被统计（实际 ${u.count}）`)
 })
 
-test('自定义角色在产品工作区经打包快照可见且可编辑（不回写 .generated）', async () => {
-  // Codex PR#124 第二轮 P1：自定义角色在产品工作区没有 dsh/roles/legacy-role.md 时，
-  // 必须仍以「自定义」身份从 bundleRoles 模板的角色包只读回退可见。编辑时种子到工作区
-  // dsh/roles/，绝不回写 .generated（生成产物不得承载用户状态）。
+test('T6：打包角色包回退已退役，.generated 旧打包角色不再出现在角色库', async () => {
   const fs = makeFs({
     [REPO + '/.generated/demo-tpl/roles/legacy-role.md']: '打包快照正文\n',
   })
   const sub = makeSubprocess({ fs })
   const { handlers } = loadHost({ fs, subprocess: sub, sandboxPolicy })
-  // 1) 产品工作区（无 dsh/roles/legacy-role.md）→ 仍出现在自定义分组
   const r = await call(handlers, 'vwf.roles')
-  const dp = r.roles.find(x => x.id === 'legacy-role')
-  assert.ok(dp, '打包回退：迁移角色仍可见')
-  assert.equal(dp.builtin, false, '身份为自定义')
-  // 2) 详情可取
-  const d = await call(handlers, 'vwf.roles.get', { id: 'legacy-role' })
-  assert.equal(d.ok, true)
-  assert.equal(d.role.builtin, false)
-  assert.equal(d.role.content, '打包快照正文\n', '详情回退到打包快照内容')
-  // 3) 编辑 → 种子到工作区 dsh/roles/，.generated 不被改写
-  const upd = await call(handlers, 'vwf.roles.update', { id: 'legacy-role', name: 'legacy-role', content: '编辑后的新内容\n' })
-  assert.equal(upd.ok, true, JSON.stringify(upd.errors || ''))
-  assert.ok(fs._files.has(REPO + '/dsh/roles/legacy-role.md'), '种子到工作区 dsh/roles/')
-  assert.equal(fs._files.get(REPO + '/dsh/roles/legacy-role.md'), '编辑后的新内容\n', '工作区文件为编辑后内容')
-  assert.equal(fs._files.get(REPO + '/.generated/demo-tpl/roles/legacy-role.md'), '打包快照正文\n', '.generated 打包快照未被改写')
-})
-
-test('打包回退角色同名 create 被拒绝（Codex PR#124 第三轮 P2，评论 3889725486）', async () => {
-  // 迁移角色经打包快照只读回退可见时，roleNameTaken 必须把它计入唯一性校验，
-  // 避免 vwf.roles.create({name:'legacy-role'}) 静默成功创建同名工作区文件。
-  const fs = makeFs({
-    [REPO + '/.generated/demo-tpl/roles/legacy-role.md']: '打包快照正文\n',
-  })
-  const sub = makeSubprocess({ fs })
-  const { handlers } = loadHost({ fs, subprocess: sub, sandboxPolicy })
-  // 角色库列出 legacy-role（打包回退可见）
-  const r = await call(handlers, 'vwf.roles')
-  assert.ok(r.roles.find(x => x.id === 'legacy-role'), '打包回退角色可见')
-  // create 同名 → 必须拒绝
-  const dup = await call(handlers, 'vwf.roles.create', { name: 'legacy-role', content: '尝试覆盖\n' })
-  assert.equal(dup.ok, false)
-  assert.match(dup.errors[0].message, /同名角色/)
-  // 工作区未被静默写入
-  assert.ok(!fs._files.has(REPO + '/dsh/roles/legacy-role.md'), '工作区未被静默写入')
-})
-
-test('打包回退角色删除语义：给出明确提示且不被误删（Codex 第四轮 P2）', async () => {
-  // 回归：此前 vwf.roles.remove 在统计引用前就返回「自定义角色不存在」，界面上
-  // 可点删除却必然失败。打包回退角色的定义来自内置模板角色包（生成产物），
-  // 只能读取不能删除，应给出可行动的明确提示。
-  const fs = makeFs({
-    [REPO + '/.generated/demo-tpl/roles/legacy-role.md']: '打包快照正文\n',
-  })
-  const sub = makeSubprocess({ fs })
-  const { handlers } = loadHost({ fs, subprocess: sub, sandboxPolicy })
-  const rm = await call(handlers, 'vwf.roles.remove', { id: 'legacy-role' })
-  assert.equal(rm.ok, false, '打包回退角色不可删除')
-  assert.match(rm.errors[0].message, /角色包|生成产物/, '提示说明定义来源')
-  assert.ok(!/不存在/.test(rm.errors[0].message), '不再误报「自定义角色不存在」')
-  assert.equal(fs._files.get(REPO + '/.generated/demo-tpl/roles/legacy-role.md'), '打包快照正文\n', '打包快照未被改动')
+  assert.ok(!r.roles.some((x) => x.id === 'legacy-role'), '不再从打包快照读取角色')
+  const g = await call(handlers, 'vwf.roles.get', { id: 'legacy-role' })
+  assert.equal(g.ok, false, '详情不再回退打包快照')
+  // 无同名冲突后，允许用户在工作区自行创建同名自定义角色
+  const created = await call(handlers, 'vwf.roles.create', { name: 'legacy-role', content: '工作区自建正文\n' })
+  assert.equal(created.ok, true, JSON.stringify(created.errors || ''))
+  assert.ok(fs._files.has(REPO + '/dsh/roles/legacy-role.md'), '写入工作区 dsh/roles/')
+  assert.equal(fs._files.get(REPO + '/.generated/demo-tpl/roles/legacy-role.md'), '打包快照正文\n', '.generated 不被改写')
 })
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2105,6 +2059,10 @@ test('WFM-595 R7：Store 补齐异常按失败降级——列表与详情保留�
     business_outcomes: {}, control_events: [], workspace: null,
   }
   const seedKey = LOGICAL_DIR + '/' + encodeURIComponent(rec.logical_run_id) + '.json'
+  const seed = {
+    [seedKey]: JSON.stringify(rec),
+    [DSH_HOME + '/visual-workflow/runs/run-legacy.json']: JSON.stringify({ id: 'run-legacy', status: 'DONE', taskId: rec.task_id, budgetUsed: 2 }),
+  }
 
   // A：第 2 页 ok:false → 补齐失败降级，RPC 正常返回、保留原索引
   {
@@ -2113,9 +2071,10 @@ test('WFM-595 R7：Store 补齐异常按失败降级——列表与详情保留�
       if (input.offset === 0) return { ok: true, attempts: [{ attempt_id: 'a1k1', node: 'impl', kind: 'call', status: 'completed', outcome: 'PASS', retry_kind: 'normal', segment: 1 }], next_offset: 1000 }
       return { ok: false, error: 'injected page failure' }
     }
-    const h = engineEnv(eng, { recordsHost, seed: { [seedKey]: JSON.stringify(rec) } })
+    const h = engineEnv(eng, { recordsHost, seed })
     const list = await call(h.handlers, 'vwf.runs.list', {})
-    assert.ok(Array.isArray(list.runs), '第 2 页 ok:false 不阻断 runs.list（与详情共用 readStore 降级路径）')
+    assert.equal(list.runs[0].rework.index_total, 1)
+    assert.equal(list.runs[0].rework.rework_count, 2)
     const got = await call(h.handlers, 'vwf.logicalRuns.get', { logical_run_id: rec.logical_run_id })
     assert.equal(got.found, true, '第 2 页 ok:false 不阻断 logicalRuns.get')
     assert.equal(got.record.rework.technical_retry_count, 0, '不把前缀当完整证据：补齐未采用')
@@ -2129,30 +2088,41 @@ test('WFM-595 R7：Store 补齐异常按失败降级——列表与详情保留�
       if (input.offset === 0) return { ok: true, attempts: [{ attempt_id: 'a1k1', node: 'impl', kind: 'call', status: 'completed', outcome: 'PASS', retry_kind: 'normal', segment: 1 }], next_offset: 1000 }
       throw new Error('injected page exception')
     }
-    const h = engineEnv(eng, { recordsHost, seed: { [seedKey]: JSON.stringify(rec) } })
+    const h = engineEnv(eng, { recordsHost, seed })
+    const pages = []
+    const key = [...h.fs._files.keys()].find(k => k.endsWith('/dashboard-projection.cjs'))
+    // 子进程替身会将 throw 转为错误回执；在分页回调边界注入真正的 rejected Promise。
+    h.fs._files.set(key, h.fs._files.get(key) + `
+      module.exports.collectAttemptEvidence = (fetch, id) => collectAttemptEvidence(async page => {
+        if (page.offset) throw new Error('second page unavailable')
+        return fetch(page)
+      }, id)`)
+    const spawn = h.sub.spawn.bind(h.sub)
+    h.sub.spawn = spec => {
+      if (spec.argv[1]?.endsWith('/records-host.mjs') && spec.argv[2] === 'list') pages.push(JSON.parse(spec.argv[3]).offset)
+      return spawn(spec)
+    }
     const list = await call(h.handlers, 'vwf.runs.list', {})
-    assert.ok(Array.isArray(list.runs), '第 2 页抛异常不阻断 runs.list（共享 readStore 降级）')
+    assert.equal(list.runs[0].rework.index_total, 1)
     const got = await call(h.handlers, 'vwf.logicalRuns.get', { logical_run_id: rec.logical_run_id })
     assert.equal(got.found, true, '第 2 页抛异常不阻断 logicalRuns.get')
     assert.equal(got.record.rework.index_total, 1, '保留原索引计数')
+    assert.deepEqual(pages, [0, 0], '列表与详情均实际发起补齐')
+    assert.deepEqual(got.record.rework, list.runs[0].rework)
   }
 
   // C：投影不可用（dist 内核未注入）→ runs.list 行不带 dashboard/rework，仍正常返回；详情 rework 为 null
   {
     const eng = makeEngine()
-    const h = engineEnv(eng, { seed: { [seedKey]: JSON.stringify(rec) } })
-    // 只摘除 dashboard-projection 内核（ui-resume 等其余内核不受影响）
-    // 用不含 reworkSummaryOf / collectAttemptEvidence 的旧内核文本替换（模拟旧 dist 投影：
-    // 记录读取能力仍在，仅缺 WFM-595 新增方法）
+    const h = engineEnv(eng, { seed })
+    // 保留实际回载能力，仅移除旧内核没有的两个方法。
     const projKey = [...h.fs._files.keys()].find((k) => k.endsWith('/dashboard-projection.cjs'))
-    h.fs._files.set(projKey, `module.exports = {
-      logicalRunFromDisk: (data) => data,
-      logicalRunPayload: (r) => r,
-      dashboardProjectionOf: () => null,
-      unstartedIsolationRuns: () => [],
-    }`)
+    h.fs._files.set(projKey, h.fs._files.get(projKey) + `
+      delete module.exports.reworkSummaryOf
+      delete module.exports.collectAttemptEvidence`)
     const list = await call(h.handlers, 'vwf.runs.list', {})
-    assert.ok(Array.isArray(list.runs), '投影不可用不阻断 runs.list')
+    assert.equal(list.runs[0].logical_run_id, rec.logical_run_id)
+    assert.equal(list.runs[0].rework, null)
     const got = await call(h.handlers, 'vwf.logicalRuns.get', { logical_run_id: rec.logical_run_id })
     assert.equal(got.found, true, '旧投影内核不阻断 logicalRuns.get')
     assert.equal(got.record.rework, null, '内核缺 reworkSummaryOf 时详情 rework 为 null（按补齐失败降级）')

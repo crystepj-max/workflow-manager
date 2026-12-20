@@ -105,11 +105,17 @@ try {
 
 // ③ 引擎层测试 + 包测试
 console.log('—— ③ 引擎层测试 ——');
+const errOutput = (e) => [e?.stdout, e?.stderr].map((b) => String(b || '')).filter(Boolean).join('\n');
 try {
-  execFileSync(process.execPath, ['--test', '--test-concurrency=2', 'scripts/test/*.test.mjs'], { cwd: root, stdio: 'pipe', shell: true });
+  const engineTestFiles = fs.readdirSync(path.join(root, 'scripts', 'test'))
+    .filter((f) => f.endsWith('.test.mjs'))
+    .sort()
+    .map((f) => path.join('scripts', 'test', f));
+  execFileSync(process.execPath, ['--test', '--test-concurrency=2', ...engineTestFiles], { cwd: root, stdio: 'pipe' });
   pass('引擎层测试全绿');
 } catch (e) {
-  fail(e.stdout ? summarizeTestFailure(e.stdout, '引擎层测试失败') : '引擎层测试失败：' + e.message);
+  const out = errOutput(e);
+  fail(out ? summarizeTestFailure(out, '引擎层测试失败') : '引擎层测试失败：' + e.message);
 }
 // ③′ 包测试：自动发现 packages/* 下所有带 test 脚本的包。
 // 新增包会自动纳入，无需在此登记——此前硬编码单个包名导致
@@ -144,7 +150,8 @@ if (testPackages.length === 0) {
       runInPkg(pkg.scripts.test, pkg.dir);
       pass('包测试全绿：' + pkg.name);
     } catch (e) {
-      fail(e.stdout ? summarizeTestFailure(e.stdout, '包测试失败（' + pkg.name + '）') : '包测试失败（' + pkg.name + '）：' + e.message);
+      const out = errOutput(e);
+      fail(out ? summarizeTestFailure(out, '包测试失败（' + pkg.name + '）') : '包测试失败（' + pkg.name + '）：' + e.message);
     }
   }
 }

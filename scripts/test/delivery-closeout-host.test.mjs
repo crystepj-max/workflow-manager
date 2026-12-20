@@ -2,7 +2,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path, { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -412,4 +413,47 @@ test('D11 远端状态不可确认：按 unknown 受阻不误报成功（CHORE-1
   assert.equal(slot.result.code, 'NEEDS_RECONCILIATION')
   assert.equal(result.pending_manual_close.length, 1)
   rmSync(dir, { recursive: true, force: true })
+})
+
+test('D12 gatherFacts：工作区含 .git 且省略 head 时经既有 gitRunner 解析 head/branch（防无限递归）', () => {
+  const repoDir = mkdtempSync(join(tmpdir(), 'vwf-delivery-git-'))
+  mkdirSync(join(repoDir, '.git'))
+  const calls = []
+  setGitRunner((args, cwd) => {
+    calls.push({ args, cwd })
+    if (args[0] === 'rev-parse' && args[1] === 'HEAD') return { ok: true, stdout: 'deadbeef0123456789' }
+    if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return { ok: true, stdout: 'fix/closeout-recursion' }
+    return { ok: false }
+  })
+  try {
+    const facts = gatherFacts({
+      run_id: 'r-gather-git',
+      candidate_ref: { workspace_path: repoDir },
+    })
+    assert.equal(facts.ok, true)
+    assert.equal(facts.delivery_report.read_only, true)
+    assert.equal(facts.delivery_report.candidate_ref.head, 'deadbeef0123456789')
+    assert.equal(facts.delivery_report.candidate_ref.branch, 'fix/closeout-recursion')
+    assert.equal(
+      facts.delivery_report.candidate_ref.digest,
+      'sha256-' + createHash('sha256').update('deadbeef0123456789').digest('hex'),
+    )
+    assert.equal(facts.git_calls, 2)
+    assert.deepEqual(calls, [
+      { args: ['rev-parse', 'HEAD'], cwd: repoDir },
+      { args: ['rev-parse', '--abbrev-ref', 'HEAD'], cwd: repoDir },
+    ])
+    // 确认 gatherFacts 的 finally 正确恢复了 gitRunner，后续调用不叠加包装
+    const headOnly = gatherFacts({
+      run_id: 'r-gather-git-2',
+      candidate_ref: { workspace_path: repoDir, branch: 'preset-branch' },
+    })
+    assert.equal(headOnly.ok, true)
+    assert.equal(headOnly.delivery_report.candidate_ref.head, 'deadbeef0123456789')
+    assert.equal(headOnly.delivery_report.candidate_ref.branch, 'preset-branch')
+    assert.equal(headOnly.git_calls, 1)
+  } finally {
+    setGitRunner(null)
+    rmSync(repoDir, { recursive: true, force: true })
+  }
 })
