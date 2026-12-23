@@ -8,11 +8,12 @@
 //   也用于源码未变时跳过重建（#179）
 // 单一事实源仍是 src/*.js；本脚本只做形态包装与压缩，不做逻辑转换。
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync, statSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { transformSync } from 'esbuild'
+import { computeJointHash, computeSourceStamp } from '../../../scripts/vwf-build-stamp.mjs'
 
 // 动态闭包必须保持 `return { name, inject?, apply }` 形态。包一层 IIFE 让 esbuild
 // 能缩短局部标识符，再抽出压缩后的函数体。
@@ -118,158 +119,14 @@ function mapClientStylesInsert(src, transform) {
   return src.slice(0, cssStart) + transform(src.slice(cssStart, end)) + src.slice(end)
 }
 
-function quotedDynamicTokenIsConcatenated(src, token) {
-  for (const q of ["'", '"', '`']) {
-    const needle = q + token + q
-    let from = 0
-    while (from < src.length) {
-      const at = src.indexOf(needle, from)
-      if (at < 0) break
-      let j = at + needle.length
-      while (src[j] === ' ' || src[j] === '\n' || src[j] === '\t') j += 1
-      if (src[j] === '+') return true
-      from = at + 1
-    }
-  }
-  return false
-}
-
-// 仅动态 client：整词同步缩短 --vwf-* 颜色变量（定义与引用同一映射）；
-// 源码字面量不动，静态 dist/client.js 仍保留原名。
-function shortenDynamicCssTokens(src) {
-  if (quotedDynamicTokenIsConcatenated(src, '--vwf-')) {
-    console.warn('dynamic client vwf tokens kept: concatenated')
-    return src
-  }
-  const tokens = new Set()
-  const mark = '--vwf-'
-  for (let from = 0; ;) {
-    const at = src.indexOf(mark, from)
-    if (at < 0) break
-    let j = at + mark.length
-    while (isIdentChar(src[j])) j += 1
-    if (j > at + mark.length) tokens.add(src.slice(at, j))
-    from = Math.max(j, at + mark.length)
-  }
-  const alphabet = 'abcdefghijklmnopqrstuvwxyz'
-  const pairs = []
-  let n = 0
-  for (const token of [...tokens].sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0))) {
-    if (quotedDynamicTokenIsConcatenated(src, token)) continue
-    while (n < alphabet.length * 26) {
-      const short = '--' + alphabet[Math.floor(n / 26)] + alphabet[n % 26]
-      n += 1
-      if (src.includes(short)) continue
-      pairs.push([token, short])
-      break
-    }
-  }
-  let out = src
-  for (const [token, short] of pairs) {
-    let next = ''
-    for (let i = 0; i < out.length;) {
-      const at = out.indexOf(token, i)
-      if (at < 0) { next += out.slice(i); break }
-      const prev = at > 0 ? out[at - 1] : ''
-      const after = out[at + token.length] || ''
-      if (isIdentChar(prev) || isIdentChar(after)) {
-        next += out.slice(i, at + 1)
-        i = at + 1
-        continue
-      }
-      next += out.slice(i, at) + short
-      i = at + token.length
-    }
-    out = next
-  }
-  if (pairs.length) console.log('dynamic client vwf tokens shortened:', pairs.length)
-  return out
-}
-
-function prepareClientDynamicSource(src) {
-  // 协议键（reasoningEffort 等字段名、RPC/DSL/落盘契约、翻译键）保持原样；
-  // 仅压缩 CSS、安全替换颜色/小数字面量并同步缩短 --vwf-* 变量（源码字面量不动）。
-  return shortenDynamicCssTokens(mapClientStylesInsert(minifyCssInStylesInsert(src), shrinkClientCssLiterals))
-}
-
-// dist 侧类名同步缩短：样式选择器与 DOM/查询字符串一起改名（同一映射），保证
-// 规则仍能匹配实际节点。仅作用于压缩后的 client 产物，源码与测试引用不受影响。
-function collectClientVwfClasses(minified) {
-  const found = new Set()
-  const re = /vwf-[a-z0-9-]+/g
-  let m
-  while ((m = re.exec(minified))) found.add(m[0])
-  // CSS 变量 --vwf-* 不是类名，必须排除
-  let list = [...found].filter((t) => !minified.includes('--' + t))
-  // SVG 片段引用（url(#id) / id 键值与运行时拼接的 '-sel'/'-fail'/'-tech'）不是类名：
-  // 改名会让 marker-end 解析不到同一 SVG 内的 marker（连线丢方向箭头），整体保留。
-  // 识别不依赖压缩写法：只要 id 以「id 键 + 任意空白 + 引号」出现（esbuild 前后的
-  // id:"…" / id: '…' / id = "…" 都覆盖），或被 url(#id) / url(#id… + 拼接 引用，即保留。
-  const idKeyRe = new RegExp('id\\s*[:=]\\s*["\']', 'g')
-  for (const t of found) {
-    const idLit = new RegExp('id\\s*[:=]\\s*["\']' + t + '["\']')
-    if (minified.includes('url(#' + t) || idLit.test(minified)) list = list.filter((x) => x !== t)
-  }
-  // 运行时拼接基名（url(#vwf-arrow' + …'-sel' 等）也要保留：出现 url(#vwf-arrow 加
-  // 字符串拼接即可断定它是 SVG id，而非常规类名。
-  if (/url\(#vwf-arrow["']?\s*\+/.test(minified)) list = list.filter((x) => x !== 'vwf-arrow')
-  return list.sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0))
-}
-
-function shortenClientVwfClasses(minified) {
-  const tokens = collectClientVwfClasses(minified)
-  const alphabet = 'abcdefghijklmnopqrstuvwxyz'
-  const pairs = []
-  let n = 0
-  for (const token of tokens) {
-    while (n < alphabet.length * alphabet.length) {
-      const short = 'w' + alphabet[Math.floor(n / 26)] + alphabet[n % 26]
-      n += 1
-      // 短名不得作为独立标识符出现在产物中（防误伤其余文本）
-      if (new RegExp('\\b' + short + '\\b').test(minified)) continue
-      pairs.push([token, short])
-      break
-    }
-  }
-  let out = minified
-  for (const [token, short] of pairs) {
-    // 整词替换：vwf-xxx 后不接标识符字符时才算类名（不吃 vwf-xxx-y 的前缀）
-    out = out.replace(new RegExp(token + '(?![a-zA-Z0-9-])', 'g'), short)
-  }
-  if (pairs.length) console.log('client vwf classes shortened:', pairs.length, 'of', tokens.length)
-  // 断言 1：每个被缩短的类名在产物中不再出现，且对应短名存在
-  for (const [token, short] of pairs) {
-    if (new RegExp('\\b' + token + '(?![a-zA-Z0-9-])').test(out)) throw new Error('类名未同步：' + token)
-    if (!out.includes(short)) throw new Error('短名缺失：' + short)
-  }
-  // 断言 2：SVG 侧完整性——产物内每个 url(#id) 引用的 id 都必须在同一产物中定义，
-  // 且四个 arrow 变体（运行时拼接 -sel/-fail/-tech）的 id 全部保留原名并可解析。
-  // id 定义形态覆盖 id:"…" / id: '…' / id="…"（压缩前后）。运行时拼接基名
-  // （url(#vwf-arrow' + …）与其全部四个后缀 id 都强制核验。
-  const definedIds = new Set([...out.matchAll(/id\s*[:=]\s*["']([a-zA-Z0-9-]+)["']/g)].map((m) => m[1]))
-  for (const m of out.matchAll(/url\(#([a-zA-Z0-9-]+)\)/g)) {
-    if (!definedIds.has(m[1])) throw new Error('SVG 引用悬空：url(#' + m[1] + ') 无同产物 id 定义')
-  }
-  if (/url\(#vwf-arrow["']?\s*\+/.test(out)) {
-    for (const id of ['vwf-arrow', 'vwf-arrow-sel', 'vwf-arrow-fail', 'vwf-arrow-tech']) {
-      if (!definedIds.has(id)) throw new Error('运行时拼接的 SVG marker id 缺定义：' + id)
-    }
-  }
-  for (const id of ['vwf-dots']) {
-    if (out.includes('url(#' + id) && !definedIds.has(id)) throw new Error('SVG pattern id 丢失：' + id)
-  }
-  return out
-}
-
 function minifyDynamicClosure(src) {
-  const prepared = src.includes('--vwf-') ? prepareClientDynamicSource(src) : minifyCssInStylesInsert(src)
-  const minified = src.includes('--vwf-') ? shortenClientVwfClasses(prepared) : prepared
-  const wrapped = 'export default (function () {\n' + minified + '\n})();\n'
-  // charset:'utf8'：默认 ascii 会把中文展开成 \uXXXX（每字 6 字节 vs UTF-8 3 字节），
-  // 动态载荷白涨 ~7KB。产物全程以 UTF-8 文本读写（粘贴 / fs 读取 / vm 求值），无二次转码。
+  const prepared = minifyCssInStylesInsert(src)
+  const wrapped = 'export default (function () {\n' + prepared + '\n})();\n'
+  // charset:'utf8'：默认 ascii 会把中文展开成 \uXXXX（每字 6 字节 vs UTF-8 3 字节）。
+  // 产物全程以 UTF-8 文本读写（粘贴 / fs 读取 / vm 求值），无二次转码。
   const out = transformSync(wrapped, { minify: true, legalComments: 'none', target: 'es2020', charset: 'utf8' }).code
   const m = out.match(/\(function\(\)\{([\s\S]*)\}\)\(\);?\s*(?:export\{[^}]*\}|export default|$)/)
-    || out.match(/function\(\)\{([\s\S]*)\}\(\);?\s*(?:export\{[^}]*\}|export default|$)/)
+    || out.match(/function\(\)\{([\s\S]*)\}\)\(\);?\s*(?:export\{[^}]*\}|export default|$)/)
   if (!m) throw new Error('esbuild 压缩结果无法抽出动态闭包体')
   const body = m[1].trim()
   if (!/^return\{/.test(body) && !/^return\s+\{/.test(body)) {
@@ -321,6 +178,12 @@ const outcomePresetsSrc = join(root, '..', '..', 'docs', 'design', 'outcome-pres
 const dashboardProjectionSrc = join(root, '..', '..', 'scripts', 'dashboard-projection.cjs')
 const localesSrc = join(root, 'locales')
 const rolesSrc = join(root, '..', '..', 'dsh', 'roles')
+const pluginPackageJsonSrc = join(root, 'package.json')
+const nodeProviderRoutesSrc = join(repoRoot, 'scripts', 'node-provider-routes.mjs')
+const nodeIsolationHostSrc = join(repoRoot, 'scripts', 'node-isolation-host.mjs')
+const workspaceIsolationSrc = join(repoRoot, 'scripts', 'workspace-isolation.mjs')
+const workspaceIsolationHostHelpersSrc = join(repoRoot, 'scripts', 'workspace-isolation-host-helpers.mjs')
+const sha256PureSrc = join(root, 'scripts', 'sha256-pure.mjs')
 
 // 静态 bundle 的 14 个 .cjs 内核：同一张表同时驱动 dist 复制与 host-entry
 // __VWF_KERNELS__ 的静态 require 注入，避免清单与产物漂移。JSON/MD 资产不走内核。
@@ -371,56 +234,10 @@ const nodeProviderWorkerBody = readFileSync(nodeProviderWorkerSrc, 'utf8')
 const nodeProviderProxyBody = readFileSync(nodeProviderProxySrc, 'utf8')
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex')
 const listNames = (dir, ext) => readdirSync(dir).filter((n) => n.endsWith(ext)).sort()
-// 目录级输入按「文件名 + 大小 + 修改时间」聚合：改名、增删文件、改内容都能被捕获。
-// 这里刻意不读文件内容（#179）：本机实测逐个 readFileSync 这些小文件要 1.6 秒
-// （每个 open 约 0.1 秒），而 statSync 几乎零成本；文件一旦被改写，mtime 必然变化。
-// 万一遇到「内容改了但 mtime 未变」的极端情况，可用 --force 强制重建兜底。
-const dirStamp = (dir, ext) =>
-  sha256(
-    listNames(dir, ext)
-      .map((n) => {
-        const st = statSync(join(dir, n))
-        return `${n}:${st.size}:${st.mtimeMs}`
-      })
-      .join('|'),
-  )
+// 源码输入清单与 check-dist-fresh 共用同一实现：文件内容哈希 + locales/roles 内容目录戳 +
+// 运行链递归传递依赖，避免两边清单漂移。
 const stamp = {
-  repoRoot: sha256(repoRoot),
-  host: sha256(hostBody),
-  client: sha256(clientBody),
-  roleLibrary: sha256(roleLibraryBody),
-  projectionCore: sha256(projectionCoreBody),
-  roleManifest: sha256(roleManifestBody),
-  formalArtifacts: sha256(formalArtifactsBody),
-  attemptLedger: sha256(attemptLedgerBody),
-  validateCore: sha256(validateCoreBody),
-  schemaProtocolCore: sha256(schemaProtocolCoreBody),
-  evaluationBaseline: sha256(evaluationBaselineBody),
-  uiResume: sha256(uiResumeBody),
-  stateRecoveryCore: sha256(stateRecoveryCoreBody),
-  artifactManifest: sha256(artifactManifestBody),
-  nodeProviderCore: sha256(nodeProviderCoreBody),
-  nodeIsolationHostClient: sha256(nodeIsolationHostClientBody),
-  nodeModelPolicy: sha256(readFileSync(nodeModelPolicySrc)),
-  nodeIsolation: sha256(nodeIsolationBody),
-  nodeArtifacts: sha256(nodeArtifactsBody),
-  exploreHandoff: sha256(exploreHandoffBody),
-  exploreHandoffTemplate: sha256(exploreHandoffTemplateBody),
-  nodeIsolationLauncher: sha256(nodeIsolationLauncherBody),
-  cwfValidate: sha256(cwfValidateBody),
-  nodeIsolationSchema: sha256(nodeIsolationSchemaBody),
-  handoffSchema: sha256(handoffSchemaBody),
-  structuredOutput: sha256(structuredOutputBody),
-  outcomePresets: sha256(outcomePresetsBody),
-  dashboardProjection: sha256(dashboardProjectionBody),
-  nodeProviderWorker: sha256(nodeProviderWorkerBody),
-  nodeProviderProxy: sha256(nodeProviderProxyBody),
-  nodeProviderBridgeAdapter: sha256(readFileSync(bridgeAdapterSrc)),
-  nodeProviderBridgeProtocol: sha256(readFileSync(bridgeProtocolSrc)),
-  locales: dirStamp(localesSrc, '.json'),
-  roles: dirStamp(rolesSrc, '.md'),
-  // 打包脚本自身也计入：改了包装/压缩逻辑后产物必须重建
-  builder: sha256(readFileSync(selfPath, 'utf8')),
+  ...computeSourceStamp({ repoRoot, pluginRoot: root, builderPath: selfPath }),
   builtAt: new Date().toISOString(),
 }
 
@@ -430,6 +247,8 @@ const stamp = {
 const requiredArtifacts = [
   join(dist, 'host-entry.mjs'),
   join(dist, 'client.js'),
+  join(dist, 'host-runtime.js'),
+  join(dist, 'client-runtime.js'),
   join(dist, 'formal-artifacts.cjs'),
   join(dist, 'attempt-ledger.cjs'),
   join(dist, 'validate-core.cjs'),
@@ -488,6 +307,7 @@ if (!force && distUpToDate()) {
 }
 
 mkdirSync(dist, { recursive: true })
+rmSync(join(dist, '.src-stamp.json'), { force: true })
 
 // 先完成全部复制（尤其 14 个 .cjs 内核），再写生成的入口与压缩产物；
 // .src-stamp.json 最后落盘，确保 stamp 只在全部产物就绪后才出现。
@@ -572,10 +392,22 @@ const minifiedClientShell = transformSync(staticClientShell, {
   target: 'es2020',
   charset: 'utf8',
 }).code.trimEnd()
+const runtimeStartMark = 'return module.exports=(function(){'
+const runtimeEndMark = '})(),module.exports}});'
+const runtimeStart = minifiedClientShell.indexOf(runtimeStartMark)
+const runtimeEnd = minifiedClientShell.lastIndexOf(runtimeEndMark)
+if (runtimeStart < 0 || runtimeEnd <= runtimeStart) {
+  throw new Error('静态 client 产物中未找到可抽取的客户端运行时闭包')
+}
+const clientRuntimeBody = minifiedClientShell.slice(runtimeStart + runtimeStartMark.length, runtimeEnd) + '\n'
+if (!/^return\{/.test(clientRuntimeBody)) {
+  throw new Error('客户端运行时闭包不是 return {...}：' + clientRuntimeBody.slice(0, 60))
+}
 writeFileSync(
   join(dist, 'client.js'),
   `// 由 scripts/build-bundle.mjs 生成——勿手改；源：src/client.js\n` + minifiedClientShell + '\n'
 )
+writeFileSync(join(dist, 'client-runtime.js'), clientRuntimeBody)
 
 mkdirSync(join(dist, 'dynamic'), { recursive: true })
 // 动态产物头部注入（backlog dev-plugin-sync-gap 方案 A）：cordis 动态沙箱不注入
@@ -594,60 +426,197 @@ const DYN_HOST_PRELUDE = [
   // structuredClone is not defined，与 LOC-015 交付中的沙箱守卫同一问题域）。
   'if (typeof globalThis.structuredClone === "undefined") { globalThis.structuredClone = function structuredClone(value) { return value === undefined ? undefined : JSON.parse(JSON.stringify(value)); }; }',
 ].join('\n') + '\n'
-const dynHost = DYN_HOST_PRELUDE + minifyDynamicClosure(hostBody)
-const dynClient = minifyDynamicClosure(clientBody)
+const hostRuntime = DYN_HOST_PRELUDE + minifyDynamicClosure(hostBody)
+writeFileSync(join(dist, 'host-runtime.js'), hostRuntime)
+
+const jointHash = computeJointHash(stamp)
+const hostRuntimeSha256 = sha256(hostRuntime)
+const clientRuntimeSha256 = sha256(clientRuntimeBody)
+const hostRuntimePath = join(dist, 'host-runtime.js')
+const clientRuntimePath = join(dist, 'client-runtime.js')
+const sha256PureBody = readFileSync(sha256PureSrc, 'utf8')
+  .replace(/^\/\/.*(?:\r?\n|$)/gm, '')
+  .replace(/^export\s+/gm, '')
+  .trim()
+
+function buildThinHostLoader() {
+  return [
+    `const EXPECTED_JOINT_HASH = ${JSON.stringify(jointHash)};`,
+    `const HOST_RUNTIME_SHA256 = ${JSON.stringify(hostRuntimeSha256)};`,
+    `const CLIENT_RUNTIME_SHA256 = ${JSON.stringify(clientRuntimeSha256)};`,
+    `const HOST_RUNTIME_PATH = ${JSON.stringify(hostRuntimePath)};`,
+    `const CLIENT_RUNTIME_PATH = ${JSON.stringify(clientRuntimePath)};`,
+    sha256PureBody,
+    `const __vwfReadRuntime = async (fs, path) => {`,
+    `  if (!fs) throw new Error("vwf thin loader: fs 服务不可用");`,
+    `  const target = typeof fs.resolve === "function" ? await fs.resolve(path) : path;`,
+    `  return fs.readText(target);`,
+    `};`,
+    `return {`,
+    `  name: "visual-workflow-host",`,
+    `  inject: ["fs", "subagents"],`,
+    `  async apply(ctx) {`,
+    `    let disposed = false;`,
+    `    try {`,
+    `      if (!ctx || typeof ctx.on !== "function") throw new Error("ctx.on 不可用");`,
+    `      ctx.on("dispose", () => { disposed = true; });`,
+    `    } catch (error) {`,
+    `      const detail = error && error.message ? error.message : String(error);`,
+    `      if (typeof console !== "undefined" && console.error) console.error("[vwf thin loader] 注册 dispose 监听失败，拒绝激活宿主：" + detail);`,
+    `      throw new Error("vwf thin loader: 注册 dispose 监听失败，拒绝激活宿主运行时：" + detail);`,
+    `    }`,
+    `    if (disposed) return;`,
+    `    const fs = ctx && typeof ctx.get === "function" ? ctx.get("fs") : undefined;`,
+    `    if (!fs) throw new Error("vwf thin loader: fs 服务不可用，拒绝加载宿主运行时");`,
+    `    let hostCode, clientCode;`,
+    `    try {`,
+    `      hostCode = await __vwfReadRuntime(fs, HOST_RUNTIME_PATH);`,
+    `      clientCode = await __vwfReadRuntime(fs, CLIENT_RUNTIME_PATH);`,
+    `    } catch (error) {`,
+    `      if (disposed) return;`,
+    `      throw new Error("vwf thin loader: 读取运行时文件失败：" + (error && error.message ? error.message : String(error)));`,
+    `    }`,
+    `    if (disposed) return;`,
+    `    if (typeof hostCode !== "string" || typeof clientCode !== "string") throw new Error("vwf thin loader: 运行时文件内容不是文本");`,
+    `    const hostActual = sha256Hex(hostCode);`,
+    `    if (hostActual !== HOST_RUNTIME_SHA256) throw new Error("vwf thin loader: host-runtime SHA-256 不匹配 expected=" + HOST_RUNTIME_SHA256.slice(0, 12) + " actual=" + hostActual.slice(0, 12));`,
+    `    const clientActual = sha256Hex(clientCode);`,
+    `    if (clientActual !== CLIENT_RUNTIME_SHA256) throw new Error("vwf thin loader: client-runtime SHA-256 不匹配 expected=" + CLIENT_RUNTIME_SHA256.slice(0, 12) + " actual=" + clientActual.slice(0, 12));`,
+    `    const pinnedClientCode = clientCode;`,
+    `    const pinnedClientSha256 = clientActual;`,
+    `    if (disposed) return;`,
+    `    if (!harness || typeof harness.handle !== "function") throw new Error("vwf thin loader: harness.handle 不可用");`,
+    `    harness.handle("vwf.dev.clientBundle", (args) => {`,
+    `      if (!args || args.jointHash !== EXPECTED_JOINT_HASH || args.expectedHash !== CLIENT_RUNTIME_SHA256) {`,
+    `        throw new Error("vwf.dev.clientBundle: jointHash/expectedHash 不匹配，拒绝返回客户端运行时");`,
+    `      }`,
+    `      return { jointHash: EXPECTED_JOINT_HASH, sha256: pinnedClientSha256, code: pinnedClientCode };`,
+    `    });`,
+    `    if (disposed) return;`,
+    `    const factory = new Function("ctx", "harness", "__VWF_PLUGIN_ROOT__", "__VWF_REPO_ROOT__", "process", "return (() => {\\n" + hostCode + "\\n})();");`,
+    `    const plugin = factory(ctx, harness, undefined, undefined, typeof process === "undefined" ? undefined : process);`,
+    `    if (!plugin || typeof plugin.apply !== "function") throw new Error("vwf thin loader: host-runtime 未返回可挂载插件");`,
+    `    if (disposed) return;`,
+    `    return await plugin.apply(ctx);`,
+    `  }`,
+    `};`,
+  ].join('\n') + '\n'
+}
+
+function buildThinClientLoader() {
+  return [
+    `const EXPECTED_JOINT_HASH = ${JSON.stringify(jointHash)};`,
+    `const CLIENT_RUNTIME_SHA256 = ${JSON.stringify(clientRuntimeSha256)};`,
+    sha256PureBody,
+    `return {`,
+    `  name: "visual-workflow-client",`,
+    `  inject: ["slots", "timer"],`,
+    `  apply(ctx) {`,
+    `    let disposed = false;`,
+    `    const logError = (message, error) => {`,
+    `      if (typeof console === "undefined" || !console.error) return;`,
+    `      if (error !== undefined) console.error("[vwf thin loader] " + message, error);`,
+    `      else console.error("[vwf thin loader] " + message);`,
+    `    };`,
+    `    const showError = (message, expectedShort, actualShort) => {`,
+    `      if (disposed) return;`,
+    `      const expected = expectedShort || CLIENT_RUNTIME_SHA256.slice(0, 12);`,
+    `      const actual = actualShort || "无";`,
+    `      const text = "工作流插件加载失败：完整性校验未通过。期望 " + expected + "，实际 " + actual + "。";`,
+    `      const detail = message ? " " + message : "";`,
+    `      logError(text + detail);`,
+    `      if (typeof React === "undefined") return;`,
+    `      const Card = () => React.createElement("div", { "data-vwf-loader-error": "true", style: { margin: "16px", padding: "14px 16px", border: "2px solid #c62828", borderRadius: "8px", background: "#fff5f5", color: "#8b0000", font: "14px/1.5 system-ui, sans-serif" } }, React.createElement("div", { style: { fontWeight: 700, marginBottom: "6px" } }, "工作流插件加载失败（完整性校验未通过）"), React.createElement("div", null, text), detail ? React.createElement("div", { style: { marginTop: "6px", wordBreak: "break-all" } }, detail) : null);`,
+    `      const slots = ctx && typeof ctx.get === "function" ? ctx.get("slots") : undefined;`,
+    `      if (slots && typeof slots.register === "function") {`,
+    `        try {`,
+    `          const register = () => slots.register({ name: "settings.section", id: "workflow-visual-loader-error", order: 25, label: "工作流" }, Card);`,
+    `          if (typeof slots.inject === "function") slots.inject("settings.section", register);`,
+    `          else register();`,
+    `        } catch (error) {`,
+    `          logError("注册错误卡片失败", error);`,
+    `        }`,
+    `      }`,
+    `    };`,
+    `    try {`,
+    `      if (!ctx || typeof ctx.on !== "function") throw new Error("ctx.on 不可用");`,
+    `      ctx.on("dispose", () => { disposed = true; });`,
+    `    } catch (error) {`,
+    `      const detail = error && error.message ? error.message : String(error);`,
+    `      logError("注册 dispose 监听失败，拒绝加载客户端运行时：" + detail, error);`,
+    `      showError("注册 dispose 监听失败：" + detail, CLIENT_RUNTIME_SHA256.slice(0, 12), "无");`,
+    `      return;`,
+    `    }`,
+    `    if (disposed) return;`,
+    `    if (typeof host === "undefined" || !host || typeof host.call !== "function") {`,
+    `      showError("host.call 不可用", CLIENT_RUNTIME_SHA256.slice(0, 12), "无");`,
+    `      return;`,
+    `    }`,
+    `    let pending;`,
+    `    try {`,
+    `      pending = host.call("vwf.dev.clientBundle", { jointHash: EXPECTED_JOINT_HASH, expectedHash: CLIENT_RUNTIME_SHA256 });`,
+    `    } catch (error) {`,
+    `      showError("host.call 失败：" + (error && error.message ? error.message : String(error)), CLIENT_RUNTIME_SHA256.slice(0, 12), "无");`,
+    `      return;`,
+    `    }`,
+    `    return Promise.resolve(pending).then((res) => {`,
+    `      if (disposed) return;`,
+    `      if (!res || typeof res !== "object") { showError("宿主返回为空", CLIENT_RUNTIME_SHA256.slice(0, 12), "无"); return; }`,
+    `      if (res.jointHash !== EXPECTED_JOINT_HASH) { showError("jointHash 不匹配", EXPECTED_JOINT_HASH, String(res.jointHash || "无")); return; }`,
+    `      if (typeof res.code !== "string") { showError("宿主未返回客户端运行时代码", CLIENT_RUNTIME_SHA256.slice(0, 12), "无"); return; }`,
+    `      const actual = sha256Hex(res.code);`,
+    `      if (actual !== CLIENT_RUNTIME_SHA256) { showError("client-runtime SHA-256 不匹配", CLIENT_RUNTIME_SHA256.slice(0, 12), actual.slice(0, 12)); return; }`,
+    `      if (res.sha256 !== undefined && res.sha256 !== actual) { showError("宿主返回哈希字段不一致", CLIENT_RUNTIME_SHA256.slice(0, 12), actual.slice(0, 12)); return; }`,
+    `      if (disposed) return;`,
+    `      let plugin;`,
+    `      try {`,
+    `        const factory = new Function("React", "console", "styles", "host", "process", "Buffer", res.code);`,
+    `        plugin = factory(React, console, styles, host, typeof process === "undefined" ? undefined : process, typeof Buffer === "undefined" ? undefined : Buffer);`,
+    `      } catch (error) {`,
+    `        showError("client-runtime 求值失败：" + (error && error.message ? error.message : String(error)), CLIENT_RUNTIME_SHA256.slice(0, 12), actual.slice(0, 12));`,
+    `        return;`,
+    `      }`,
+    `      if (!plugin || typeof plugin.apply !== "function") { showError("client-runtime 未返回可挂载插件", CLIENT_RUNTIME_SHA256.slice(0, 12), actual.slice(0, 12)); return; }`,
+    `      if (disposed) return;`,
+    `      try { return plugin.apply(ctx); } catch (error) { showError("client-runtime apply 失败：" + (error && error.message ? error.message : String(error)), CLIENT_RUNTIME_SHA256.slice(0, 12), actual.slice(0, 12)); }`,
+    `    }, (error) => {`,
+    `      if (!disposed) showError("host.call 失败：" + (error && error.message ? error.message : String(error)), CLIENT_RUNTIME_SHA256.slice(0, 12), "无");`,
+    `    });`,
+    `  }`,
+    `};`,
+  ].join('\n') + '\n'
+}
+
+const dynHost = buildThinHostLoader()
+const dynClient = buildThinClientLoader()
 writeFileSync(join(dist, 'dynamic', 'host.js'), dynHost)
 writeFileSync(join(dist, 'dynamic', 'client.js'), dynClient)
 const hostBytes = Buffer.byteLength(dynHost)
 const clientBytes = Buffer.byteLength(dynClient)
-// 载荷预算属于「一次 cordis_define 的粘贴总量」（host + client 同时携带），
-// 而不是每半各自的 80KiB：两半天然失衡（client 远大于 host），固定每半上限会在
-// 总量仍有余量时先撞线（#74 UAT-02 结果条：client 84KB + host 62KB = 146KB，
-// 低于合计预算却被拒）。#80-r2 + LOC-001 V2 合并后实测合计 168.5KB，由 160KiB
-// 上调至 176KiB（实证 ~184KB 一次转写可行；超限后应优先瘦身，不要继续推高）。
-// LOC-017 集成闸门宿主编排并入后上调至 184KiB（决策 1：载体=产品运行时宿主编排，
-// 宿主半不可省；client 瘦身仍应优先于继续推高）。
-// LOC-014 模型覆盖层（host 合成单点 + RPC 三端点 + 模板库最小覆盖对话框）并入后上调至 188KiB，
-// 与 tests/static-bundle.test.mjs 预算保持一致。UAT 反馈轮（未保存退出/清除确认弹窗 + 沿用默认带值）后上调至 189KiB。
-// LOC-021 异源档位三态（校验内核档位判定 + 运行时日志档位/角色口径 + 编辑器三档选择器与中英文案）并入后上调至 190KiB。
-// LOC-030 统一受阻生命周期（终止描述派生 + 宿主描述优先映射/恢复入口 + 看板受阻口径）原按人工裁决
-// 上调至 192KiB；与已并入的 LOC-027（190→198KiB）取较高者，避免相对已合并状态收紧闸门。
-// LOC-027 评价基线冻结闸门（宿主编排：[eb-freeze] 观察/检查点中止/恢复/核验；纯逻辑已分流
-// dist/evaluation-baseline.cjs 内核）并入后上调至 198KiB。
-// LOC-031 技术重试/超时/无进展循环限制（JSON 技术预算策略 + 运行时计数器 + 快照续跑）并入后，
-// LOC-030 与 LOC-031 合并终态实测 host 102481 + client 101610 = 204091B（199.31KiB），
-// 上调至 200KiB（人工裁决：全部 P0 任务并入后按终态实测一次性定值）。
-// LOC-032 受管理外部操作账本（vwf.operations.* 四端点 + operationsHostCall 进程边界；
-// 账本/适配器逻辑在 scripts/operations-host.mjs 内核，不经动态载荷）并入未推高预算。
-// LOC-032 操作账本宿主接线（operationsHostCall 进程边界）与 LOC-031 并入后终态实测
-// host 103804 + client 101610 = 205414B（200.6KiB）超 200KiB，按人工裁决先例
-// 「全部 P0 任务并入后按终态实测一次性定值」上调至 208KiB（含 LOC-033 并入余量）。
-// FEAT-84 编排台工作流模板编辑器（三段布局 + 步骤定位 + 连接清单 + 渐进披露 + 窄屏切换 +
-// 工作区语义 token + 独立滚动收口）并入后终态实测 host 109822 + client 121816 = 231638B
-// （226.21KiB）：上述 208KiB 中留给 LOC-033 的余量已先被 host 侧后续合并
-// （103804→109822）吃掉，本任务 client 侧净增 20206B，按同一「上限按实测值定值」口径
-// 上调至 232KiB，余量 5.8KiB 供同改 client 半的 FEAT-85 / FEAT-86 并入；
-// 两任务并入后按各自终态实测再评估，余量不足时先瘦身。
-// 新增载荷仍应优先瘦身，不要继续推高。
-// 2026-10-20 按产品负责人决定维持 284KiB；完成 S-2b 相关重复逻辑收敛后，实测总量
-// host 116184 + client 174079 = 290263B，余量 553B。后续新增仍须先瘦身并通过此闸门。
-// 2026-12-20 #405/性能批次（WFM-1422~1426 + 8367255）并入后实测 292343B 超 284KiB；
-// CI 不跑 build 未能提前暴露。按 FIX-65 先例「上限按终态实测定值，新增载荷优先瘦身」
-// 上调至 286KiB；瘦身专项另行立卡。
-const PAYLOAD_LIMIT = 286 * 1024
-if (hostBytes + clientBytes > PAYLOAD_LIMIT) {
-  console.error(`dynamic 载荷超限：host ${hostBytes} + client ${clientBytes} = ${hostBytes + clientBytes}/${PAYLOAD_LIMIT}`)
+// 薄加载器硬预算：动态载荷只包含校验加载器与内嵌纯 JS SHA-256。
+const THIN_LOADER_LIMIT = 16 * 1024
+if (hostBytes + clientBytes > THIN_LOADER_LIMIT) {
+  console.error(`dynamic 载荷超限：host ${hostBytes} + client ${clientBytes} = ${hostBytes + clientBytes}/${THIN_LOADER_LIMIT}`)
   try { rmSync(join(dist, '.src-stamp.json'), { force: true }) } catch (e) { /* 无 stamp 可删 */ }
   process.exit(1)
 }
 // 体积闸门必须在写 stamp 之前：否则超限构建留下的 stamp 会让下一次构建「源码未变，跳过」
 // 从而绕过闸门（审查 R5-①）。stamp 在体积校验通过后统一写入。
-writeFileSync(join(dist, '.src-stamp.json'), JSON.stringify(stamp, null, 2) + '\n')
+const finalStamp = {
+  ...stamp,
+  jointHash,
+  hostRuntimeSha256,
+  clientRuntimeSha256,
+}
+writeFileSync(join(dist, '.src-stamp.json'), JSON.stringify(finalStamp, null, 2) + '\n')
 
 console.log('built:', join(dist, 'host-entry.mjs'))
 console.log('built:', join(dist, 'client.js'))
+console.log('built:', join(dist, 'host-runtime.js'))
+console.log('built:', join(dist, 'client-runtime.js'))
 console.log('built:', join(dist, 'projection-core.cjs'))
 console.log('built:', join(dist, 'locales'))
 console.log('built:', join(dist, 'dynamic/host.js'))
-console.log('dynamic host:', hostBytes, 'client:', clientBytes)
+console.log('dynamic host:', hostBytes, 'client:', clientBytes, 'total:', hostBytes + clientBytes, '/', THIN_LOADER_LIMIT)
+console.log('jointHash:', jointHash)
 console.log('stamp:', stamp.host.slice(0, 12), stamp.client.slice(0, 12))

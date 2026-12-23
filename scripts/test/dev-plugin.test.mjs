@@ -25,6 +25,7 @@ import {
   resolveWindowsCommand,
   resolveWindowsNodeShim,
 } from '../dev-plugin.mjs'
+import { computeJointHash } from '../vwf-build-stamp.mjs'
 
 const scriptPath = fileURLToPath(new URL('../dev-plugin.mjs', import.meta.url))
 // 测试用固定端口而非真实 9527：避免测试结果依赖本机该端口当下是否空闲。
@@ -471,6 +472,100 @@ test('stop --task：登记「已停用注销」；--unresolved 如实记录停�
   }
 })
 
+test('stop --all：正式组合包存在且当前无 stamp 时仍先停机，不被构建/版本校验阻断', () => {
+  const root = mkdtempSync(join(tmpdir(), 'vwf-dev-plugin-stopall-nostamp-'))
+  try {
+    const { tempRepo, tempScriptPath } = createIsolatedRepoRoot(root, 'repo')
+    rmSync(join(tempRepo, 'packages', 'dsh-visual-workflow', 'dist', '.src-stamp.json'), { force: true })
+    const devHome = join(root, 'dev-home')
+    const profileDir = join(devHome, 'profiles', 'web')
+    mkdirSync(profileDir, { recursive: true })
+    writeFileSync(
+      join(profileDir, 'package.json'),
+      JSON.stringify({ dependencies: { 'dsh-visual-workflow': 'file:local' } }, null, 2),
+    )
+    const result = spawnSync(process.execPath, [tempScriptPath, 'stop', '--all'], {
+      encoding: 'utf8',
+      env: baseEnv({
+        VWF_DEV_DSH_HOME: devHome,
+        VWF_PRODUCT_DSH_HOME: join(root, 'product-home'),
+      }),
+    })
+    assert.equal(result.status, 0, result.stderr)
+    assert.match(result.stdout, /未停止|开发 DSH 已停止/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('stop --task：已有激活登记时保留原插件名称，不依赖当前 stamp 或构建校验', () => {
+  const root = mkdtempSync(join(tmpdir(), 'vwf-dev-plugin-stop-nostamp-'))
+  try {
+    const { tempRepo, tempScriptPath } = createIsolatedRepoRoot(root, 'repo')
+    rmSync(join(tempRepo, 'packages', 'dsh-visual-workflow', 'dist', '.src-stamp.json'), { force: true })
+    const devHome = join(root, 'dev-home')
+    const profileDir = join(devHome, 'profiles', 'web')
+    mkdirSync(profileDir, { recursive: true })
+    writeFileSync(
+      join(profileDir, 'package.json'),
+      JSON.stringify({ dependencies: { 'dsh-visual-workflow': 'file:local' } }, null, 2),
+    )
+    writeFileSync(
+      join(devHome, '.vwf-active-task.json'),
+      JSON.stringify({
+        current: {
+          namespace: 'loc-020-r1',
+          plugin_name: 'loc-020-r1-vwf-keep12345678',
+          pid: 1,
+          port: Number(TEST_PORT),
+          activated_at: '2026-09-13T11:00:00.000Z',
+        },
+        releases: [],
+      }, null, 2),
+    )
+    const result = spawnSync(process.execPath, [tempScriptPath, 'stop', '--task', 'loc-020-r1'], {
+      encoding: 'utf8',
+      env: baseEnv({
+        VWF_DEV_DSH_HOME: devHome,
+        VWF_PRODUCT_DSH_HOME: join(root, 'product-home'),
+      }),
+    })
+    assert.equal(result.status, 0, result.stderr)
+    const ledger = JSON.parse(readFileSync(join(devHome, '.vwf-active-task.json'), 'utf8'))
+    assert.equal(ledger.current, null)
+    assert.equal(ledger.releases[0].namespace, 'loc-020-r1')
+    assert.equal(ledger.releases[0].plugin_name, 'loc-020-r1-vwf-keep12345678')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('stop --task：全新命名空间且无 dist 时沿用自动构建流程再写入停用登记', () => {
+  const root = mkdtempSync(join(tmpdir(), 'vwf-dev-plugin-stop-fresh-nodist-'))
+  try {
+    const { tempRepo, tempScriptPath } = createIsolatedRepoRoot(root, 'repo')
+    const distDir = join(tempRepo, 'packages', 'dsh-visual-workflow', 'dist')
+    rmSync(distDir, { recursive: true, force: true })
+    const devHome = join(root, 'dev-home')
+    mkdirSync(devHome, { recursive: true })
+    const result = spawnSync(process.execPath, [tempScriptPath, 'stop', '--task', 'loc-020-fresh'], {
+      encoding: 'utf8',
+      env: baseEnv({
+        VWF_DEV_DSH_HOME: devHome,
+        VWF_PRODUCT_DSH_HOME: join(root, 'product-home'),
+      }),
+    })
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(existsSync(join(distDir, '.src-stamp.json')), true, '首次 stop --task 应触发自动构建')
+    const ledger = JSON.parse(readFileSync(join(devHome, '.vwf-active-task.json'), 'utf8'))
+    const release = ledger.releases.find((r) => r.namespace === 'loc-020-fresh')
+    assert.ok(release, '必须写入停用登记')
+    assert.match(release.plugin_name, /^loc-020-fresh-vwf-[0-9a-f]{12}$/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('发现多个同一开发 Home 的 DSH 时停止启动（单实例布局下不应出现）', () => {
   const root = mkdtempSync(join(tmpdir(), 'vwf-dev-plugin-multiple-'))
   try {
@@ -562,6 +657,11 @@ test('status：给出固定端口、本任务命名空间与插件注册名，�
     const pluginRoot = join(dirname(dirname(scriptPath)), 'packages', 'dsh-visual-workflow')
     assert.equal(existsSync(join(pluginRoot, 'dist', 'dynamic', 'host.js')), true)
     assert.equal(existsSync(join(pluginRoot, 'dist', 'dynamic', 'client.js')), true)
+    const stamp = JSON.parse(readFileSync(join(pluginRoot, 'dist', '.src-stamp.json'), 'utf8'))
+    assert.match(stamp.jointHash, /^[0-9a-f]{12}$/)
+    assert.match(result.stdout, new RegExp(`插件注册名：loc-020-r1-vwf-${stamp.jointHash}`))
+    assert.ok(readFileSync(join(pluginRoot, 'dist', 'dynamic', 'host.js'), 'utf8').includes(stamp.jointHash))
+    assert.ok(readFileSync(join(pluginRoot, 'dist', 'dynamic', 'client.js'), 'utf8').includes(stamp.jointHash))
     const kernel = join(devHome, 'visual-workflow', 'validate-core.cjs')
     assert.equal(existsSync(kernel), false, '内核只信插件 dist，不再向开发 Home 复制')
   } finally {
@@ -677,6 +777,7 @@ function createIsolatedRepoRoot(parentDir, name = 'temp repo root') {
   const realScriptsDir = dirname(scriptPath)
   copyFileSync(scriptPath, join(scriptsDir, 'dev-plugin.mjs'))
   copyFileSync(join(realScriptsDir, 'workspace-paths.mjs'), join(scriptsDir, 'workspace-paths.mjs'))
+  copyFileSync(join(realScriptsDir, 'vwf-build-stamp.mjs'), join(scriptsDir, 'vwf-build-stamp.mjs'))
   for (const rel of [
     'scripts/role-library.cjs',
     'scripts/node-provider-core.cjs',
@@ -699,7 +800,32 @@ function createIsolatedRepoRoot(parentDir, name = 'temp repo root') {
   ]) {
     writeFileSync(join(tempRepo, rel), '{}')
   }
-  writeFileSync(join(pluginScriptsDir, 'build-bundle.mjs'), 'process.exit(0);\n')
+  writeFileSync(
+    join(pluginScriptsDir, 'build-bundle.mjs'),
+    `import { mkdirSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { computeJointHash } from '../../../scripts/vwf-build-stamp.mjs'
+const root = dirname(dirname(fileURLToPath(import.meta.url)))
+const dist = join(root, 'dist')
+mkdirSync(join(dist, 'dynamic'), { recursive: true })
+const stamp = { repoRoot: createHash('sha256').update(dirname(dirname(root))).digest('hex') }
+stamp.jointHash = computeJointHash(stamp)
+writeFileSync(join(dist, '.src-stamp.json'), JSON.stringify(stamp, null, 2) + '\\n')
+for (const name of ['host.js', 'client.js']) {
+  writeFileSync(join(dist, 'dynamic', name), 'const EXPECTED_JOINT_HASH = ' + JSON.stringify(stamp.jointHash) + ';\\nreturn{};\\n')
+}
+`,
+  )
+  const distDir = join(tempRepo, 'packages', 'dsh-visual-workflow', 'dist')
+  mkdirSync(join(distDir, 'dynamic'), { recursive: true })
+  const stamp = { repoRoot: computeJointHash({ repoRoot: 'isolated' }) }
+  stamp.jointHash = computeJointHash(stamp)
+  writeFileSync(join(distDir, '.src-stamp.json'), JSON.stringify(stamp, null, 2) + '\n')
+  for (const name of ['host.js', 'client.js']) {
+    writeFileSync(join(distDir, 'dynamic', name), `const EXPECTED_JOINT_HASH = ${JSON.stringify(stamp.jointHash)};\nreturn{};\n`)
+  }
   return { tempRepo, tempScriptPath: join(scriptsDir, 'dev-plugin.mjs') }
 }
 

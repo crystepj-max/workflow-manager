@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const hostSrc = readFileSync(join(here, '..', 'src', 'host.js'), 'utf8')
-const hostDist = readFileSync(join(here, '..', 'dist', 'dynamic', 'host.js'), 'utf8')
+const hostDist = readFileSync(join(here, '..', 'dist', 'host-runtime.js'), 'utf8')
 
 test('host.js 定义 deepCloneData 守卫（typeof 探测 + JSON 回退）', () => {
   assert.match(hostSrc, /const deepCloneData = \(value\) => \{/)
@@ -31,6 +31,6 @@ test('host.js 全部 structuredClone 出现点都 confined 在 deepCloneData 内
   }
 })
 
-test('dist/dynamic/host.js 保留 structuredClone 守卫（构建不丢失回退）', () => {
+test('dist/host-runtime.js 保留 structuredClone 守卫（构建不丢失回退）', () => {
   assert.match(hostDist, /typeof structuredClone/)
 })

@@ -14,7 +14,6 @@
 // 命名空间 = run_id（与分支 dev-<run_id>、工作树、产物目录同源，由 workspace-paths.mjs 出口）。
 // 裸名（无命名空间前缀）在结构上被禁止：见 pluginNamespaceFor。
 
-import { createHash } from 'node:crypto'
 import {
   existsSync,
   mkdirSync,
@@ -33,6 +32,7 @@ import {
   DEV_DSH_PORT, pluginNamespaceFor, pluginNameFor,
   readActiveTask, writeActiveTask, releaseFor,
 } from './workspace-paths.mjs'
+import { computeJointHash } from './vwf-build-stamp.mjs'
 
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)))
 const pluginRoot = join(repoRoot, 'packages', 'dsh-visual-workflow')
@@ -726,38 +726,31 @@ function discoverDevDsh() {
 }
 
 function sourceVersion() {
-  const host = readFileSync(join(pluginRoot, 'src', 'host.js'))
-  const client = readFileSync(join(pluginRoot, 'src', 'client.js'))
-  // 动态插件通过 dist 加载隔离路由、worker 和节点策略；改这些运行内核时，
-  // 联合版本也必须变化，否则 cordis_inspect_self 会漏掉实际执行代码漂移。
-  const roleLibrary = readFileSync(join(repoRoot, 'scripts', 'role-library.cjs'))
-  const roleManifest = readFileSync(join(repoRoot, 'dsh', 'roles', 'builtin-roles.json'))
-  const runtimeFiles = [
-    join(repoRoot, 'scripts', 'node-provider-core.cjs'),
-    join(repoRoot, 'scripts', 'node-provider-routes.mjs'),
-    join(repoRoot, 'scripts', 'node-isolation-host-client.cjs'),
-    join(repoRoot, 'scripts', 'node-isolation-host.mjs'),
-    join(repoRoot, 'scripts', 'node-isolation.mjs'),
-    join(repoRoot, 'scripts', 'node-isolation-launcher.mjs'),
-    join(repoRoot, 'scripts', 'workspace-isolation.mjs'),
-    join(repoRoot, 'scripts', 'workspace-isolation-host-helpers.mjs'),
-    join(repoRoot, 'scripts', 'cwf-validate.mjs'),
-    join(repoRoot, 'docs', 'design', 'node-isolation', 'schema.json'),
-    join(pluginRoot, 'package.json'),
-    join(pluginRoot, 'src', 'node-provider-worker.mjs'),
-    join(pluginRoot, 'src', 'node-provider-loopback-proxy.mjs'),
-    join(pluginRoot, 'src', 'structured-output.mjs'),
-  ]
-  const hash = createHash('sha256')
-    .update(host)
-    .update('\0')
-    .update(client)
-    .update('\0')
-    .update(roleLibrary)
-    .update('\0')
-    .update(roleManifest)
-  for (const file of runtimeFiles) hash.update('\0').update(readFileSync(file))
-  return `vwf-${hash.digest('hex').slice(0, 12)}`
+  const stampPath = join(pluginRoot, 'dist', '.src-stamp.json')
+  if (!existsSync(stampPath)) {
+    fail('缺少 dist/.src-stamp.json：请先重建产物（npm run dev:plugin 会自动构建）')
+  }
+  let stamp
+  try {
+    stamp = JSON.parse(readFileSync(stampPath, 'utf8'))
+  } catch (error) {
+    fail(`dist/.src-stamp.json 无法解析：${error.message}；请重新构建产物`)
+  }
+  if (typeof stamp.jointHash !== 'string' || !/^[0-9a-f]{12}$/.test(stamp.jointHash)) {
+    fail('dist/.src-stamp.json 缺少合法的 jointHash：请重新构建产物')
+  }
+  const expected = computeJointHash(stamp)
+  if (expected !== stamp.jointHash) {
+    fail(`dist 联合哈希已过期或与源码清单不一致（expected ${expected} / actual ${stamp.jointHash}）：请重新构建产物`)
+  }
+  // 动态薄加载器内嵌的 EXPECTED_JOINT_HASH 必须与当前产物一致，否则 cordis 版本标识会错配。
+  for (const rel of ['dist/dynamic/host.js', 'dist/dynamic/client.js']) {
+    const file = join(pluginRoot, rel)
+    if (!existsSync(file) || !readFileSync(file, 'utf8').includes(stamp.jointHash)) {
+      fail(`${rel} 未内嵌当前 jointHash（${stamp.jointHash}）：请重新构建产物`)
+    }
+  }
+  return `vwf-${stamp.jointHash}`
 }
 
 function argValue(argv, name) {
@@ -793,12 +786,14 @@ function printSyncGuide(namespace, pluginName) {
 下一步：
 1. 启动或保持开发 DSH：npm run dev:plugin -- start --task ${ns}
 2. 在该 DSH 会话中进入 Cordis 动态插件开发能力。
-3. 用 cordis_define 定义 ${name}；同一次定义的 code 必须同时包含压缩产物（不要粘 src/）：
+3. 用 cordis_define 定义 ${name}；同一次定义的 code 必须同时包含双端薄加载器（不要粘 src/，也不要粘 dist/host-runtime.js 或 dist/client-runtime.js）：
    - host：packages/dsh-visual-workflow/dist/dynamic/host.js
    - client：packages/dsh-visual-workflow/dist/dynamic/client.js
+   两个薄加载器内嵌当前 jointHash 与运行时 SHA-256，激活后从 dist/host-runtime.js / dist/client-runtime.js 读取并校验；
+   任何文件或返回体被篡改都会拒载，host 不注册业务 RPC，client 在设置页显示红框错误卡片。
 4. 用 cordis_run 将这个完整 Package 作为一次更新激活；不得单独更新任一半。
 5. 用 cordis_inspect_self 核对当前 Package 为 ${name}，再查看界面或宿主行为。
-6. 下次修改后重新运行 npm run dev:plugin，使用新的联合版本重复步骤 3–5。
+6. 下次修改后重新运行 npm run dev:plugin 重建并核对新的联合版本，重复步骤 3–5（薄加载器内嵌哈希会随重建更新）。
 7. 结束开发态时：先 cordis_stop、再 cordis_undefine，然后
    npm run dev:plugin -- stop --task ${ns}    # 登记「已停用注销」，收口回收据此放行
 
@@ -919,7 +914,6 @@ async function main() {
   const active = discovery.matches[0] || null
   const pid = active?.pid || null
   const running = Boolean(active)
-  const version = sourceVersion()
   const port = devPort()
   const activeTask = readActiveTask(devHome)
 
@@ -968,8 +962,54 @@ async function main() {
     return { reuse: null }
   }
 
+  // —— stop ——
+  // 停机与注销登记必须先于构建/版本校验：清理不得被缺失的 stamp 或正式包冲突阻断。
+  if (command === 'stop') {
+    if (argv.includes('--all')) {
+      const result = await stopDevDsh()
+      writeActiveTask(devHome, { current: null, releases: activeTask.releases })
+      console.log(
+        result.stopped
+          ? `✅ 开发 DSH 已停止（PID ${result.pid}）；动态插件随进程退出全部清空。`
+          : `ℹ️ 未停止：${result.reason}。`,
+      )
+      process.exit(0)
+    }
+    const namespace = resolveNamespace()
+    const existingRelease = activeTask.releases.find((r) => r.namespace === namespace)
+    const existingPluginName =
+      activeTask.current?.namespace === namespace
+        ? activeTask.current.plugin_name
+        : existingRelease?.plugin_name || null
+    // 有现成登记时保留原名称；只有全新命名空间才派生版本，并沿用原来的自动构建流程。
+    let pluginName = existingPluginName
+    if (!pluginName) {
+      if (!formalBundleInstalled) syncDevKernelAssets()
+      pluginName = pluginNameFor(namespace, sourceVersion())
+    }
+    const unresolved = argValue(argv, '--unresolved')
+    const releases = activeTask.releases.filter((r) => r.namespace !== namespace)
+    releases.push({
+      namespace,
+      plugin_name: pluginName,
+      released_at: new Date().toISOString(),
+      unresolved: unresolved || null,
+    })
+    writeActiveTask(devHome, {
+      current: activeTask.current?.namespace === namespace ? null : activeTask.current,
+      releases,
+    })
+    console.log(
+      unresolved
+        ? `⚠️ 已登记 ${namespace} 的插件为「停用未完成」：${unresolved}\n   收口回收会把该原因如实写入遗留事项，不会认定为已回收。`
+        : `✅ 已登记 ${namespace} 的插件为「已停用并注销」；收口回收将据此放行。`,
+    )
+    process.exit(0)
+  }
+
   // 正式组合包存在时不重建产物：沿用既有 fail-fast 语义（各命令自行报错并退出）
   if (!formalBundleInstalled) syncDevKernelAssets()
+  const version = sourceVersion()
 
   // —— status ——
   if (command === 'status') {
@@ -982,7 +1022,7 @@ async function main() {
     console.log(`- web Profile：${profile ? '已初始化' : '未初始化（首次 start 时由 DSH 默认模板创建）'}`)
     console.log(`- 正式 VWF 组合包：${formalBundleInstalled ? '已安装（冲突）' : '未安装'}`)
     console.log(`- 开发 DSH：${running ? `运行中（PID ${pid}，${active.urls.join(', ')})` : '未运行'}`)
-    console.log(`- 当前联合版本：${version}（host + client + 节点隔离运行内核 + 角色库）`)
+    console.log(`- 当前联合版本：${version}（由 dist/.src-stamp.json 的 jointHash 派生；含 host/client 及全部分发运行内核）`)
     console.log(`- 本任务命名空间：${namespace ?? '未指定（请传 --task，或让 .agent-runs/ 下只留一个 Run）'}`)
     if (pluginName) console.log(`- 本任务插件注册名：${pluginName}`)
     console.log(`- 登记表中当前激活的任务：${ledgerNs ?? '（无）'}`)
@@ -1008,42 +1048,6 @@ async function main() {
       )
     }
     printSyncGuide(namespace, pluginName)
-    process.exit(0)
-  }
-
-  // —— stop ——
-  if (command === 'stop') {
-    if (argv.includes('--all')) {
-      const result = await stopDevDsh()
-      writeActiveTask(devHome, { current: null, releases: activeTask.releases })
-      console.log(
-        result.stopped
-          ? `✅ 开发 DSH 已停止（PID ${result.pid}）；动态插件随进程退出全部清空。`
-          : `ℹ️ 未停止：${result.reason}。`,
-      )
-      process.exit(0)
-    }
-    const namespace = resolveNamespace()
-    const unresolved = argValue(argv, '--unresolved')
-    const releases = activeTask.releases.filter((r) => r.namespace !== namespace)
-    releases.push({
-      namespace,
-      plugin_name:
-        activeTask.current?.namespace === namespace
-          ? activeTask.current.plugin_name
-          : pluginNameFor(namespace, version),
-      released_at: new Date().toISOString(),
-      unresolved: unresolved || null,
-    })
-    writeActiveTask(devHome, {
-      current: activeTask.current?.namespace === namespace ? null : activeTask.current,
-      releases,
-    })
-    console.log(
-      unresolved
-        ? `⚠️ 已登记 ${namespace} 的插件为「停用未完成」：${unresolved}\n   收口回收会把该原因如实写入遗留事项，不会认定为已回收。`
-        : `✅ 已登记 ${namespace} 的插件为「已停用并注销」；收口回收将据此放行。`,
-    )
     process.exit(0)
   }
 
