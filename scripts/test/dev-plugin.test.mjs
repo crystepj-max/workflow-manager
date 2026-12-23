@@ -472,6 +472,74 @@ test('stop --task：登记「已停用注销」；--unresolved 如实记录停�
   }
 })
 
+test('stop --all：正式组合包存在且当前无 stamp 时仍先停机，不被构建/版本校验阻断', () => {
+  const root = mkdtempSync(join(tmpdir(), 'vwf-dev-plugin-stopall-nostamp-'))
+  try {
+    const { tempRepo, tempScriptPath } = createIsolatedRepoRoot(root, 'repo')
+    rmSync(join(tempRepo, 'packages', 'dsh-visual-workflow', 'dist', '.src-stamp.json'), { force: true })
+    const devHome = join(root, 'dev-home')
+    const profileDir = join(devHome, 'profiles', 'web')
+    mkdirSync(profileDir, { recursive: true })
+    writeFileSync(
+      join(profileDir, 'package.json'),
+      JSON.stringify({ dependencies: { 'dsh-visual-workflow': 'file:local' } }, null, 2),
+    )
+    const result = spawnSync(process.execPath, [tempScriptPath, 'stop', '--all'], {
+      encoding: 'utf8',
+      env: baseEnv({
+        VWF_DEV_DSH_HOME: devHome,
+        VWF_PRODUCT_DSH_HOME: join(root, 'product-home'),
+      }),
+    })
+    assert.equal(result.status, 0, result.stderr)
+    assert.match(result.stdout, /未停止|开发 DSH 已停止/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('stop --task：已有激活登记时保留原插件名称，不依赖当前 stamp 或构建校验', () => {
+  const root = mkdtempSync(join(tmpdir(), 'vwf-dev-plugin-stop-nostamp-'))
+  try {
+    const { tempRepo, tempScriptPath } = createIsolatedRepoRoot(root, 'repo')
+    rmSync(join(tempRepo, 'packages', 'dsh-visual-workflow', 'dist', '.src-stamp.json'), { force: true })
+    const devHome = join(root, 'dev-home')
+    const profileDir = join(devHome, 'profiles', 'web')
+    mkdirSync(profileDir, { recursive: true })
+    writeFileSync(
+      join(profileDir, 'package.json'),
+      JSON.stringify({ dependencies: { 'dsh-visual-workflow': 'file:local' } }, null, 2),
+    )
+    writeFileSync(
+      join(devHome, '.vwf-active-task.json'),
+      JSON.stringify({
+        current: {
+          namespace: 'loc-020-r1',
+          plugin_name: 'loc-020-r1-vwf-keep12345678',
+          pid: 1,
+          port: Number(TEST_PORT),
+          activated_at: '2026-09-13T11:00:00.000Z',
+        },
+        releases: [],
+      }, null, 2),
+    )
+    const result = spawnSync(process.execPath, [tempScriptPath, 'stop', '--task', 'loc-020-r1'], {
+      encoding: 'utf8',
+      env: baseEnv({
+        VWF_DEV_DSH_HOME: devHome,
+        VWF_PRODUCT_DSH_HOME: join(root, 'product-home'),
+      }),
+    })
+    assert.equal(result.status, 0, result.stderr)
+    const ledger = JSON.parse(readFileSync(join(devHome, '.vwf-active-task.json'), 'utf8'))
+    assert.equal(ledger.current, null)
+    assert.equal(ledger.releases[0].namespace, 'loc-020-r1')
+    assert.equal(ledger.releases[0].plugin_name, 'loc-020-r1-vwf-keep12345678')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('发现多个同一开发 Home 的 DSH 时停止启动（单实例布局下不应出现）', () => {
   const root = mkdtempSync(join(tmpdir(), 'vwf-dev-plugin-multiple-'))
   try {

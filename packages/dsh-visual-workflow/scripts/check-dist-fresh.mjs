@@ -5,9 +5,10 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { computeJointHash } from '../../../scripts/vwf-build-stamp.mjs'
+import { computeJointHash, computeSourceStamp } from '../../../scripts/vwf-build-stamp.mjs'
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
+const repoRoot = dirname(dirname(root))
 const hostPath = join(root, 'src', 'host.js')
 const clientPath = join(root, 'src', 'client.js')
 const roleLibraryPath = join(root, '..', '..', 'scripts', 'role-library.cjs')
@@ -55,10 +56,22 @@ try {
   fail('dist/.src-stamp.json 无法解析')
 }
 
-const host = sha256(hostPath)
-const client = sha256(clientPath)
-if (stamp.host !== host || stamp.client !== client) {
-  fail('源码哈希与 stamp 不符（host ' + host.slice(0, 12) + ' / client ' + client.slice(0, 12) + '）')
+const currentStamp = computeSourceStamp({
+  repoRoot,
+  pluginRoot: root,
+  builderPath: join(root, 'scripts', 'build-bundle.mjs'),
+})
+const mismatches = []
+for (const key of Object.keys(currentStamp)) {
+  const current = JSON.stringify(currentStamp[key])
+  const recorded = JSON.stringify(stamp[key])
+  if (current !== recorded) {
+    const brief = (v) => (v && v.length > 24 ? v.slice(0, 24) + '…' : String(v))
+    mismatches.push(`${key}: current ${brief(current)} / stamp ${brief(recorded)}`)
+  }
+}
+if (mismatches.length > 0) {
+  fail('源码输入清单与 stamp 不一致（修改后未重建）：' + mismatches.join('；'))
 }
 const jointHash = computeJointHash(stamp)
 if (typeof stamp.jointHash !== 'string' || !/^[0-9a-f]{12}$/.test(stamp.jointHash) || stamp.jointHash !== jointHash) {

@@ -962,6 +962,47 @@ async function main() {
     return { reuse: null }
   }
 
+  // —— stop ——
+  // 停机与注销登记必须先于构建/版本校验：清理不得被缺失的 stamp 或正式包冲突阻断。
+  if (command === 'stop') {
+    if (argv.includes('--all')) {
+      const result = await stopDevDsh()
+      writeActiveTask(devHome, { current: null, releases: activeTask.releases })
+      console.log(
+        result.stopped
+          ? `✅ 开发 DSH 已停止（PID ${result.pid}）；动态插件随进程退出全部清空。`
+          : `ℹ️ 未停止：${result.reason}。`,
+      )
+      process.exit(0)
+    }
+    const namespace = resolveNamespace()
+    const existingRelease = activeTask.releases.find((r) => r.namespace === namespace)
+    const existingPluginName =
+      activeTask.current?.namespace === namespace
+        ? activeTask.current.plugin_name
+        : existingRelease?.plugin_name || null
+    // 有现成登记时保留原名称；只有全新命名空间才尝试从当前构建戳派生版本。
+    const pluginName = existingPluginName || pluginNameFor(namespace, sourceVersion())
+    const unresolved = argValue(argv, '--unresolved')
+    const releases = activeTask.releases.filter((r) => r.namespace !== namespace)
+    releases.push({
+      namespace,
+      plugin_name: pluginName,
+      released_at: new Date().toISOString(),
+      unresolved: unresolved || null,
+    })
+    writeActiveTask(devHome, {
+      current: activeTask.current?.namespace === namespace ? null : activeTask.current,
+      releases,
+    })
+    console.log(
+      unresolved
+        ? `⚠️ 已登记 ${namespace} 的插件为「停用未完成」：${unresolved}\n   收口回收会把该原因如实写入遗留事项，不会认定为已回收。`
+        : `✅ 已登记 ${namespace} 的插件为「已停用并注销」；收口回收将据此放行。`,
+    )
+    process.exit(0)
+  }
+
   // 正式组合包存在时不重建产物：沿用既有 fail-fast 语义（各命令自行报错并退出）
   if (!formalBundleInstalled) syncDevKernelAssets()
   const version = sourceVersion()
@@ -1003,42 +1044,6 @@ async function main() {
       )
     }
     printSyncGuide(namespace, pluginName)
-    process.exit(0)
-  }
-
-  // —— stop ——
-  if (command === 'stop') {
-    if (argv.includes('--all')) {
-      const result = await stopDevDsh()
-      writeActiveTask(devHome, { current: null, releases: activeTask.releases })
-      console.log(
-        result.stopped
-          ? `✅ 开发 DSH 已停止（PID ${result.pid}）；动态插件随进程退出全部清空。`
-          : `ℹ️ 未停止：${result.reason}。`,
-      )
-      process.exit(0)
-    }
-    const namespace = resolveNamespace()
-    const unresolved = argValue(argv, '--unresolved')
-    const releases = activeTask.releases.filter((r) => r.namespace !== namespace)
-    releases.push({
-      namespace,
-      plugin_name:
-        activeTask.current?.namespace === namespace
-          ? activeTask.current.plugin_name
-          : pluginNameFor(namespace, version),
-      released_at: new Date().toISOString(),
-      unresolved: unresolved || null,
-    })
-    writeActiveTask(devHome, {
-      current: activeTask.current?.namespace === namespace ? null : activeTask.current,
-      releases,
-    })
-    console.log(
-      unresolved
-        ? `⚠️ 已登记 ${namespace} 的插件为「停用未完成」：${unresolved}\n   收口回收会把该原因如实写入遗留事项，不会认定为已回收。`
-        : `✅ 已登记 ${namespace} 的插件为「已停用并注销」；收口回收将据此放行。`,
-    )
     process.exit(0)
   }
 

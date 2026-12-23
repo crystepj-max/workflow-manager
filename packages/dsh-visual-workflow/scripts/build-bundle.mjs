@@ -8,12 +8,12 @@
 //   也用于源码未变时跳过重建（#179）
 // 单一事实源仍是 src/*.js；本脚本只做形态包装与压缩，不做逻辑转换。
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync, statSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { transformSync } from 'esbuild'
-import { computeJointHash } from '../../../scripts/vwf-build-stamp.mjs'
+import { computeJointHash, computeSourceStamp } from '../../../scripts/vwf-build-stamp.mjs'
 
 // 动态闭包必须保持 `return { name, inject?, apply }` 形态。包一层 IIFE 让 esbuild
 // 能缩短局部标识符，再抽出压缩后的函数体。
@@ -234,62 +234,10 @@ const nodeProviderWorkerBody = readFileSync(nodeProviderWorkerSrc, 'utf8')
 const nodeProviderProxyBody = readFileSync(nodeProviderProxySrc, 'utf8')
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex')
 const listNames = (dir, ext) => readdirSync(dir).filter((n) => n.endsWith(ext)).sort()
-// 目录级输入按「文件名 + 大小 + 修改时间」聚合：改名、增删文件、改内容都能被捕获。
-// 这里刻意不读文件内容（#179）：本机实测逐个 readFileSync 这些小文件要 1.6 秒
-// （每个 open 约 0.1 秒），而 statSync 几乎零成本；文件一旦被改写，mtime 必然变化。
-// 万一遇到「内容改了但 mtime 未变」的极端情况，可用 --force 强制重建兜底。
-const dirStamp = (dir, ext) =>
-  sha256(
-    listNames(dir, ext)
-      .map((n) => {
-        const st = statSync(join(dir, n))
-        return `${n}:${st.size}:${st.mtimeMs}`
-      })
-      .join('|'),
-  )
+// 源码输入清单与 check-dist-fresh 共用同一实现：文件内容哈希 + locales/roles 内容目录戳 +
+// 运行链递归传递依赖，避免两边清单漂移。
 const stamp = {
-  repoRoot: sha256(repoRoot),
-  host: sha256(hostBody),
-  client: sha256(clientBody),
-  roleLibrary: sha256(roleLibraryBody),
-  projectionCore: sha256(projectionCoreBody),
-  roleManifest: sha256(roleManifestBody),
-  formalArtifacts: sha256(formalArtifactsBody),
-  attemptLedger: sha256(attemptLedgerBody),
-  validateCore: sha256(validateCoreBody),
-  schemaProtocolCore: sha256(schemaProtocolCoreBody),
-  evaluationBaseline: sha256(evaluationBaselineBody),
-  uiResume: sha256(uiResumeBody),
-  stateRecoveryCore: sha256(stateRecoveryCoreBody),
-  artifactManifest: sha256(artifactManifestBody),
-  nodeProviderCore: sha256(nodeProviderCoreBody),
-  nodeIsolationHostClient: sha256(nodeIsolationHostClientBody),
-  nodeModelPolicy: sha256(readFileSync(nodeModelPolicySrc)),
-  nodeIsolation: sha256(nodeIsolationBody),
-  nodeArtifacts: sha256(nodeArtifactsBody),
-  exploreHandoff: sha256(exploreHandoffBody),
-  exploreHandoffTemplate: sha256(exploreHandoffTemplateBody),
-  nodeIsolationLauncher: sha256(nodeIsolationLauncherBody),
-  cwfValidate: sha256(cwfValidateBody),
-  nodeIsolationSchema: sha256(nodeIsolationSchemaBody),
-  handoffSchema: sha256(handoffSchemaBody),
-  structuredOutput: sha256(structuredOutputBody),
-  outcomePresets: sha256(outcomePresetsBody),
-  dashboardProjection: sha256(dashboardProjectionBody),
-  nodeProviderWorker: sha256(nodeProviderWorkerBody),
-  nodeProviderProxy: sha256(nodeProviderProxyBody),
-  nodeProviderBridgeAdapter: sha256(readFileSync(bridgeAdapterSrc)),
-  nodeProviderBridgeProtocol: sha256(readFileSync(bridgeProtocolSrc)),
-  packageJson: sha256(readFileSync(pluginPackageJsonSrc)),
-  nodeProviderRoutes: sha256(readFileSync(nodeProviderRoutesSrc)),
-  nodeIsolationHost: sha256(readFileSync(nodeIsolationHostSrc)),
-  workspaceIsolation: sha256(readFileSync(workspaceIsolationSrc)),
-  workspaceIsolationHostHelpers: sha256(readFileSync(workspaceIsolationHostHelpersSrc)),
-  sha256Pure: sha256(readFileSync(sha256PureSrc)),
-  locales: dirStamp(localesSrc, '.json'),
-  roles: dirStamp(rolesSrc, '.md'),
-  // 打包脚本自身也计入：改了包装/压缩逻辑后产物必须重建
-  builder: sha256(readFileSync(selfPath, 'utf8')),
+  ...computeSourceStamp({ repoRoot, pluginRoot: root, builderPath: selfPath }),
   builtAt: new Date().toISOString(),
 }
 
@@ -508,6 +456,16 @@ function buildThinHostLoader() {
     `  name: "visual-workflow-host",`,
     `  inject: ["fs", "subagents"],`,
     `  async apply(ctx) {`,
+    `    let disposed = false;`,
+    `    try {`,
+    `      if (!ctx || typeof ctx.on !== "function") throw new Error("ctx.on 不可用");`,
+    `      ctx.on("dispose", () => { disposed = true; });`,
+    `    } catch (error) {`,
+    `      const detail = error && error.message ? error.message : String(error);`,
+    `      if (typeof console !== "undefined" && console.error) console.error("[vwf thin loader] 注册 dispose 监听失败，拒绝激活宿主：" + detail);`,
+    `      throw new Error("vwf thin loader: 注册 dispose 监听失败，拒绝激活宿主运行时：" + detail);`,
+    `    }`,
+    `    if (disposed) return;`,
     `    const fs = ctx && typeof ctx.get === "function" ? ctx.get("fs") : undefined;`,
     `    if (!fs) throw new Error("vwf thin loader: fs 服务不可用，拒绝加载宿主运行时");`,
     `    let hostCode, clientCode;`,
@@ -515,8 +473,10 @@ function buildThinHostLoader() {
     `      hostCode = await __vwfReadRuntime(fs, HOST_RUNTIME_PATH);`,
     `      clientCode = await __vwfReadRuntime(fs, CLIENT_RUNTIME_PATH);`,
     `    } catch (error) {`,
+    `      if (disposed) return;`,
     `      throw new Error("vwf thin loader: 读取运行时文件失败：" + (error && error.message ? error.message : String(error)));`,
     `    }`,
+    `    if (disposed) return;`,
     `    if (typeof hostCode !== "string" || typeof clientCode !== "string") throw new Error("vwf thin loader: 运行时文件内容不是文本");`,
     `    const hostActual = sha256Hex(hostCode);`,
     `    if (hostActual !== HOST_RUNTIME_SHA256) throw new Error("vwf thin loader: host-runtime SHA-256 不匹配 expected=" + HOST_RUNTIME_SHA256.slice(0, 12) + " actual=" + hostActual.slice(0, 12));`,
@@ -524,6 +484,7 @@ function buildThinHostLoader() {
     `    if (clientActual !== CLIENT_RUNTIME_SHA256) throw new Error("vwf thin loader: client-runtime SHA-256 不匹配 expected=" + CLIENT_RUNTIME_SHA256.slice(0, 12) + " actual=" + clientActual.slice(0, 12));`,
     `    const pinnedClientCode = clientCode;`,
     `    const pinnedClientSha256 = clientActual;`,
+    `    if (disposed) return;`,
     `    if (!harness || typeof harness.handle !== "function") throw new Error("vwf thin loader: harness.handle 不可用");`,
     `    harness.handle("vwf.dev.clientBundle", (args) => {`,
     `      if (!args || args.jointHash !== EXPECTED_JOINT_HASH || args.expectedHash !== CLIENT_RUNTIME_SHA256) {`,
@@ -531,9 +492,11 @@ function buildThinHostLoader() {
     `      }`,
     `      return { jointHash: EXPECTED_JOINT_HASH, sha256: pinnedClientSha256, code: pinnedClientCode };`,
     `    });`,
+    `    if (disposed) return;`,
     `    const factory = new Function("ctx", "harness", "__VWF_PLUGIN_ROOT__", "__VWF_REPO_ROOT__", "process", "return (() => {\\n" + hostCode + "\\n})();");`,
     `    const plugin = factory(ctx, harness, undefined, undefined, typeof process === "undefined" ? undefined : process);`,
     `    if (!plugin || typeof plugin.apply !== "function") throw new Error("vwf thin loader: host-runtime 未返回可挂载插件");`,
+    `    if (disposed) return;`,
     `    return await plugin.apply(ctx);`,
     `  }`,
     `};`,
@@ -550,16 +513,18 @@ function buildThinClientLoader() {
     `  inject: ["slots", "timer"],`,
     `  apply(ctx) {`,
     `    let disposed = false;`,
-    `    if (ctx && typeof ctx.on === "function") {`,
-    `      try { ctx.on("dispose", () => { disposed = true; }); } catch (e) {}`,
-    `    }`,
+    `    const logError = (message, error) => {`,
+    `      if (typeof console === "undefined" || !console.error) return;`,
+    `      if (error !== undefined) console.error("[vwf thin loader] " + message, error);`,
+    `      else console.error("[vwf thin loader] " + message);`,
+    `    };`,
     `    const showError = (message, expectedShort, actualShort) => {`,
     `      if (disposed) return;`,
     `      const expected = expectedShort || CLIENT_RUNTIME_SHA256.slice(0, 12);`,
     `      const actual = actualShort || "无";`,
     `      const text = "工作流插件加载失败：完整性校验未通过。期望 " + expected + "，实际 " + actual + "。";`,
     `      const detail = message ? " " + message : "";`,
-    `      if (typeof console !== "undefined" && console.error) console.error("[vwf thin loader] " + text + detail);`,
+    `      logError(text + detail);`,
     `      if (typeof React === "undefined") return;`,
     `      const Card = () => React.createElement("div", { "data-vwf-loader-error": "true", style: { margin: "16px", padding: "14px 16px", border: "2px solid #c62828", borderRadius: "8px", background: "#fff5f5", color: "#8b0000", font: "14px/1.5 system-ui, sans-serif" } }, React.createElement("div", { style: { fontWeight: 700, marginBottom: "6px" } }, "工作流插件加载失败（完整性校验未通过）"), React.createElement("div", null, text), detail ? React.createElement("div", { style: { marginTop: "6px", wordBreak: "break-all" } }, detail) : null);`,
     `      const slots = ctx && typeof ctx.get === "function" ? ctx.get("slots") : undefined;`,
@@ -568,9 +533,20 @@ function buildThinClientLoader() {
     `          const register = () => slots.register({ name: "settings.section", id: "workflow-visual-loader-error", order: 25, label: "工作流" }, Card);`,
     `          if (typeof slots.inject === "function") slots.inject("settings.section", register);`,
     `          else register();`,
-    `        } catch (e) {}`,
+    `        } catch (error) {`,
+    `          logError("注册错误卡片失败", error);`,
+    `        }`,
     `      }`,
     `    };`,
+    `    try {`,
+    `      if (!ctx || typeof ctx.on !== "function") throw new Error("ctx.on 不可用");`,
+    `      ctx.on("dispose", () => { disposed = true; });`,
+    `    } catch (error) {`,
+    `      const detail = error && error.message ? error.message : String(error);`,
+    `      logError("注册 dispose 监听失败，拒绝加载客户端运行时：" + detail, error);`,
+    `      showError("注册 dispose 监听失败：" + detail, CLIENT_RUNTIME_SHA256.slice(0, 12), "无");`,
+    `      return;`,
+    `    }`,
     `    if (disposed) return;`,
     `    if (typeof host === "undefined" || !host || typeof host.call !== "function") {`,
     `      showError("host.call 不可用", CLIENT_RUNTIME_SHA256.slice(0, 12), "无");`,

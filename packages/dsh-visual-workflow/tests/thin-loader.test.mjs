@@ -90,7 +90,7 @@ function makeHostEnvironment({ hostCode = hostRuntimeCode, clientCode = clientRu
     defineTool(tool) { return tool },
     registerTool() {},
   }
-  return { fs, handlers, ctx, harness, services }
+  return { fs, handlers, events, ctx, harness, services }
 }
 
 test('纯 JS SHA-256 与 node:crypto 对空串 / ASCII / 中文 / 长输入一致', () => {
@@ -143,10 +143,52 @@ test('host 薄加载器：host-runtime 或 client-runtime 篡改 1 字节即 fai
 test('host 薄加载器：fs 缺失或运行时文件缺失时明确拒绝加载', async () => {
   const env = makeHostEnvironment()
   const plugin = await loadThinPlugin(hostLoaderCode, { harness: env.harness })
-  await assert.rejects(() => plugin.apply({ get() { return undefined } }), /fs 服务不可用/)
+  await assert.rejects(
+    () => plugin.apply({ get() { return undefined }, on() {} }),
+    /fs 服务不可用/,
+  )
   env.fs._files.delete(CLIENT_RUNTIME_PATH)
   await assert.rejects(() => plugin.apply(env.ctx), /读取运行时文件失败/)
   assert.equal(env.handlers.size, 0)
+})
+
+test('host 薄加载器：读盘挂起期间 dispose，释放后不得注册 RPC 或挂载插件', async () => {
+  const env = makeHostEnvironment()
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  const originalReadText = env.fs.readText.bind(env.fs)
+  let reads = 0
+  env.fs.readText = async (target) => {
+    if (reads === 0) {
+      reads += 1
+      await gate
+    }
+    return originalReadText(target)
+  }
+  const plugin = await loadThinPlugin(hostLoaderCode, { harness: env.harness })
+  const pending = plugin.apply(env.ctx)
+  assert.equal(env.events.has('dispose'), true, 'host 薄加载器必须在首次异步读盘前登记 dispose')
+  env.events.get('dispose')()
+  release()
+  await pending
+  assert.equal(reads, 1)
+  assert.equal(env.handlers.size, 0, 'dispose 后到达的读盘结果不得注册任何 RPC')
+})
+
+test('host 薄加载器：dispose 监听注册失败时记录错误并 fail-closed', async () => {
+  const errors = []
+  const env = makeHostEnvironment()
+  const brokenCtx = {
+    ...env.ctx,
+    on() { throw new Error('listener rejected') },
+  }
+  const plugin = await loadThinPlugin(hostLoaderCode, {
+    harness: env.harness,
+    console: { error(...args) { errors.push(args.join(' ')) }, warn() {}, log() {} },
+  })
+  await assert.rejects(() => plugin.apply(brokenCtx), /注册 dispose 监听失败/)
+  assert.equal(env.handlers.size, 0)
+  assert.ok(errors.some((line) => line.includes('注册 dispose 监听失败')), '异常必须写入 console.error')
 })
 
 function makeClientHost({ mode = 'ok', pending = false } = {}) {
@@ -287,4 +329,35 @@ test('client 薄加载器：clientBundle 挂起期间 dispose，promise 返回�
   await pending
   assert.equal(ui.slots.registerCalls.length, 0, 'dispose 后不得注册任何界面（包括错误卡片）')
   assert.equal(ui.insertedStyles.length, 0, 'dispose 后不得求值或插入样式')
+})
+
+test('client 薄加载器：dispose 监听注册失败时记录错误、不拉取也不求值；错误卡片注册异常同样留痕', async () => {
+  const errors = []
+  const fake = makeClientHost()
+  const ui = makeClientContext()
+  ui.ctx.on = () => { throw new Error('listener rejected') }
+  const plugin = await loadThinPlugin(clientLoaderCode, {
+    host: fake.host,
+    styles: ui.styles,
+    React: ui.React,
+    console: { error(...args) { errors.push(args.map(String).join(' ')) }, warn() {}, log() {} },
+  })
+  await plugin.apply(ui.ctx)
+  assert.equal(fake.host.calls.length, 0, 'dispose 监听失败不得继续拉取或求值运行时')
+  assert.equal(ui.insertedStyles.length, 0)
+  assert.equal(ui.slots.registerCalls[0]?.meta.id, 'workflow-visual-loader-error')
+  assert.ok(errors.some((line) => line.includes('注册 dispose 监听失败')), 'dispose 监听异常必须写入 console.error')
+
+  const errors2 = []
+  const tampered = makeClientHost({ mode: 'tampered' })
+  const ui2 = makeClientContext()
+  ui2.slots.register = () => { throw new Error('slot registry unavailable') }
+  const plugin2 = await loadThinPlugin(clientLoaderCode, {
+    host: tampered.host,
+    styles: ui2.styles,
+    React: ui2.React,
+    console: { error(...args) { errors2.push(args.map(String).join(' ')) }, warn() {}, log() {} },
+  })
+  await plugin2.apply(ui2.ctx)
+  assert.ok(errors2.some((line) => line.includes('注册错误卡片失败')), '错误卡片注册异常必须写入 console.error')
 })

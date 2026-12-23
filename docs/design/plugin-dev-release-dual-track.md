@@ -88,8 +88,17 @@ npm run dev:plugin -- start
 
 开发与生产的客户端运行时来自同一份闭包产物：`dist/client.js` 内层与
 `dist/client-runtime.js` 逐字符一致，均保留 `.vwf-*` 与 `--vwf-*` 原名，不再对动态端做专用
+压缩。Host 与 Client 薄加载器都在首次异步操作前登记 `dispose`；`dispose` 后到达的文件读取结果或
+RPC 返回不得再注册端点、调用 `.apply(ctx)` 或注册界面，监听注册失败时记录错误并 fail-closed。
+
+开发与生产的客户端运行时来自同一份闭包产物：`dist/client.js` 内层与
+`dist/client-runtime.js` 逐字符一致，均保留 `.vwf-*` 与 `--vwf-*` 原名，不再对动态端做专用
 压缩。联合哈希覆盖完整分发/构建输入清单（含 `package.json`、`locales/`、`roles/`、构建脚本与
-全部 `.cjs`/`.mjs` 运行件）；任一项变化都会得到新标识，从而能识别旧版本或只更新一半的错误。
+全部 `.cjs`/`.mjs` 运行件），并递归纳入运行链通过相对 import/require 可达的仓库内传递依赖；
+`locales/` 与 `roles/` 按排序后的相对路径 + 文件内容摘要计算，不依赖 mtime，修正等长内容但
+保留时间戳时也能识别。`check-dist-fresh.mjs` 复用同一输入清单逐项对照当前文件，独立校验
+`package.json`、构建脚本、资源目录与运行时依赖变化后是否已重建。任一项变化都会得到新标识，
+从而能识别旧版本或只更新一半的错误。
 Cordis update 会停止旧 Run，因此 host 和 client 必须始终属于同一个 Package；禁止分别定义或
 更新。一个版本期间开发 DSH 保持运行。连续修改只替换动态 Package，不重启进程。
 
