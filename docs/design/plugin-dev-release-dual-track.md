@@ -66,19 +66,32 @@ npm run dev:plugin -- start
 ### 3.2 每次源码修改
 
 ```text
-读取当前 src/host.js + src/client.js
-  → 计算 vwf-dev-<联合哈希>
-  → cordis_define 在同一个 Package 中提交 host + client
+读取当前 src/host.js + src/client.js 等全部构建输入
+  → build-bundle 计算唯一 jointHash（canonical stamp 的 SHA-256 前 12 位）
+  → 生成 dist/host-runtime.js、dist/client-runtime.js 与同源 dist/client.js
+  → 生成双端薄加载器 dist/dynamic/{host,client}.js（合计 ≤16KiB）
+  → dist/.src-stamp.json 最后写入 jointHash + 运行时 SHA-256
+  → npm run dev:plugin 读取并校验 stamp（vwf-<jointHash>）
+  → cordis_define 在同一个 Package 中提交双端薄加载器
   → cordis_run 整体更新
   → cordis_inspect_self 核对当前 Package / Run 版本
   → 查看界面和宿主行为
 ```
 
-联合哈希是开发版本标识，不是产品版本号。任一半变化都会得到新标识，从而能识别旧版本或只更新
-一半的错误。Cordis update 会停止旧 Run，因此 host 和 client 必须始终属于同一个 Package；
-禁止分别定义或更新。
+动态薄加载器只携带完整性校验逻辑与内嵌哈希，不再携带压缩后的业务闭包。Host 薄加载器通过
+`fs` 读取 `dist/host-runtime.js` 与 `dist/client-runtime.js` 并校验 SHA-256，校验通过后才启动
+真实 host runtime，并以 `vwf.dev.clientBundle` 暴露内存钉死的客户端代码；Client 薄加载器拉取后
+再次校验 `jointHash` 与代码 SHA-256，通过后才求值 `client-runtime.js` 并调用其 `apply(ctx)`。
+任一哈希失配、文件缺失或返回体被篡改都 fail-closed：host 不注册业务 RPC，client 不执行未校验
+代码并在设置页渲染含期望/实际短哈希的红框错误卡片。`dispose` 后到达的异步结果不得再调用
+`.apply(ctx)` 或注册界面。
 
-一个版本期间开发 DSH 保持运行。连续修改只替换动态 Package，不重启进程。
+开发与生产的客户端运行时来自同一份闭包产物：`dist/client.js` 内层与
+`dist/client-runtime.js` 逐字符一致，均保留 `.vwf-*` 与 `--vwf-*` 原名，不再对动态端做专用
+压缩。联合哈希覆盖完整分发/构建输入清单（含 `package.json`、`locales/`、`roles/`、构建脚本与
+全部 `.cjs`/`.mjs` 运行件）；任一项变化都会得到新标识，从而能识别旧版本或只更新一半的错误。
+Cordis update 会停止旧 Run，因此 host 和 client 必须始终属于同一个 Package；禁止分别定义或
+更新。一个版本期间开发 DSH 保持运行。连续修改只替换动态 Package，不重启进程。
 
 ### 3.3 停止与清理
 
@@ -130,6 +143,16 @@ Release Ready。
 禁止直接修改 `dist/`、刷新产品页面后沿用原验收，也禁止把动态开发态结果补作发布证据。
 
 ## 6. 验收口径
+
+### 完整性（T4 薄加载器闸门）
+
+- 双端薄加载器合计体积 ≤16KiB；超过闸门构建失败且不写新 stamp；
+- `dist/host-runtime.js` 或 `dist/client-runtime.js` 篡改 1 字节：host 薄加载器立即拒载，不注册任何业务 RPC；
+- `vwf.dev.clientBundle` 返回体篡改 1 字节、`jointHash` 失配或缺失 `code`：client 拒绝求值并显示红框错误卡片（含期望/实际短哈希）；
+- 宿主激活后改盘 `dist/client-runtime.js`：`clientBundle` 仍返回内存钉死的旧校验版本；
+- `clientBundle` 挂起期间发生 `dispose`：promise 返回后不得调用 `.apply(ctx)` 或注册界面；
+- 生产 `dist/client.js` 与开发 `dist/client-runtime.js` 100% 同源同产物，均保留 `.vwf-*` 与 `--vwf-*` 原名；
+- 纯 JS SHA-256 与 `node:crypto` 对空串、ASCII、中文和多长度输入完全一致。
 
 ### 快
 

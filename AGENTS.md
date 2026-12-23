@@ -57,9 +57,10 @@ npm test
   注销、再用 `scripts/cwf-env-recycle.mjs` 清本任务命名空间项；同一时刻只允许一个任务
   激活插件，插件注册名必须带 Run 命名空间前缀（口径权威：约定文档 §决策六；命令序列见
   `docs/runbooks/construction-dsh/runbook.md` §0/§6）。
-- `npm run dev:plugin` 是开发环境状态检查与同步指引，不是保存即热同步器。动态更新必须在
-  DSH 开发会话中使用公开的 Cordis 能力完成；一次开发版本必须同时包含当前 `src/host.js`
-  与 `src/client.js`，禁止只更新其中一半。两种模式始终共用这一份 `src/`。
+- 动态薄加载器只携带完整性与哈希校验逻辑：`npm run dev:plugin` 重新构建后，把 `dist/dynamic/host.js`
+  与 `dist/dynamic/client.js`（合计 ≤16KiB）作为同一个 Package 提交；它们分别从 `dist/host-runtime.js`
+  与 `dist/client-runtime.js` 读取真实闭包并做 SHA-256 校验。禁止把运行时本体、`src/` 或单半插件
+  单独提交；哈希失配、文件缺失或 `dispose` 后异步返回都必须 fail-closed。两种模式始终共用同一份 `src/`。
 - 开发环境不得安装正式 `dsh-visual-workflow` 组合包，不自动复制凭据或产品配置。开发结束时
   应停止并清理动态插件；开发 DSH 重启后动态插件消失是正常行为。开发期间不得修改产品
   Profile 的插件安装状态。

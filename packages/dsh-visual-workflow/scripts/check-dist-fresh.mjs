@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { computeJointHash } from '../../../scripts/vwf-build-stamp.mjs'
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 const hostPath = join(root, 'src', 'host.js')
@@ -21,6 +22,10 @@ const handoffSchemaPath = join(root, '..', '..', 'docs', 'design', 'construction
 const stampPath = join(root, 'dist', '.src-stamp.json')
 const distHost = join(root, 'dist', 'host-entry.mjs')
 const distClient = join(root, 'dist', 'client.js')
+const distHostRuntime = join(root, 'dist', 'host-runtime.js')
+const distClientRuntime = join(root, 'dist', 'client-runtime.js')
+const distDynHost = join(root, 'dist', 'dynamic', 'host.js')
+const distDynClient = join(root, 'dist', 'dynamic', 'client.js')
 const distProjectionCore = join(root, 'dist', 'projection-core.cjs')
 const distStateRecoveryCore = join(root, 'dist', 'state-recovery-core.cjs')
 const distRoleLibrary = join(root, 'dist', 'role-library.cjs')
@@ -35,6 +40,9 @@ const fail = (msg) => {
 
 if (!existsSync(distHost) || !existsSync(distClient) || !existsSync(stampPath)) {
   fail('缺少 dist/host-entry.mjs、dist/client.js 或 dist/.src-stamp.json')
+}
+if (!existsSync(distHostRuntime) || !existsSync(distClientRuntime) || !existsSync(distDynHost) || !existsSync(distDynClient)) {
+  fail('缺少 dist/host-runtime.js、dist/client-runtime.js 或 dist/dynamic/{host,client}.js')
 }
 if (!existsSync(distProjectionCore) || !existsSync(distStateRecoveryCore) || !existsSync(distRoleLibrary) || !existsSync(distRoleManifest)) {
   fail('缺少 dist/projection-core.cjs、dist/state-recovery-core.cjs、dist/role-library.cjs 或 dist/builtin-roles.json（共享内核/清单随包分发）')
@@ -51,6 +59,26 @@ const host = sha256(hostPath)
 const client = sha256(clientPath)
 if (stamp.host !== host || stamp.client !== client) {
   fail('源码哈希与 stamp 不符（host ' + host.slice(0, 12) + ' / client ' + client.slice(0, 12) + '）')
+}
+const jointHash = computeJointHash(stamp)
+if (typeof stamp.jointHash !== 'string' || !/^[0-9a-f]{12}$/.test(stamp.jointHash) || stamp.jointHash !== jointHash) {
+  fail('stamp.jointHash 缺失或与源码清单不一致（expected ' + jointHash + ' / actual ' + String(stamp.jointHash || '无') + '）')
+}
+const hostRuntimeSha256 = sha256(distHostRuntime)
+const clientRuntimeSha256 = sha256(distClientRuntime)
+if (stamp.hostRuntimeSha256 !== hostRuntimeSha256 || stamp.clientRuntimeSha256 !== clientRuntimeSha256) {
+  fail('运行时哈希与 stamp 不符（host-runtime ' + hostRuntimeSha256.slice(0, 12) + ' / client-runtime ' + clientRuntimeSha256.slice(0, 12) + '）')
+}
+if (!readFileSync(distClient, 'utf8').includes(readFileSync(distClientRuntime, 'utf8').trimEnd())) {
+  fail('dist/client.js 未内嵌同源同产物的 dist/client-runtime.js 闭包')
+}
+const dynHostBody = readFileSync(distDynHost, 'utf8')
+const dynClientBody = readFileSync(distDynClient, 'utf8')
+for (const token of [stamp.jointHash, hostRuntimeSha256, clientRuntimeSha256]) {
+  if (!dynHostBody.includes(token)) fail('dist/dynamic/host.js 未钉住当前联合哈希或运行时哈希（expected ' + token.slice(0, 12) + '）')
+}
+for (const token of [stamp.jointHash, clientRuntimeSha256]) {
+  if (!dynClientBody.includes(token)) fail('dist/dynamic/client.js 未钉住当前联合哈希或客户端哈希（expected ' + token.slice(0, 12) + '）')
 }
 if (!existsSync(join(root, 'dist', 'node-artifacts.mjs')) || stamp.nodeArtifacts !== sha256(nodeArtifactsPath)) {
   fail('隔离节点产物交接内核缺失或未重建')
