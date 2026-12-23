@@ -981,8 +981,12 @@ async function main() {
       activeTask.current?.namespace === namespace
         ? activeTask.current.plugin_name
         : existingRelease?.plugin_name || null
-    // 有现成登记时保留原名称；只有全新命名空间才尝试从当前构建戳派生版本。
-    const pluginName = existingPluginName || pluginNameFor(namespace, sourceVersion())
+    // 有现成登记时保留原名称；只有全新命名空间才派生版本，并沿用原来的自动构建流程。
+    let pluginName = existingPluginName
+    if (!pluginName) {
+      if (!formalBundleInstalled) syncDevKernelAssets()
+      pluginName = pluginNameFor(namespace, sourceVersion())
+    }
     const unresolved = argValue(argv, '--unresolved')
     const releases = activeTask.releases.filter((r) => r.namespace !== namespace)
     releases.push({
