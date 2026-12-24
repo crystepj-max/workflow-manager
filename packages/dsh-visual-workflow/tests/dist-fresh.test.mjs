@@ -94,10 +94,12 @@ test('T2：重建后的 dist 含双模式守卫，不再无条件调用 harness.
   assert.match(body, /const isDynamicHost = typeof harness !== 'undefined'/, 'harness.handle 仅允许出现在 isDynamicHost 守卫之后')
 })
 
-test('T4：dsh-tools 依赖声明可移植，且与宿主同源（调度器符号未错位）', async () => {
+test('T4：dsh-tools / dsh-sdk-client 走 peerDependencies（开发线 ^0.2.0-rc.2）', async () => {
   const pkg = JSON.parse(readFileSync(PKG, 'utf8'))
-  const spec = pkg.dependencies['@deepseek-ai/dsh-tools']
-  const sdkClientSpec = pkg.dependencies['@deepseek-ai/dsh-sdk-client']
+  const spec = pkg.peerDependencies?.['@deepseek-ai/dsh-tools']
+  const sdkClientSpec = pkg.peerDependencies?.['@deepseek-ai/dsh-sdk-client']
+  assert.ok(!pkg.dependencies?.['@deepseek-ai/dsh-tools'], 'dsh-tools 不得进 dependencies')
+  assert.ok(!pkg.dependencies?.['@deepseek-ai/dsh-sdk-client'], 'dsh-sdk-client 不得进 dependencies')
 
   // 事故护栏（2026-09-20）：受管依赖写本机路径 → 换机 / CI 上安装成悬空链接。
   // 本机同源属开发环境步骤（node_modules 软链 / npm link），不写进仓库文件。
@@ -107,43 +109,34 @@ test('T4：dsh-tools 依赖声明可移植，且与宿主同源（调度器符�
     '依赖声明不得含本机绝对路径或家目录：本机同源走开发环境软链，不要写进受管 package.json',
   )
 
-  if (spec.startsWith('file:')) {
-    // 仓库内相对链接：目标须真实存在，且解析结果与所链接文件一致
-    const linked = join(pkgRoot, spec.slice('file:'.length), 'lib', 'index.js')
-    assert.ok(existsSync(linked), `file: 链接目标缺少构建产物：${linked}`)
-    assert.equal(resolveDshTools(), linked, 'file: 声明必须解析到所链接的文件')
-    return
-  }
 
-  // 发布态：SDK client / dsh-tools 与宿主发行版使用同一精确版本线。
-  assert.equal(sdkClientSpec, '0.2.0-rc.2', 'SDK client 必须与当前宿主 DSH 版本精确对齐')
-  assert.equal(spec, sdkClientSpec, '插件 dsh-tools 必须与 SDK client / 宿主发行版对齐')
+  // peer 范围 ^0.2.0-rc.2：开发/CI 解析到 0.2.0-rc.2 已知良好线（与根工作区
+  // dsh-llm 0.2 线的 cordis peer 一致，workspace 安装不冲突）；宿主 0.3.x
+  // 运行时由宿主自身副本提供。
+  assert.equal(sdkClientSpec, '^0.2.0-rc.2', 'SDK client peer 须为 ^0.2.0-rc.2（开发/CI 已知良好线）')
+  assert.equal(spec, sdkClientSpec, '插件 dsh-tools peer 必须与 SDK client peer 一致')
 
   const npmLock = JSON.parse(readFileSync(join(pkgRoot, 'package-lock.json'), 'utf8'))
-  assert.equal(npmLock.packages[''].dependencies['@deepseek-ai/dsh-sdk-client'], sdkClientSpec, 'npm lock 根依赖须与 manifest 对齐')
-  assert.equal(npmLock.packages[''].dependencies['@deepseek-ai/dsh-tools'], spec, 'npm lock 根依赖须与 manifest 对齐')
-  assert.equal(npmLock.packages['node_modules/@deepseek-ai/dsh-sdk-client'].version, sdkClientSpec, 'npm lock SDK 解析版本须与 manifest 对齐')
-  assert.equal(npmLock.packages['node_modules/@deepseek-ai/dsh-tools'].version, spec, 'npm lock dsh-tools 解析版本须与 manifest 对齐')
+  assert.equal(npmLock.packages[''].peerDependencies['@deepseek-ai/dsh-sdk-client'], sdkClientSpec, 'npm lock 根 peer 声明须与 manifest 对齐')
+  assert.equal(npmLock.packages[''].peerDependencies['@deepseek-ai/dsh-tools'], spec, 'npm lock 根 peer 声明须与 manifest 对齐')
+  assert.equal(npmLock.packages['node_modules/@deepseek-ai/dsh-sdk-client'].version, '0.2.0-rc.2', 'npm lock SDK 解析版本须与开发线对齐')
+  assert.equal(npmLock.packages['node_modules/@deepseek-ai/dsh-tools'].version, '0.2.0-rc.2', 'npm lock dsh-tools 解析版本须与开发线对齐')
 
   const pnpmLock = readFileSync(join(pkgRoot, 'pnpm-lock.yaml'), 'utf8')
   const importer = pnpmLock.match(/importers:\n\n  \.:[\s\S]*?\n\npackages:/)?.[0] || ''
-  assert.match(importer, /'@deepseek-ai\/dsh-sdk-client':\n\s+specifier: 0\.2\.0-rc\.2\n\s+version: 0\.2\.0-rc\.2\(/, 'pnpm lock SDK importer 须与 manifest 对齐')
-  assert.match(importer, /'@deepseek-ai\/dsh-tools':\n\s+specifier: 0\.2\.0-rc\.2\n\s+version: 0\.2\.0-rc\.2\(/, 'pnpm lock dsh-tools importer 须与 manifest 对齐')
+  assert.match(importer, /'@deepseek-ai\/dsh-sdk-client':\n\s+specifier: \^0\.2\.0-rc\.2\n\s+version: 0\.2\.0-rc\.2\(/, 'pnpm lock SDK importer 须与 manifest 对齐')
+  assert.match(importer, /'@deepseek-ai\/dsh-tools':\n\s+specifier: \^0\.2\.0-rc\.2\n\s+version: 0\.2\.0-rc\.2\(/, 'pnpm lock dsh-tools importer 须与 manifest 对齐')
 
-  // 插件锁定的 rc.2 线上，SDK agent-loop 依赖 TOOL_RUNTIME_SCHEDULER 跨模块查找；
-  // 副本缺失该导出即与运行时不同源，工具执行会报 `Cannot read properties of
-  // undefined (reading 'prepare')`（WFM-474 事故面）。（宿主 0.2.3-alpha.4 起
-  // 调度器改为 execute 内部私有 pipeline，不再跨实例查 Symbol；旧的 Symbol.for
-  // 断言针对本机补丁线（b38a0803ec，注明发行版修复后删除），npm rc.2 副本从不
-  // 满足，属过期断言——版本线一致由上方精确 pin 断言保证。）
+  // 同源哨兵（WFM-474 事故面收口）：解析到的 dsh-tools 必须为开发线锁定版本，
+  // 防止过期私有副本遮蔽解析。0.3.x 起 TOOL_RUNTIME_SCHEDULER 随线移除
+  // （调度器内置 execute 私有 pipeline），同源由 peer 声明、lockfile 对齐
+  // 与本断言共同保证。
   const resolved = resolveDshTools()
   if (resolved.startsWith(REPO_ROOT)) return
   const host = await import(pathToFileURL(resolved).href)
-  assert.equal(
-    typeof host.TOOL_RUNTIME_SCHEDULER,
-    'symbol',
-    '锁定的 dsh-tools 副本必须导出调度器符号，否则与 SDK agent-loop 不同源',
-  )
+  const resolvedPkg = createRequire(resolved).resolve('@deepseek-ai/dsh-tools/package.json')
+  assert.equal(JSON.parse(readFileSync(resolvedPkg, 'utf8')).version, '0.2.0-rc.2', '解析到的 dsh-tools 须为开发线 pin')
+  assert.equal(typeof host.defineTool, 'function', 'dsh-tools 须导出 defineTool')
 })
 
 

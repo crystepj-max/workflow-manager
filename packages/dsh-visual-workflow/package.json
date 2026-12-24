@@ -32,9 +32,9 @@
     "dist/",
     "src/"
   ],
-  "dependencies": {
-    "@deepseek-ai/dsh-sdk-client": "0.2.0-rc.2",
-    "@deepseek-ai/dsh-tools": "0.2.0-rc.2"
+  "peerDependencies": {
+    "@deepseek-ai/dsh-sdk-client": "^0.2.0-rc.2",
+    "@deepseek-ai/dsh-tools": "^0.2.0-rc.2"
   },
   "devDependencies": {
     "esbuild": "^0.25.12",
