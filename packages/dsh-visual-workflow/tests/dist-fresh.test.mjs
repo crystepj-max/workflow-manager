@@ -94,7 +94,7 @@ test('T2：重建后的 dist 含双模式守卫，不再无条件调用 harness.
   assert.match(body, /const isDynamicHost = typeof harness !== 'undefined'/, 'harness.handle 仅允许出现在 isDynamicHost 守卫之后')
 })
 
-test('T4：dsh-tools / dsh-sdk-client 走 peerDependencies（开发线 ^0.2.0-rc.2）', async () => {
+test('T4：dsh-tools / dsh-sdk-client 走 peerDependencies（^0.2.0-rc.2 || ^0.3.0-rc.4）', async () => {
   const pkg = JSON.parse(readFileSync(PKG, 'utf8'))
   const spec = pkg.peerDependencies?.['@deepseek-ai/dsh-tools']
   const sdkClientSpec = pkg.peerDependencies?.['@deepseek-ai/dsh-sdk-client']
@@ -113,7 +113,7 @@ test('T4：dsh-tools / dsh-sdk-client 走 peerDependencies（开发线 ^0.2.0-rc
   // peer 范围 ^0.2.0-rc.2：开发/CI 解析到 0.2.0-rc.2 已知良好线（与根工作区
   // dsh-llm 0.2 线的 cordis peer 一致，workspace 安装不冲突）；宿主 0.3.x
   // 运行时由宿主自身副本提供。
-  assert.equal(sdkClientSpec, '^0.2.0-rc.2', 'SDK client peer 须为 ^0.2.0-rc.2（开发/CI 已知良好线）')
+  assert.equal(sdkClientSpec, '^0.2.0-rc.2 || ^0.3.0-rc.4', 'peer 范围须同时承认开发 0.2 线与宿主 0.3 线')
   assert.equal(spec, sdkClientSpec, '插件 dsh-tools peer 必须与 SDK client peer 一致')
 
   const npmLock = JSON.parse(readFileSync(join(pkgRoot, 'package-lock.json'), 'utf8'))
@@ -124,8 +124,8 @@ test('T4：dsh-tools / dsh-sdk-client 走 peerDependencies（开发线 ^0.2.0-rc
 
   const pnpmLock = readFileSync(join(pkgRoot, 'pnpm-lock.yaml'), 'utf8')
   const importer = pnpmLock.match(/importers:\n\n  \.:[\s\S]*?\n\npackages:/)?.[0] || ''
-  assert.match(importer, /'@deepseek-ai\/dsh-sdk-client':\n\s+specifier: \^0\.2\.0-rc\.2\n\s+version: 0\.2\.0-rc\.2\(/, 'pnpm lock SDK importer 须与 manifest 对齐')
-  assert.match(importer, /'@deepseek-ai\/dsh-tools':\n\s+specifier: \^0\.2\.0-rc\.2\n\s+version: 0\.2\.0-rc\.2\(/, 'pnpm lock dsh-tools importer 须与 manifest 对齐')
+  assert.match(importer, /'@deepseek-ai\/dsh-sdk-client':\n\s+specifier: \^0\.2\.0-rc\.2 \|\| \^0\.3\.0-rc\.4\n\s+version: 0\.2\.0-rc\.2\(/, 'pnpm lock SDK importer 须与 manifest 对齐')
+  assert.match(importer, /'@deepseek-ai\/dsh-tools':\n\s+specifier: \^0\.2\.0-rc\.2 \|\| \^0\.3\.0-rc\.4\n\s+version: 0\.2\.0-rc\.2\(/, 'pnpm lock dsh-tools importer 须与 manifest 对齐')
 
   // 同源哨兵（WFM-474 事故面收口）：解析到的 dsh-tools 必须为开发线锁定版本，
   // 防止过期私有副本遮蔽解析。0.3.x 起 TOOL_RUNTIME_SCHEDULER 随线移除
