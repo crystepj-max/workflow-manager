@@ -97,9 +97,9 @@ Multica 是当前任务身份、状态、负责人、项目、依赖和 Agent �
 
 每个审查轮次使用一个明确关联交付 Task 的 Multica 子 Task。Task 描述必须包含：交付 Task、仓库、PR URL、base 分支及 SHA、待审的完整 head SHA、当前交付的验收条件、审查范围和只读约束。
 
-审查 Task 的唯一身份是 metadata 键 `review_identity`，取值 `github:<owner>/<repo>#<PR号>@<40位小写完整 head SHA>`（owner/repo 转小写；轮次号只做展示，不参与身份）。查重以它为准：运行 `multica issue list --metadata "review_identity=<identity>" --output json` 精确匹配，并核对返回结果覆盖全部状态（多数 CLI 版本的 metadata 查询返回含 `done`、`cancelled` 在内的所有状态；若所用版本默认隐藏已关闭状态，补 `--include-closed`；更旧版本不支持该 flag 时，以下一条的 `issue children` 兜底核对全部状态）。再运行 `multica issue children <delivery-task-id> --output json` 兜底核对尚未写入身份键的历史 Task；对匹配 Task 读取 `multica issue get <review-task-id> --output json` 及其评论，确认负责人和报告。命中结果的处理：存在同身份**待审** Task（`backlog`/`todo`/`in_progress`/`in_review`/`blocked`）时**沿用该 Task**，不得新建；存在同身份已发布报告的 Task 时不重审；仅当**零匹配**时才新建。命中多张同身份 Task 时，保留最早创建且信息完整的一张，其余先确认无活跃 Run、无已发布报告，再置 `cancelled` 并注明 `duplicate-of` 保留项，避免重复派发或重复审查。
+审查 Task 的唯一身份是 metadata 键 `review_identity`，取值 `github:<owner>/<repo>#<PR号>@<40位小写完整 head SHA>`（owner/repo 转小写；轮次号只做展示，不参与身份）。查重以它为准：运行 `multica issue list --metadata "review_identity=<identity>" --output json` 精确匹配（返回 `has_more=true` 时用 `--offset` 翻页取完全部匹配，再判定唯一或选取保留项），并核对返回结果覆盖全部状态（多数 CLI 版本的 metadata 查询返回含 `done`、`cancelled` 在内的所有状态；若所用版本默认隐藏已关闭状态，补 `--include-closed`；更旧版本不支持该 flag 时，以下一条的 `issue children` 兜底核对全部状态）。再运行 `multica issue children <delivery-task-id> --output json` 兜底核对尚未写入身份键的历史 Task；对匹配 Task 读取 `multica issue get <review-task-id> --output json` 及其评论，确认负责人和报告。命中结果的处理：存在同身份**待审** Task（`backlog`/`todo`/`in_progress`/`in_review`/`blocked`）时**沿用该 Task**，不得新建；存在同身份已发布报告的 Task 时不重审；仅当**零匹配**，或匹配记录全部为已取消/已关闭且均无已发布报告、无可沿用任务时，才新建（新建时注明系恢复派发，不视为重复轮次）。命中多张同身份 Task 时，保留项按资格与优先级选取：优先保留已有已发布报告的一张（只引用其报告，不重审）；否则在仍可派发的待审 Task 中保留最早创建且信息完整的一张。已取消/已关闭的记录不作为保留项，也不得因存在已取消记录而取消仍可派发的待审 Task。保留项之外的同身份 Task，先确认无活跃 Run、无已发布报告，再置 `cancelled` 并注明 `duplicate-of` 保留项，避免重复派发或重复审查。
 
-派发新轮次前，先对同一 PR 的旧轮审核 Task 收尾，以**报告双渠道（Multica Task 评论与 GitHub PR 评论通道）原文齐全**为收尾前提：双渠道齐全的旧轮 Task 按其报告结论处置（`APPROVE`/`REQUEST_CHANGES` 置 `done`，`BLOCKED` 置 `blocked`）；仅单渠道有报告的旧轮 Task，先把已有报告原文补到缺失渠道，再按结论处置；未发布报告且其待审 head 已不是 PR 当前 head 的旧轮 Task 置 `cancelled`，并在评论注明由哪一轮取代。同一 PR 同时最多保留一张未收尾的活动审核 Task。
+派发新轮次前，先对同一 PR 的旧轮审核 Task 收尾，以**报告双渠道（Multica Task 评论与 GitHub PR 评论通道）原文齐全**为收尾前提：双渠道齐全的旧轮 Task 按其报告结论处置（`APPROVE`/`REQUEST_CHANGES` 置 `done`，`BLOCKED` 置 `blocked`）；仅单渠道有报告的旧轮 Task 按「审查、去重与有限复审」一节的**单渠道报告分流**规则处置；未发布报告且其待审 head 已不是 PR 当前 head 的旧轮 Task 置 `cancelled`，并在评论注明由哪一轮取代。同一 PR 同时最多保留一张未收尾的活动审核 Task。
 
 仅当按上文查重为**零匹配**时才新建：先在交付 Task 所属项目中创建一个**未指派、`backlog`** 状态的子 Task（在当前工作目录写 `./pr-review-task.md` 作为完整描述文件）：
 
@@ -134,7 +134,8 @@ multica issue status <review-task-id> todo
 - 对同一 PR 和同一完整 head SHA，只审查、发布一份报告。已有报告时不重跑；若双通道有一处缺失，只将已有报告原文补到缺少的通道，不创建重复轮次。head 改变后，旧报告不能作为当前版本的放行凭据；为新 head 建新的子 Task，保留轮次记录。
 - 结论只能是 `APPROVE`、`REQUEST_CHANGES` 或 `BLOCKED`。每条意见按以下分类：**A · 当前阻塞**：未满足当前验收、引入回归或明显不正确/不安全，必须修复；**B · 后续事项**：问题成立但属历史问题、额外增强或需扩大范围，移到独立 Task/backlog；**C · 不采纳**：偏好、收益不足、不相关或判断不成立，说明理由。
 - 每份报告在 Multica Task 和 GitHub PR 评论通道中原文一致（普通 issue 评论或 Comment 类型 review 均可，以 PR 页面对成员可见、可引用 permalink 为准），至少包含结论、PR URL、base SHA、reviewed head SHA、A/B/C 项及理由、审查范围/局限和必要验证。任何 GitHub 评论都不得称作正式 approval。
-- 报告在双通道发布完成后，由**审查 Agent 本人**立即为本轮审核 Task 收尾：结论为 `APPROVE` 或 `REQUEST_CHANGES` 时置 `done`，结论为 `BLOCKED` 时置 `blocked`；仅单渠道发布成功时先补齐缺失渠道再收尾，补发前 head 已变化则按 `BLOCKED` 记录并置 `blocked`。轮次 Task 的交付物是报告本身，发布即完成，不停留在 `in_review` 等待人工关闭；旧轮记录与报告保留可查，后续复审按新 head 另建新轮 Task。
+- **单渠道报告分流**：旧轮报告仅存在于一个渠道时，派发者与审查 Agent 按同一套规则处置，以该报告审查依据的 head 是否仍等于 PR 当前 head 分流。head 未漂移：先把报告原文补齐到缺失渠道（两渠道原文一致），再按报告结论处置；head 已漂移：不把旧报告原文作为最终结论补发到缺失渠道，只在两个渠道各留一条说明（注明原报告 permalink、原审查 head 与漂移事实），该轮按 `BLOCKED` 处置置 `blocked`。两种情形收尾完成后，即可按新 head 派发新轮；漂移后的旧报告一律不得用于放行。
+- 报告在双通道发布完成后，由**审查 Agent 本人**立即为本轮审核 Task 收尾：结论为 `APPROVE` 或 `REQUEST_CHANGES` 时置 `done`，结论为 `BLOCKED` 时置 `blocked`；仅单渠道发布成功时按「单渠道报告分流」规则补发或记 `BLOCKED`。本款「发布即收尾、不停留在 `in_review`」以「PR 审查」Agent 入口规则同步为同一行为为启用条件：入口尚未同步期间按入口现行规则处置（开放 PR 的本轮 Task 可保留在 `in_review`），由交付负责人在合并前人工核对时一并收尾，状态未收尾不影响报告作为审查证据使用。轮次 Task 的交付物是报告本身，发布即完成；旧轮记录与报告保留可查，后续复审按新 head 另建新轮 Task。
 - 每个 PR 最多 3 轮常规报告。第三轮后若无 A 类阻塞且交付验收、必要测试和 CI 均满足，进入收口；若仍有 A 类阻塞，停止派发并呈递人工：阻塞项、已完成验证、继续审查的收益/风险及建议范围。仅人工明确授权时可追加**最后 1 轮**，总上限为 4 轮；授权必须说明理由及允许处理的阻塞/范围。Agent 不得自行追加额度，不能再申请第五轮。
 
 ### 合并前人工核对
