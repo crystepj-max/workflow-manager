@@ -107,7 +107,7 @@ Multica 是当前任务身份、状态、负责人、项目、依赖和 Agent �
 multica issue create --title "PR review: <delivery-key> PR #<number> round <N> (<short-head>)" --description-file ./pr-review-task.md --parent <delivery-task-id> --project <project-id> --status backlog --output json
 ```
 
-创建后立即写入身份与审查 metadata（`review_identity` 必须先写，它是查重与防重的唯一依据），随后按 `review_identity` 重新查询并沿用第 100 行的保留资格复核（返回 `has_more=true` 时同样用 `--offset` 翻页核对）：确认除本 Task 外没有其他符合资格的派发对象（无已有已发布报告或已有活跃 Run 的同身份 Task，也无另一个仍可派发的待审 Task）；无报告、不可沿用的已取消/已关闭历史记录不阻断派发，保留可查即可。若回查发现其他符合资格的 Task，停止派发，本 Task 置 `cancelled` 并注明 `duplicate-of` 保留项。复核通过后再进入派发：
+创建后立即写入身份与审查 metadata（`review_identity` 必须先写，它是查重与防重的唯一依据），随后按 `review_identity` 重新查询（返回 `has_more=true` 时同样用 `--offset` 翻页核对），并沿用第 100 行的保留资格与优先级选出唯一保留项：已有已发布报告的一张优先（只引用其报告，不重审），其次已有活跃 Run 的一张，否则在仍可派发的待审 Task 中取创建最早且信息完整的一张（创建时间相同则取 Task ID 字典序较小者）；无报告、不可沿用的已取消/已关闭历史记录不参与选取、也不阻断派发，保留可查即可。选出的保留项是本 Task 时进入派发；否则停止派发，本 Task 置 `cancelled` 并注明 `duplicate-of` 保留项，沿用保留项。并发派发时各方按同一规则选出同一保留项，只有落选方取消自己。
 
 ```bash
 multica issue metadata set <review-task-id> --key review_identity --value "github:<owner>/<repo>#<number>@<full-head-sha>" --type string --output json
