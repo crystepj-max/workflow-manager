@@ -686,6 +686,49 @@ dom.window.HTMLDialogElement.prototype.close = function () {
 }
 const root = createRoot(container)
 
+test('已保存模型的节点可打开高级设置，对象型模型目录不使编辑器崩溃', async () => {
+  const saved = state.wfList
+  const savedCatalog = state.modelCatalog
+  state.modelCatalog = {
+    providers: [{
+      id: 'codex',
+      models: [{ id: 'gpt-6.2-sol', efforts: [{ id: 'high', name: '高' }, { id: 'medium', name: '中' }] }],
+    }],
+  }
+  state.wfList = [{
+    id: 'wf-model-object', name: '对象模型流', builtin: false,
+    dsl: {
+      id: 'wf-model-object', name: '对象模型流', entry: 'define', control: { maxRounds: 3 },
+      nodes: [{ id: 'define', profile: 'requirements', label: '定义需求', model: { provider: 'codex', model: 'gpt-6.2-sol', reasoningEffort: 'high' } }],
+      edges: [{ from: 'define', to: '$end', on: 'success' }],
+    },
+  }]
+  const callsBefore = editorShowModalCalls
+  const fresh = document.createElement('div')
+  document.body.appendChild(fresh)
+  const freshRoot = createRoot(fresh)
+  try {
+    await mountPage(freshRoot, fresh)
+    const row = Array.from(fresh.querySelectorAll('*')).find((el) => el.textContent.includes('对象模型流') && el.querySelector('button'))
+    assert.ok(row, '目标模板出现在列表中')
+    await act(async () => { Array.from(row.querySelectorAll('button')).find((el) => el.textContent.includes('编辑')).click(); await flush() })
+    assert.ok(fresh.querySelector('dialog.vwf-editor-dialog[open]'), '编辑器可打开')
+    await openSection(fresh, 'advanced')
+    const inspector = fresh.querySelector('.vwf-inspector')
+    assert.ok(inspector, '进入高级设置后，编辑器保持可见')
+    const values = Array.from(inspector.querySelectorAll('select.vwf-select')).map((el) => el.value)
+    assert.ok(fresh.querySelector('dialog.vwf-editor-dialog[open]'), '编辑层未因模型目录结构崩溃')
+    assert.ok(values.includes('codex') && values.includes('gpt-6.2-sol') && values.includes('high'), '供应商、模型和推理强度均可显示：' + JSON.stringify(values))
+    assert.equal(inspector.textContent.includes('[object Object]'), false, '模型对象不能进入页面文字')
+    assert.equal(inspector.textContent.includes('不在服务商'), false, '目录中的已保存模型不应提示未列出')
+  } finally {
+    state.wfList = saved
+    state.modelCatalog = savedCatalog
+    editorShowModalCalls = callsBefore
+    await act(async () => { freshRoot.unmount(); fresh.remove() })
+  }
+})
+
 test('模板列表渲染并打开全局编辑层', async () => {
   await mountPage(root, container)
   const listItem = byText(container, '测试流')
