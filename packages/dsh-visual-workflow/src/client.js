@@ -1063,14 +1063,20 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
     }
 
     // 宿主目录只列出可用于隔离执行的路由。已保存但缺席的值仅作当前值展示。
-    const modelChoices = (ids, current) => ids.map(id => ({ value: id, label: id })).concat(
-      current && !ids.includes(current) ? [{ value: current, label: current, disabled: true }] : [])
+    // vwf.models 的模型是 {id, efforts}；选项和提示只使用 ID，不能把对象交给 React 渲染。
+    const choiceId = (id) => (id && typeof id === 'object' ? String(id.id || '') : String(id ?? ''))
+    const modelChoices = (ids, current) => {
+      const values = (ids || []).map(choiceId).filter(Boolean)
+      return values.map(id => ({ value: id, label: id })).concat(
+        current && !values.includes(current) ? [{ value: current, label: current, disabled: true }] : [])
+    }
     function modelNotice(catalog, provider, model) {
       if (!provider || !Array.isArray(catalog?.providers)) return null
       const reason = (catalog.unavailable || []).find(p => p.id === provider)
       const available = catalog.providers.find(p => p.id === provider)
       if (reason || !available) return warnNote(reason?.message || t('modelProviderNotListed', { provider }))
-      if (model && available.models?.length && !available.models.includes(model)) return warnNote(t('modelNotListed', { model, provider }))
+      const listed = modelEntries(catalog.providers, provider).map((m) => m.id)
+      if (model && listed.length && !listed.includes(model)) return warnNote(t('modelNotListed', { model, provider }))
       return null
     }
 
@@ -2007,7 +2013,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         reasoningEffort ? { ...model, reasoningEffort } : model
       )
       const provOpts = providers.map(p => p.id)
-      const modelOpts = (providers.find(p => p.id === curProv) || {}).models || []
+      const modelOpts = modelEntries(providers, curProv).map((m) => m.id)
 
       const roles = props.roles || []
       // 角色选择区分内置/自定义（issue-58）：分组下拉 + 空自定义提示 + 管理入口。
@@ -4916,7 +4922,7 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
         const nodeIds = Object.keys(lrProviderModel).filter(id => !mechanicalIds.has(id))
         const catalogProviders = modelCatalog?.providers || []
         const provs = catalogProviders.map(p => p.id)
-        const modelsOf = (provider) => catalogProviders.find(p => p.id === provider)?.models || []
+        const modelsOf = (provider) => modelEntries(catalogProviders, provider).map((m) => m.id)
         const upd = (nid, v) => setModelDraft({ ...modelDraft, [nid]: { ...modelDraft[nid], ...v } })
         if (plan.allow_model_override !== false) {
           const options = (ids, value) => [h('option', { key: '', value: '' }, t('rdBlockedKeepDefault'))].concat(
