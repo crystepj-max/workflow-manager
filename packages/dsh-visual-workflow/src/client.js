@@ -40,12 +40,12 @@
 //    如实显示（when 悬停 title 可见）
 //
 //  运行约束：动态客户端闭包（plain JS、无 JSX/import；React/host/styles 为
-//  注入符号；计时器走 ctx.timeout/ctx.interval——inject: ['slots','timer']）。
+//  注入符号；计时器走 ctx.timeout/ctx.interval——inject: ['slots','std:timer']）。
 // ─────────────────────────────────────────────────────────────────────────────
 
 return {
   name: 'visual-workflow-client',
-  inject: ['slots', 'timer'],
+  inject: ['slots', 'std:timer'],
   buildSchemaTemplate: buildSchemaTemplate,
   COND_RE: conditionRegex(),
   edgeKind: edgeKind,
