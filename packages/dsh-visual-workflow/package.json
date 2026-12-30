@@ -33,8 +33,12 @@
     "src/"
   ],
   "peerDependencies": {
-    "@deepseek-ai/dsh-sdk-client": "^0.2.0-rc.2 || ^0.3.0-rc.4",
-    "@deepseek-ai/dsh-tools": "^0.2.0-rc.2 || ^0.3.0-rc.4"
+    "@deepseek-ai/dsh-sdk-client": "^0.2.0-rc.2 || ^0.3.0-rc.4 || ^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-tools": "^0.2.0-rc.2 || ^0.3.0-rc.4 || ^0.4.0-alpha.1"
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh-sdk-client": "0.2.0-rc.2",
+    "@deepseek-ai/dsh-tools": "0.2.0-rc.2"
   },
   "devDependencies": {
     "esbuild": "^0.25.12",

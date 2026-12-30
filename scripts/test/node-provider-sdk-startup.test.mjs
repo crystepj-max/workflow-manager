@@ -5,17 +5,11 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readF
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
+import { DeepSeekHarness, RequestTimeoutError, TransportClosedError } from '@deepseek-ai/dsh-sdk-client'
 import { createSdkOptions } from '../../packages/dsh-visual-workflow/src/node-provider-worker.mjs'
 
 const require = createRequire(import.meta.url)
-// 插件 peer 化后根工作区不再固定安装 sdk-client/dsh：解析优先根树（CI workspace
-// 安装会提供 0.2 线），缺位时回退 packages/dsh-visual-workflow 自身 node_modules。
-const pluginRequire = createRequire(new URL('../../packages/dsh-visual-workflow/package.json', import.meta.url))
-const resolveFromSdkTree = (name) => {
-  try { return require.resolve(name) } catch { return pluginRequire.resolve(name) }
-}
-const { DeepSeekHarness, RequestTimeoutError, TransportClosedError } = await import(pathToFileURL(resolveFromSdkTree('@deepseek-ai/dsh-sdk-client')).href)
 const fixturePath = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'node-provider-sdk-cli.mjs')
 const realSetTimeout = globalThis.setTimeout
 const delay = (ms) => new Promise((resolve) => realSetTimeout(resolve, ms))
@@ -101,7 +95,7 @@ async function waitForInitialize(readLog) {
 
 test('固定 SDK 与生产选项允许本地 CLI 在原 10 秒窗口后完成初始化（无模型）', async (t) => {
   for (const packageName of ['@deepseek-ai/dsh-sdk-client', '@deepseek-ai/dsh']) {
-    assert.equal(JSON.parse(readFileSync(resolveFromSdkTree(packageName + "/package.json"), 'utf8')).version, '0.2.0-rc.2')
+    assert.equal(JSON.parse(readFileSync(require.resolve(packageName + '/package.json'), 'utf8')).version, '0.2.0-rc.2')
   }
   const { harness, readLog } = fixture(t, 'delayed')
   const started = performance.now()

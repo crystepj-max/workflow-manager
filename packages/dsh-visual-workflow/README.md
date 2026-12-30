@@ -16,7 +16,8 @@ packages/dsh-visual-workflow/
 │   ├── host.test.mjs      # host 单测（双根加载/校验/编译/撞名/RPC/回退/异源）
 │   ├── vwf-author.test.mjs # vwf_author 对话构建工具单测与集成测试（模板/角色/内置模型覆盖/Probe）
 │   ├── client.smoke.mjs   # jsdom 冒烟
-│   ├── static-bundle.test.mjs  # 无 harness 静态 Host / dist apply
+│   ├── static-bundle.test.mjs  # 无 harness 静态 Host / dist apply / 同源产物
+│   ├── thin-loader.test.mjs    # T4 联合哈希薄加载器 / 篡改拒载 / dispose 负向闸门
 │   └── dist-fresh.test.mjs     # dist 新鲜度 + dsh-tools 声明可移植/同源校验
 ├── verify.sh              # 本地质量闸门（build + 新鲜度 + 版本 + 包测试）
 ├── docs/EDITOR-MIGRATION.md
@@ -41,30 +42,34 @@ npm run dev:plugin -- start
 如果当前 shell 显式设置的 `DSH_HOME` 不是开发 Home，入口会拒绝执行。需要自定义隔离路径时
 使用 `VWF_DEV_DSH_HOME`；不得把它设为产品 Home。
 
-每次修改后的同步单位固定为一个联合版本：
+每次修改后的同步单位固定为一个联合版本（来自 `dist/.src-stamp.json` 的 `jointHash`）：
 
 ```text
-vwf-dev-<host+client 联合源码哈希>
-├── host   packages/dsh-visual-workflow/src/host.js
-└── client packages/dsh-visual-workflow/src/client.js
+vwf-<jointHash>
+├── host   dist/dynamic/host.js   → 校验并加载 dist/host-runtime.js
+└── client dist/dynamic/client.js → 拉取并二次校验 dist/client-runtime.js
 ```
 
-重新运行 `npm run dev:plugin` 可获得当前联合版本标识。在开发 DSH 会话中：
+双端薄加载器内嵌 `jointHash` 与运行时 SHA-256，合计 ≤16KiB；`dist/client.js` 与
+`dist/client-runtime.js` 同源同产物（生产与开发客户端 100% 一致）。
+重新运行 `npm run dev:plugin` 会重建产物并给出当前联合版本标识。在开发 DSH 会话中：
 
-1. 用 `cordis_define` 定义该版本，并在同一次 `code` 中同时提交 host 与 client；
+1. 用 `cordis_define` 定义该版本，并在同一次 `code` 中同时提交双端薄加载器；
 2. 用 `cordis_run` 把完整 Package 作为一次更新激活；
 3. 用 `cordis_inspect_self` 核对当前 Package / Run 的版本标识；
-4. 查看界面与宿主行为；下一次修改后用新的联合版本重复以上步骤。
+4. 查看界面与宿主行为；下一次修改后重新运行 `npm run dev:plugin`，用新的联合版本重复以上步骤。
 
-禁止单独更新 client 或 host。Cordis update 会先停止旧 Run；只提交一半会让另一半能力消失。
-结束开发时在同一会话中先用 `cordis_stop` 停止，再用 `cordis_undefine` 清理动态 Package。
+薄加载器在任一哈希失配、文件缺失或篡改时 fail-closed：host 不注册业务 RPC，client 不执行
+未校验代码并显示红框错误卡片。禁止单独更新 client 或 host。Cordis update 会先停止旧 Run；
+只提交一半会让另一半能力消失。结束开发时在同一会话中先用 `cordis_stop` 停止，再用
+`cordis_undefine` 清理动态 Package。
 开发 DSH 重启后动态插件自动消失是正常行为。v0.1.0 不实现文件监听或本地命令自动操控动态插件，
 也不依赖 DSH 未公开接口。
 
 ## 产品模式：正式安装与发布验收
 
 ```bash
-# 构建 bundle 产物（dist/host-entry.mjs + dist/client.js + dist/.src-stamp.json）
+# 构建 bundle 产物（dist/host-entry.mjs + dist/client.js + dist/*-runtime.js + dist/.src-stamp.json）
 # npm install / prepare 会自动重建；改 src 后必须再跑一次，否则 link 安装仍加载旧 dist
 cd packages/dsh-visual-workflow && npm run build && npm run check:dist
 
