@@ -510,7 +510,8 @@ function buildThinClientLoader() {
     sha256PureBody,
     `return {`,
     `  name: "visual-workflow-client",`,
-    `  inject: ["slots", "timer"],`,
+    // Cordis 动态客户端通过 std:timer 授权 ctx.timeout / ctx.interval。
+    `  inject: ["slots", "std:timer"],`,
     `  apply(ctx) {`,
     `    let disposed = false;`,
     `    const logError = (message, error) => {`,

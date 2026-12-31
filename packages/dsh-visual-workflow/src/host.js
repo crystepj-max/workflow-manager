@@ -43,12 +43,17 @@ return {
     const NODE_ISOLATED_PROVIDER = 'vwf-node-isolated'
     const subagents = ctx.get('subagents')
     if (subagents && subagents.registerProvider) {
-      subagents.registerProvider({
+      const registerNodeProvider = () => subagents.registerProvider({
         name: NODE_ISOLATED_PROVIDER,
         capabilities: { agentOptions: true, outputSchema: true },
         inheritsParentContext: false,
         start(request) { return loadDist('route.cjs').then((m) => m.start(request)) },
       })
+      // 动态包停止时必须注销 provider：否则同进程重跑会撞 DUPLICATE_PROVIDER
+      // （实机复现：Cordis 面板再次运行报 "a subagent provider named
+      // \"vwf-node-isolated\" is already registered"，包从此无法再激活）。
+      if (typeof ctx.effect === 'function') ctx.effect(registerNodeProvider, 'vwf: node provider ' + NODE_ISOLATED_PROVIDER)
+      else registerNodeProvider()
     }
 
     // ── 双模式注册：动态会话 = harness.handle；静态组合包 = webServer 前缀路由 ──
@@ -711,6 +716,7 @@ return {
     function newRecord(id) {
       return {
         id: String(id), meta: { name: '', description: '' }, status: 'running', phase: '', logs: [], agents: [], formalRecords: [],
+        nodeProgress: [], nodeSessions: [],
         taskId: '', workflowId: '', startedAt: Date.now(), supersededBy: '',
         decision_id: '', reason: '', decision_package: null, control_event: null, blocked_edge: null, results: null, history: null, technical_budget: null, recovery_seed: null,
         error_detail: '',
@@ -1499,9 +1505,43 @@ return {
     })
     const onRun = (id, mutate) => { const rec = runs.get(String(id)); if (rec) { mutate(rec); persist(rec.id) } }
     const pushLog = (rec, line) => { rec.logs.push(String(line)); if (rec.logs.length > 50) rec.logs.shift() }
+    // 只保留节点进度所需字段；不把控制器事件的输入、结果或工具数据写进这个索引。
+    function observeNodeProgress(id, message) {
+      const line = String(message || '')
+      const prefix = '[vwf-attempt]'
+      if (!line.startsWith(prefix)) return
+      let e
+      try { e = JSON.parse(line.slice(prefix.length)) } catch { return }
+      if (!e || !['s', 'e', 'l'].includes(e.a) || !Number.isSafeInteger(e.k) || e.k < 1 ||
+        typeof e.n !== 'string' || !['call', 'item', 'logical', 'mechanical'].includes(e.t)) return
+      onRun(id, (rec) => {
+        const previous = rec.nodeProgress.find((entry) => entry.attempt === e.k && entry.nodeId === e.n)
+        const status = e.a === 's' ? 'running' : e.a === 'l' || e.s === 'completed' ? 'completed' : e.s === 'interrupted' ? 'interrupted' : 'failed'
+        if (previous) Object.assign(previous, { status, at: Date.now() })
+        else if (rec.nodeProgress.length < 4096) rec.nodeProgress.push({ nodeId: e.n, attempt: e.k, kind: e.t, status, at: Date.now(),
+          ...(e.t === 'item' && Number.isSafeInteger(e.i) && e.i >= 0 ? { itemNo: e.i + 1 } : {}) })
+      })
+    }
+    function nodeSessionObserver() {
+      let runId
+      return {
+        bind: (id) => { runId = String(id) },
+        observeNode: (event) => {
+          if (!runId) return
+          onRun(runId, (rec) => {
+            const previous = rec.nodeSessions.find((entry) => entry.id === event.id)
+            if (previous) Object.assign(previous, event)
+            else if (event.outcome === 'running' && rec.nodeSessions.length < 1000) {
+              rec.nodeSessions.push({ ...event, executionRecord: true, startedAt: Date.now() })
+            }
+          })
+        },
+      }
+    }
     ctx.on('workflow/phase', (info, title) => onRun(info.id, (rec) => { rec.phase = String(title); pushLog(rec, '[phase] ' + title) }))
     ctx.on('workflow/log', (info, message) => {
       onRun(info.id, (rec) => pushLog(rec, message))
+      observeNodeProgress(info.id, message)
       maybeAbortAtCheckpoint(info.id, message)
       // LOC-027 评价基线：冻结请求观察 + 冻结待决时的检查点中止
       observeBaselineRequest(info.id, message)
@@ -1509,7 +1549,14 @@ return {
       observeArtifactSubmit(info.id, message)
       attk().then((t) => t.line(info.id, message)).catch(() => { /* 内核缺失：逐次证据不可用 */ })
     })
-    ctx.on('workflow/agent-start', (info, agent) => onRun(info.id, (rec) => rec.agents.push({ seq: agent.seq, label: String(agent.label || ''), phase: agent.phase ? String(agent.phase) : '', outcome: 'running' })))
+    ctx.on('workflow/agent-start', (info, agent) => onRun(info.id, (rec) => {
+      const logical = logicalRuns.get(logicalRunByEngineRun.get(rec.id))
+      const nodes = logical?.snapshots.find((s) => s.revision === 1)?.workflow?.dsl?.nodes || []
+      // 原生引擎事件只有 phase 可绑定；冻结模板的显示名有歧义时不链接。
+      const matches = agent.phase ? nodes.filter((n) => (n.label || n.id) === agent.phase) : []
+      rec.agents.push({ seq: agent.seq, label: String(agent.label || ''), phase: agent.phase ? String(agent.phase) : '', outcome: 'running',
+        ...(typeof agent.childId === 'string' ? { childId: agent.childId } : {}), ...(matches.length === 1 ? { nodeId: matches[0].id } : {}) })
+    }))
     // 按 seq 精确匹配：pipeline 并发下 agent-start/agent-end 可能交错到达
     ctx.on('workflow/agent-end', (info, agent) => onRun(info.id, (rec) => { const a = rec.agents.find((x) => x.seq === agent.seq); if (a) a.outcome = String(agent.outcome) }))
     ctx.on('workflow/end', (info, result) => {
@@ -1524,6 +1571,8 @@ return {
         if (!TERMINAL_STATUS_RE().test(String(rec.status || ''))) rec.status = String(result.stopReason)
         // 终局时仍 running 的子代理不可能再有结果（引擎对启动即失败的项不投递 agent-end）
         for (const a of rec.agents) if (a.outcome === 'running') a.outcome = 'failed'
+        for (const a of rec.nodeSessions) if (a.outcome === 'running') a.outcome = 'interrupted'
+        for (const p of rec.nodeProgress) if (p.status === 'running') p.status = 'interrupted'
       })
       // #79：未纳管引擎运行（平台 workflow 工具直起）按事件流可得信息落退化摘要。
       // wf_run 边界运行在此处必已登记，不会进入该分支。
@@ -1799,7 +1848,10 @@ return {
     registerRpc('vwf.state', async (a) => {
       await runsHydration
       const rec = a.runId ? runs.get(String(a.runId)) : null
-      return rec ? { found: true, state: rec } : { found: false, state: null }
+      if (!rec) return { found: false, state: null }
+      const { nodeSessions, nodeProgress, ...state } = rec
+      state.agents = rec.agents.map(({ childId, nodeId, ...agent }) => agent)
+      return { found: true, state }
     })
     const listRunSummaries = async () => {
       await runsHydration
@@ -1851,6 +1903,47 @@ return {
     }
     registerRpc('vwf.runs.list', listRunSummaries)
     registerRpc('vwf.runs.history', listRunSummaries)
+    // 只读：精确按首次发起会话关联，不以当前 workspace / 最近运行推断。
+    async function conversationRuns(a, allowDetails) {
+      if (typeof a.sessionId !== 'string' || !a.sessionId || a.sessionId.length > 200) return { runs: [] }
+      await Promise.all([runsHydration, logicalRunsHydration])
+      const childrenByOwner = new Map()
+      const byId = new Set()
+      for (const rec of logicalRuns.values()) {
+        const owner = rec.snapshots.find((s) => s.revision === 1)?.config?.execution_session_id
+        if (!owner) continue
+        for (const seg of rec.segments) {
+          for (const child of runs.get(seg.run_id)?.agents || []) {
+            const id = child.childId
+            if (typeof id !== 'string' || !id || id.startsWith('vwf-node-') || (owner !== a.sessionId && id !== a.sessionId)) continue
+            if (!childrenByOwner.has(owner)) childrenByOwner.set(owner, new Set())
+            childrenByOwner.get(owner).add(id)
+          }
+        }
+      }
+      // 须经宿主子会话目录核验，而非把隔离 worker 的临时 ID 当作会话。
+      const catalog = ctx.get('subagents')
+      await Promise.all(Array.from(childrenByOwner, async ([owner, ids]) => {
+        try {
+          const rows = typeof catalog?.listChildren === 'function' ? await catalog.listChildren(owner)
+            : typeof catalog?.listDescendants === 'function' ? (await catalog.listDescendants(owner)).filter((row) => row.parentId === owner) : []
+          for (const row of rows) {
+            if (ids.has(row.id) && ['one-shot', 'continuable'].includes(row.mode)) byId.add(JSON.stringify([owner, row.id]))
+          }
+        } catch { /* 目录不可读：不显示跳转 */ }
+      }))
+      const response = (await proj()).conversationRunsOf(logicalRuns.values(), (id) => runs.get(id), a.sessionId,
+        (child, owner) => byId.has(JSON.stringify([owner, child])))
+      // 动态 RPC 不传浏览器 Peer；计划与进度可用，但不向该通道传送模型摘要。
+      if (!allowDetails) for (const run of response.runs) for (const node of run.nodes) {
+        for (const attempt of node.attempts) {
+          delete attempt.detail
+          if (attempt.target?.recordKind === 'summary') attempt.target = null
+        }
+      }
+      return response
+    }
+    registerRpc('vwf.conversation.runs', (a) => conversationRuns(a, false))
     // #79：逻辑运行摘要只读取（为 #75 Run Dashboard 冻结的数据模型）
     registerRpc('vwf.logicalRuns.get', async (a) => {
       const id = String((a && a.logical_run_id) || '')
@@ -2320,6 +2413,7 @@ return {
       const logical = logicalRuns.get(logicalRunId)
       const probe = ws ? await probeIsolationGuarantee() : null
       const isolationMeta = await recordIsolation(logical, probe, dsl)
+      const observer = nodeSessionObserver()
       const routes = await routeCore.issueRun(
         logicalRunId,
         dsl,
@@ -2329,10 +2423,12 @@ return {
         homeDirs,
         niHostCall,
         routeCore.runArtifactBinding(runArtifactCwd(ws), logicalRunId, request.args),
+        { observeNode: observer.observeNode },
       )
       request.args = Object.assign({}, request.args || {}, { routes: routes, requireIsolatedNodes: true })
       request.subagentProvider = NODE_ISOLATED_PROVIDER
       const run = routeCore.startWorkflow(gateEngine, request, logicalRunId)
+      observer.bind(run.id)
       Object.assign(ensureRun(run.id), isolationMeta())
       const kernel = await amKernel()
       if (kernel && logical) {
@@ -2809,7 +2905,7 @@ return {
       const route = {
         kind: 'prefix',
         path: '/dsh-visual-workflow',
-        handler: function vwfRpcHandler(req, res) {
+        handler: function vwfRpcHandler(req, res, peer) {
           if (req.method !== 'POST') { res.writeHead(405, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'POST only' })); return }
           let raw = ''
           req.on('data', (c) => { raw += c })
@@ -2818,9 +2914,14 @@ return {
             try { msg = JSON.parse(raw || '{}') || {} } catch (e) { /* 空信封 */ }
             const fn = rpcRoutes.get(String(msg.method || ''))
             let result
-            if (typeof fn !== 'function') result = fail('未知方法：' + msg.method)
+            if (msg.method === 'vwf.conversation.runs') {
+              if (peer && peer.principal?.kind !== 'owner') {
+                res.writeHead(403, { 'cache-control': 'no-store' }); res.end(); return
+              }
+              try { result = await conversationRuns(msg.payload || {}, peer?.principal?.kind === 'owner') } catch (e) { result = fail(errMsg(e)) }
+            } else if (typeof fn !== 'function') result = fail('未知方法：' + msg.method)
             else try { result = await fn(msg.payload || {}) } catch (e) { result = fail(errMsg(e)) }
-            try { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ rpcId: String(msg.rpcId || 'r0'), result: result === undefined ? null : result })) } catch (e) { /* 连接已断 */ }
+            try { res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify({ rpcId: String(msg.rpcId || 'r0'), result: result === undefined ? null : result })) } catch (e) { /* 连接已断 */ }
           })
         },
       }
@@ -3024,7 +3125,7 @@ return {
         const c = frozen ? { ok: true, script: frozen.script, meta: metaFromDsl(dsl), roleDir: frozen.roles?.role_dir } : await compileDsl(v.sanitized, { fromTemplate })
         if (!c.ok) return '编译失败：' + c.detail
         const engineNow = resolveEngine()
-        if (engineNow === undefined) return '错误：当前宿主平面无法访问 workflowEngine（wf_run 需要 agent preset 挂载的工作流引擎）。可改用内置 workflow 工具执行 vwf.script 编译产物。'
+        if (engineNow === undefined) return '错误：当前宿主平面无法访问 workflowEngine（wf_run 需要兼容的工作流执行引擎），未创建运行。请在支持该引擎的宿主执行；不要用其他工具绕过模型节点隔离。'
         const parent = agents.requireInitiator()
 
         // ── #79 Logical Run 归属解析 ─────────────────────────────────────────
@@ -3234,11 +3335,13 @@ return {
         if (isolationProbe) log('node isolation probe: guarantee=' + isolationProbe.guarantee + (isolationProbe.backend ? (' backend=' + isolationProbe.backend) : ''))
         const isolationMeta = await recordIsolation(logicalRec, isolationProbe, v.sanitized)
         const nodeProviderCore = await loadDist('route.cjs')
+        const observer = nodeSessionObserver()
         let nodeRouteTokens
         try {
           nodeRouteTokens = await nodeProviderCore.issueRun(
             wsIdentity, routeDsl, modelOverridesForExec, ws, isolationProbe, homeDirs, niHostCall,
             nodeProviderCore.runArtifactBinding(runArtifactCwd(ws), logicalTaskId, args, logicalRec.evaluation_baseline),
+            { observeNode: observer.observeNode },
           )
         } catch (e) {
           logicalSetState(logicalRec, 'FAILED', logicalReason('NODE_ISOLATION_UNAVAILABLE', errMsg(e)))
@@ -3354,6 +3457,7 @@ return {
           controlEvent(logicalRec, 'human_decision_recorded', { decision_id: hostDecisionRef.decision_id, choice: hostDecisionRef.choice, candidate_digest: hostDecisionRef.candidate_ref && hostDecisionRef.candidate_ref.version && hostDecisionRef.candidate_ref.version.content_sha256 ? String(hostDecisionRef.candidate_ref.version.content_sha256) : null })
         }
         const runId = String(run.id)
+        observer.bind(runId)
         if (segCtl) segmentCtrls.set(runId, segCtl)
         // 逐次 Proof 需要段 workspace 绑定（LOC-029）：与 workspace 生命周期同段登记
         attk().then((t) => t.setWs(runId, ws)).catch(() => {})

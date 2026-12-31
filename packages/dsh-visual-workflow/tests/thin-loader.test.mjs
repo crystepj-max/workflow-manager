@@ -49,7 +49,7 @@ function makeSlots() {
   return {
     registerCalls,
     inject(name, fn) {
-      assert.equal(name, 'settings.section')
+      assert.ok(['settings.section', 'conversation.session.panel.section'].includes(name))
       fn()
     },
     register(meta, component) {
@@ -255,8 +255,9 @@ test('client 薄加载器：拉取并二次校验 client-runtime 后挂载真实
   assert.equal(fake.host.calls[0].args.jointHash, stamp.jointHash)
   assert.equal(fake.host.calls[0].args.expectedHash, stamp.clientRuntimeSha256)
   assert.deepEqual(Object.keys(fake.host.calls[0].args).sort(), ['expectedHash', 'jointHash'])
-  assert.equal(ui.slots.registerCalls.length, 1, '校验通过后应挂载真实 settings.section')
-  assert.equal(ui.slots.registerCalls[0].meta.id, 'workflow-visual')
+  assert.deepEqual(Object.fromEntries(ui.slots.registerCalls.map(({ meta }) => [meta.name, meta.id])), {
+    'settings.section': 'workflow-visual', 'conversation.session.panel.section': 'vwf-conversation-progress',
+  }, '校验通过后挂载设置页和会话侧栏扩展')
   assert.equal(ui.insertedStyles.length, 1)
   assert.ok(ui.insertedStyles[0].includes('--vwf-'))
 })

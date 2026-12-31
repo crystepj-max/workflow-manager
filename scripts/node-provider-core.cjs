@@ -203,6 +203,7 @@ async function issueRun(runId, dsl, modelOverrides, workspace, isolation, homeDi
         })
         if (!result || result.ok !== true) throw new Error('节点失败产物留痕失败')
       },
+      observeNode: options?.observeNode,
       startWorker(payload, options) { return hostCall('spawnProviderWorker', payload, options) },
     }
     return activeRoutes.registerRun(runId, issued, runtime)
@@ -368,6 +369,20 @@ async function start(request, dependencies = {}) {
     throw new Error('节点 worker 未能确认 prompt 入队：' + safeDiagnostic(error?.message || error).slice(0, 500))
   }
 
+  // 只观察已确认入队的真实调用。展示失败不改变执行、结果或隔离边界。
+  const observe = (outcome, value) => {
+    if (execution.kind === 'attribution') return
+    try {
+      const data = value?.structured
+      const summary = [data?.summary_for_human, data?.summary, data?.verdict_reason, data?.why, data?.root_cause]
+        .find(text => typeof text === 'string' && text.trim())
+      runtime.observeNode?.({ id: sessionId, nodeId: resolved.route.nodeId, itemNo: resolved.itemNo, outcome,
+        ...(resolved.dispatch ? { attempt: resolved.dispatch.call } : {}),
+        ...(summary ? { safeSummary: safeDiagnostic(summary).slice(0, 1000) } : {}) })
+    } catch { /* 节点记录独立于执行 */ }
+  }
+  observe('running')
+
   let disposed = false
   const dispose = async () => {
     if (disposed) return
@@ -385,6 +400,10 @@ async function start(request, dependencies = {}) {
       return normalized
     })
     .catch(async (error) => { const note = await fail(error?.message); return errorResult(String(error?.message || error) + (note ? '；' + note : '')) })
+    .then(value => {
+      observe(value.stopReason === 'aborted' ? 'interrupted' : value.stopReason === 'completed' ? 'completed' : 'failed', value)
+      return value
+    })
   result.catch(() => {})
   return { id: sessionId, localAgent: undefined, result, dispose }
 }

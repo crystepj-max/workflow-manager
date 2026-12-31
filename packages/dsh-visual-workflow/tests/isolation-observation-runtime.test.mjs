@@ -235,11 +235,12 @@ for (const result of ['unavailable', 'route', 'engine', 'started']) test('WFM-81
   logical.segments.push({ run_id: 'auto-1' })
   const before = JSON.parse(JSON.stringify(logical))
   const runs = new Map()
-  const start = new Function('loadDist', 'logicalRuns', 'probeIsolationGuarantee', 'recordIsolation', 'homeDirs', 'niHostCall', 'runArtifactCwd', 'ensureRun', 'amKernel', 'amRuns', 'NODE_ISOLATED_PROVIDER', 'return (' + autoStartSource + ')')(
+  const start = new Function('loadDist', 'logicalRuns', 'probeIsolationGuarantee', 'recordIsolation', 'homeDirs', 'niHostCall', 'runArtifactCwd', 'ensureRun', 'amKernel', 'amRuns', 'NODE_ISOLATED_PROVIDER', 'nodeSessionObserver', 'return (' + autoStartSource + ')')(
     async () => routeCore, new Map([[logical.logical_run_id, logical]]),
     async () => ({ ...probe(result === 'unavailable' ? 'unavailable' : 'enforced'), evidence: { marker: 'next' } }), recordIsolation,
     async () => ({ workspaces: '/fixture/workspaces' }), hostCall, () => '/fixture/source',
     (id) => { const rec = {}; runs.set(id, rec); return rec }, async () => null, new Map(), 'vwf-node-isolated',
+    () => ({ bind(id) { assert.equal(id, 'auto-2') }, observeNode() {} }),
   )
   const engine = { start() {
     assert.deepEqual(logical.isolation_probe, before.isolation_probe, 'engine.start 返回前旧 current 仍有效')
