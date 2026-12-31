@@ -698,7 +698,7 @@ export function compileBlueprint(bp, opts = {}) {
     '  if (typeof token !== \'string\' || !token) {',
     '    throw new Error(\'模型节点缺少宿主签发的隔离路由：\' + id)',
     '  }',
-    '  return \'vwf-node-isolated:\' + token + (kind === \'attribution\' ? \':attribution\' : (Number.isSafeInteger(itemNo) && itemNo > 0 ? \':item:\' + itemNo : \'\')) + (typeof EXPLORE_HANDOFF !== \'undefined\' && kind !== \'attribution\' && Number.isSafeInteger(dispatchRound) && Number.isSafeInteger(dispatchCall) ? \':round:\' + dispatchRound + \':call:\' + dispatchCall : \'\')',
+    '  return \'vwf-node-isolated:\' + token + (kind === \'attribution\' ? \':attribution\' : (Number.isSafeInteger(itemNo) && itemNo > 0 ? \':item:\' + itemNo : \'\')) + (kind !== \'attribution\' && Number.isSafeInteger(dispatchRound) && Number.isSafeInteger(dispatchCall) ? \':round:\' + dispatchRound + \':call:\' + dispatchCall : \'\')',
     '}',
     'function nodeCallOpts(id, round, routeKind) {',
     '  const n = BYID[id]',

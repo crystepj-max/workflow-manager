@@ -36,7 +36,7 @@ test('R10：生成的节点与 fanout 模型调用携带宿主签发的路由令
     args: { taskId: 'r10-route-token', routes: { nodes: { work: 'opaque-work-token' }, attribution: {} } },
     agent: async (_prompt, opts) => { calls.push(opts); return { ok: true }; },
   });
-  assert.equal(calls[0].provider, 'vwf-node-isolated:opaque-work-token');
+  assert.equal(calls[0].provider, 'vwf-node-isolated:opaque-work-token:round:0:call:1');
   assert.equal(calls[0].model, 'deepseek-v4-pro', '模型名继续使用蓝图绑定');
 
   const fan = compileBlueprint(fanoutBp);
@@ -46,8 +46,8 @@ test('R10：生成的节点与 fanout 模型调用携带宿主签发的路由令
     agent: async (_prompt, opts) => { fanCalls.push(opts); return { value: 'ok' }; },
   });
   assert.deepEqual(fanCalls.slice(0, 2).map((opts) => opts.provider), [
-    'vwf-node-isolated:opaque-fan-token:item:1',
-    'vwf-node-isolated:opaque-fan-token:item:2',
+    'vwf-node-isolated:opaque-fan-token:item:1:round:0:call:1',
+    'vwf-node-isolated:opaque-fan-token:item:2:round:0:call:2',
   ], '扇出子项按序号绑定路由');
   assert.equal(fanCalls[0].model, 'deepseek-v4-pro');
 });

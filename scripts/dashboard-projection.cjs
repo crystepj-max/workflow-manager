@@ -205,6 +205,230 @@ const asNum = (v, d) => (typeof v === 'number' ? v : d)
 const asObj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : null)
 const asArr = (v, f) => (Array.isArray(v) ? v.filter(f || ((x) => x && typeof x === 'object')) : [])
 
+// 会话内进度只投影冻结定义、执行状态和已核验的链接，不复用含提示词/工作区的看板载荷。
+const conversationId = (value) => typeof value === 'string' && value.length <= 256 && /^[^\s\x00-\x1f\x7f]+$/.test(value) ? value : null
+const conversationText = (value, limit) => typeof value === 'string' ? value.trim().slice(0, limit) : ''
+const conversationTime = (value) => Number.isFinite(value) ? value : 0
+const positiveInt = (value) => Number.isSafeInteger(value) && value > 0
+
+function conversationStatus(status) {
+  switch (status) {
+    case 'running': case 'completed': case 'failed': case 'interrupted': case 'waiting_human': return status
+    case 'cancelled': case 'aborted': return 'interrupted'
+    case 'rejected': case 'error': return 'failed'
+    default: return null
+  }
+}
+
+function conversationDetail(value, summaryOnly = false) {
+  const result = asObj(value)
+  if (!result) return ''
+  for (const key of summaryOnly ? ['safeSummary'] : ['summary', 'why', 'verdict_reason']) {
+    if (!Object.hasOwn(result, key) || typeof result[key] !== 'string') continue
+    const text = result[key].trim().slice(0, 2048)
+      .replace(/\b(?:cap-[a-z0-9-]+|vwf-node-isolated:[^\s,;]+|[a-f0-9]{64})\b/gi, '[已隐藏]')
+      .replace(/\b(authorization|api[_-]?key|token|workspace_capability)(\s*[:=]\s*)(?:Bearer\s+)?[^\s,;}]+/gi, '$1$2[已隐藏]')
+      .replace(/(?:\b[a-z]:[\\/]|\/(?:Users|home|private|var|tmp|Volumes)\/)[^\s,;)'"\]]*/gi, '[路径已隐藏]')
+      .slice(0, 500)
+    if (text) return text
+  }
+  return ''
+}
+
+function conversationTarget(agent, segment, owner, canOpenChild) {
+  const sessionId = conversationId(agent.childId)
+  if (!sessionId || sessionId === owner || sessionId.startsWith('vwf-node-') || agent.executionRecord === true || agent.childMode === 'external' || typeof canOpenChild !== 'function') return null
+  const parentSessionId = conversationId(agent.parentSessionId) || conversationId(segment.initiator?.execution_session_id) || owner
+  if (sessionId === parentSessionId) return null
+  const mode = ['one-shot', 'continuable'].includes(agent.childMode) ? agent.childMode : 'unknown'
+  try {
+    if (canOpenChild(sessionId, owner, agent) === true) return { kind: 'session', sessionId, parentSessionId, mode }
+  } catch (e) { /* 无法核验不展示入口 */ }
+  return null
+}
+
+function conversationRunOf(lr, dsl, segments, owner, canOpenChild) {
+  const id = conversationId(lr.logical_run_id)
+  const status = LIFECYCLE_STATES.includes(lr.lifecycle?.state) ? lr.lifecycle.state : 'unknown'
+  const byNode = new Map()
+  const mechanicalNodes = new Set()
+  for (const n of asArr(dsl?.nodes)) {
+    const nodeId = conversationId(n.id)
+    if (!nodeId || byNode.has(nodeId)) continue
+    byNode.set(nodeId, { id: nodeId, label: conversationText(n.label, 160) || nodeId, attempts: [], status: 'pending' })
+    if (n.mechanical) mechanicalNodes.add(nodeId)
+  }
+  const entriesBySegment = new Map()
+  for (const a of asArr(lr.node_attempts)) {
+    if (!byNode.has(a.node) || !positiveInt(a.segment) || !conversationId(a.attempt_id)) continue
+    if (!entriesBySegment.has(a.segment)) entriesBySegment.set(a.segment, [])
+    entriesBySegment.get(a.segment).push(a)
+  }
+  // 运行中事件与段收尾索引以 attempt 键合并；没有精确键的子会话只作独立执行项，绝不按标题、顺序或时间猜配。
+  const lastSegment = segments.at(-1)
+  const activeSegments = segments.filter(({ segment }) => segment.active === true)
+  const activeSegment = status === 'RUNNING' && activeSegments.length === 1 ? activeSegments[0] : null
+  for (const item of segments) {
+    const { segment, run } = item
+    const entries = new Map()
+    const keyOf = (value) => positiveInt(value) ? `a${segment.index}k${value}` : conversationId(value)
+    const put = (nodeId, attemptId, rawStatus, opts = {}) => {
+      if (!byNode.has(nodeId) || !attemptId) return
+      const key = nodeId + '\0' + attemptId
+      const prior = entries.get(key)
+      let next = conversationStatus(rawStatus) || prior?.status || null
+      if (!next) return
+      if (next === 'running' && item !== activeSegment) next = 'interrupted'
+      // Agent 的成功表示工作进程结束，不覆盖已经核验的失败或中断（例如结果 schema 校验）。
+      if (opts.fromAgent && prior && prior.status !== 'running') next = prior.status
+      entries.set(key, {
+        nodeId, attemptId, status: next, kind: opts.kind || prior?.kind,
+        itemNo: opts.itemNo || prior?.itemNo,
+        detail: opts.detail || prior?.detail,
+        target: opts.target || prior?.target || null, at: opts.at || prior?.at || 0,
+      })
+    }
+    for (const p of asArr(run?.nodeProgress)) put(p.nodeId, keyOf(p.attempt), p.status, { kind: p.kind, itemNo: positiveInt(p.itemNo) ? p.itemNo : null, detail: conversationDetail(p, true), at: conversationTime(p.at) })
+    for (const a of sortAttemptsChrono(entriesBySegment.get(segment.index) || [])) put(a.node, a.attempt_id, a.status, { kind: a.kind, itemNo: positiveInt(a.item_no) ? a.item_no : null, at: attemptTs(a) })
+    const externalById = new Map()
+    for (const local of asArr(run?.nodeSessions)) {
+      if (local.executionRecord !== true || !conversationId(local.id) || !byNode.has(local.nodeId) || mechanicalNodes.has(local.nodeId)) continue
+      externalById.set(local.id, local)
+    }
+    // 同一并发子项可能被重试；编排结论归到该尝试的最后一个 worker，前次执行单列。
+    const lastRecordByAttempt = new Map()
+    const recordKey = record => positiveInt(record.attempt) ? JSON.stringify([record.nodeId, record.attempt]) : null
+    for (const record of externalById.values()) if (recordKey(record)) lastRecordByAttempt.set(recordKey(record), record.id)
+    for (const agent of asArr(run?.agents).sort((a, b) => conversationTime(a.seq) - conversationTime(b.seq))) {
+      if (!byNode.has(agent.nodeId) || mechanicalNodes.has(agent.nodeId) || !positiveInt(agent.seq)) continue
+      if (externalById.has(agent.childId)) continue
+      const attemptId = keyOf(agent.attempt) || `agent-${agent.seq}`
+      put(agent.nodeId, attemptId, agent.outcome, {
+        kind: positiveInt(agent.itemNo) ? 'item' : 'call', itemNo: positiveInt(agent.itemNo) ? agent.itemNo : null,
+        target: conversationTarget(agent, segment, owner, canOpenChild), fromAgent: true, detail: conversationDetail(agent, true), at: conversationTime(agent.startedAt),
+      })
+    }
+    let recordOrdinal = 0
+    for (const record of externalById.values()) {
+      recordOrdinal++
+      const linked = lastRecordByAttempt.get(recordKey(record)) === record.id
+      put(record.nodeId, (linked && keyOf(record.attempt)) || `record-${recordOrdinal}`, record.outcome, {
+        kind: positiveInt(record.itemNo) ? 'item' : 'call', itemNo: positiveInt(record.itemNo) ? record.itemNo : null,
+        fromAgent: true, detail: conversationDetail(record, true), at: conversationTime(record.startedAt),
+        target: { kind: 'record', recordKind: 'isolated' },
+      })
+    }
+    // 旧段有终态结果但未写逐次账本时，只投影能按节点键证明的结果，不补会话身份。
+    // 摘要只给对应段最后一次确认成功的总体执行项，不分派给历史重试或并发子项。
+    const latestByNode = new Map()
+    const latestOverall = new Map()
+    const itemStates = new Map()
+    const ordered = Array.from(entries.values())
+    // 老记录没有可靠时间：保留既有顺序，避免比较器对缺失时间猜测先后。
+    if (ordered.every(entry => entry.at > 0)) ordered.sort((a, b) => a.at - b.at)
+    for (const entry of ordered) {
+      latestByNode.set(entry.nodeId, entry)
+      const prior = latestOverall.get(entry.nodeId)
+      if (entry.kind === 'item') {
+        if (!itemStates.has(entry.nodeId)) itemStates.set(entry.nodeId, new Set())
+        itemStates.get(entry.nodeId).add(entry.status)
+        continue
+      }
+      // provider 接收/结算行和编排尝试没有共同键时，运行结论只服从编排账本。
+      if (entry.attemptId.startsWith('record-') || entry.attemptId.startsWith('agent-')) {
+        if (prior && !/^(record|agent)-/.test(prior.attemptId)) continue
+      }
+      latestOverall.set(entry.nodeId, entry)
+    }
+    const terminalResults = item !== activeSegment && asObj(run?.results)
+    if (terminalResults) for (const nodeId of byNode.keys()) {
+      const result = Object.hasOwn(terminalResults, nodeId) && asObj(terminalResults[nodeId])
+      if (!result) continue
+      const overall = latestOverall.get(nodeId)
+      if (overall?.status === 'completed') overall.detail = overall.detail || conversationDetail(result)
+      else if (!latestByNode.has(nodeId) && byNode.get(nodeId).status === 'pending') {
+        put(nodeId, 'result', 'completed', { detail: conversationDetail(result) })
+        const entry = entries.get(nodeId + '\0result')
+        latestByNode.set(nodeId, entry)
+        ordered.push(entry)
+      }
+    }
+    const runningNodes = new Set()
+    for (const entry of ordered) {
+      const node = byNode.get(entry.nodeId)
+      const target = entry.target || (entry.detail ? { kind: 'record', recordKind: 'summary' } : null)
+      node.attempts.push({ id: `${segment.index}:${entry.attemptId}`, label: node.label + (entry.itemNo ? ' #' + entry.itemNo : ''), status: entry.status,
+        target, ...(entry.detail ? { detail: entry.detail } : {}) })
+      if (entry.status === 'running') runningNodes.add(entry.nodeId)
+    }
+    for (const [nodeId, latest] of latestByNode) {
+      const overall = latestOverall.get(nodeId)
+      const node = byNode.get(nodeId)
+      if (runningNodes.has(nodeId)) node.status = 'running'
+      else if (overall) node.status = overall.status
+      else {
+        // 没有 fanout 归约结果时不能把 item 的成功当成整个节点完成。
+        const items = itemStates.get(nodeId)
+        node.status = items?.size === 1 && items.has('interrupted') ? 'interrupted' : 'unknown'
+      }
+    }
+  }
+  const waitingAt = status === 'WAITING_HUMAN' ? lastSegment?.run?.node : null
+  if (byNode.has(waitingAt)) byNode.get(waitingAt).status = 'waiting_human'
+  // 机械 preflight 可在引擎尚未启动时已完成，这一事实不产生子会话。
+  const preflight = Array.from(byNode.values()).find(n => n.id === 'preflight')
+  if (preflight?.status === 'pending' && asArr(dsl?.nodes).some(n => n.id === 'preflight' && n.mechanical === 'construction-preflight')) {
+    const passed = asObj(lr.construction_preflight?.result)
+    const failed = lr.lifecycle?.reason?.code === 'PREFLIGHT_BLOCKED'
+    if (passed || failed) {
+      preflight.status = failed ? 'failed' : 'completed'
+      const detail = conversationDetail(passed)
+      preflight.attempts.push({ id: 'preflight', label: preflight.label, status: preflight.status,
+        target: detail ? { kind: 'record', recordKind: 'summary' } : null, ...(detail ? { detail } : {}) })
+    }
+  }
+  return { id, title: conversationText(lr.title, 160) || conversationText(dsl?.name, 160) || id,
+    taskId: conversationText(lr.task_id, 160), status, nodes: Array.from(byNode.values()) }
+}
+
+function conversationRunsOf(logicalRuns, getRun, sessionId, canOpenChild) {
+  const out = { runs: [] }
+  if (!conversationId(sessionId) || !logicalRuns?.[Symbol.iterator]) return out
+  const owned = []
+  const parents = new Set()
+  const visited = new Set()
+  for (const value of logicalRuns instanceof Map ? logicalRuns.values() : logicalRuns) {
+    const lr = asObj(value)
+    if (!lr) continue
+    const id = conversationId(lr.logical_run_id)
+    if (!id || visited.has(id)) continue
+    const rev1 = asArr(lr.snapshots).filter(s => s.revision === 1)
+    const owner = rev1.length === 1 ? conversationId(rev1[0].config?.execution_session_id) : null
+    if (!owner || (owner !== sessionId && typeof canOpenChild !== 'function')) continue
+    visited.add(id)
+    const seenSegments = new Set()
+    const segments = asArr(lr.segments).filter(s => positiveInt(s.index) && conversationId(s.run_id)).sort((a, b) => a.index - b.index).flatMap(segment => {
+      if (seenSegments.has(segment.index)) return []
+      seenSegments.add(segment.index)
+      let run = null
+      try { run = typeof getRun === 'function' ? asObj(getRun(segment.run_id)) : null } catch (e) { /* 旧/损坏段不能阻断其余运行 */ }
+      return [{ segment, run }]
+    })
+    const dsl = asObj(rev1[0].workflow?.dsl)
+    if (owner === sessionId) owned.push({ lr, run: conversationRunOf(lr, dsl, segments, owner, canOpenChild) })
+    else if (segments.some(({ segment, run }) => !asArr(run?.nodeSessions).some(r => r.executionRecord === true && r.id === sessionId)
+      && asArr(run?.agents).some(a => a.childId === sessionId && positiveInt(a.seq) && conversationTarget(a, segment, owner, canOpenChild)))) {
+      // 兼容引擎只知道子 Session 属于这个段时，子会话仍能回到发起会话；不推断它对应哪一节点。
+      parents.add(owner)
+    }
+  }
+  const timestamp = (lr) => conversationTime(lr.updated_at) || conversationTime(lr.created_at)
+  owned.sort((a, b) => timestamp(b.lr) - timestamp(a.lr) || a.run.id.localeCompare(b.run.id))
+  out.runs = owned.map(row => row.run)
+  if (parents.size === 1) out.parentSessionId = parents.values().next().value
+  return out
+}
+
 function logicalRunFromDisk(data) {
   if (!data || typeof data !== 'object') return null
   const id = typeof data.logical_run_id === 'string' && data.logical_run_id ? data.logical_run_id : null
@@ -665,6 +889,7 @@ async function collectAttemptEvidence(fetchPage, runId) {
 
 module.exports = {
   collectAttemptEvidence,
+  conversationRunsOf,
   reworkSummaryOf,
   dashboardProjectionOf, logicalRunPayload, logicalSummaryOf, unstartedIsolationRuns, runFromDisk, logicalRunFromDisk,
   mergeWorkspaceSnapshot, refreshWorkspaceContext, markWorkspaceLifecycle, syncWorkspaceLifecycle,

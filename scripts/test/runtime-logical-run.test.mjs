@@ -34,9 +34,9 @@ test('#79 编译脚本：model_overrides 按节点合并进 agent 调用（未�
   assert.equal(result.status, 'DONE')
   const exploreCall = agent.calls.find((c) => c.label === '探索')
   const reviewCall = agent.calls.find((c) => c.label === '审核')
-  assert.equal(exploreCall.opts.provider, 'vwf-node-isolated:test-route-explore', '覆盖后的模型仍经宿主隔离路由调用')
+  assert.match(exploreCall.opts.provider, /^vwf-node-isolated:test-route-explore:round:0:call:\d+$/, '覆盖后的模型仍经宿主隔离路由调用')
   assert.equal(exploreCall.opts.model, 'm2', '被覆盖节点实际使用 Rev2 模型')
-  assert.equal(reviewCall.opts.provider, 'vwf-node-isolated:test-route-review', '未覆盖模型也不能绕过隔离路由')
+  assert.match(reviewCall.opts.provider, /^vwf-node-isolated:test-route-review:round:0:call:\d+$/, '未覆盖模型也不能绕过隔离路由')
   assert.equal(reviewCall.opts.model, 'm1', '未覆盖节点沿用蓝图模型')
 })
 
@@ -50,9 +50,9 @@ test('#79 编译脚本：$default 覆盖作用于未显式覆盖的绑定节点'
   assert.equal(result.status, 'DONE')
   const exploreCall = agent.calls.find((c) => c.label === '探索')
   const reviewCall = agent.calls.find((c) => c.label === '审核')
-  assert.equal(exploreCall.opts.provider, 'vwf-node-isolated:test-route-explore')
+  assert.match(exploreCall.opts.provider, /^vwf-node-isolated:test-route-explore:round:0:call:\d+$/)
   assert.equal(exploreCall.opts.model, 'm1', '显式节点覆盖保留旧模型')
-  assert.equal(reviewCall.opts.provider, 'vwf-node-isolated:test-route-review')
+  assert.match(reviewCall.opts.provider, /^vwf-node-isolated:test-route-review:round:0:call:\d+$/)
   assert.equal(reviewCall.opts.model, 'md', '$default 作用于未显式覆盖节点')
 })
 

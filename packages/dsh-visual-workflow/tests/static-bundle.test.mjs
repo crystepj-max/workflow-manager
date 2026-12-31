@@ -457,22 +457,23 @@ test('T3 Option 1：dist/client.js 整段压缩体积达标、可注册并保留
   })
   assert.equal(typeof plugin.apply, 'function')
 
-  let slotRegistered = 0
+  const registeredSlots = new Map()
   const slots = {
     inject(name, fn) {
-      assert.equal(name, 'settings.section')
+      assert.ok(['settings.section', 'conversation.session.panel.section'].includes(name))
       return fn()
     },
     register(meta, component) {
-      slotRegistered += 1
-      assert.equal(meta.id, 'workflow-visual')
+      registeredSlots.set(meta.name, meta.id)
       assert.equal(typeof component, 'function')
       return () => {}
     },
   }
   const ctx = { get(name) { return name === 'slots' ? slots : undefined } }
   assert.doesNotThrow(() => plugin.apply(ctx))
-  assert.equal(slotRegistered, 1, '压缩后 apply() 仍须注册设置页 section')
+  assert.deepEqual(Object.fromEntries(registeredSlots), {
+    'settings.section': 'workflow-visual', 'conversation.session.panel.section': 'vwf-conversation-progress',
+  }, '压缩后保留设置页和会话侧栏扩展')
   assert.equal(insertedStyles.length, 1, '压缩后 apply() 仍须向宿主插入样式')
   const css = insertedStyles[0]
   assert.ok(css.length > 5000, 'styles.insert CSS 必须非空且完整')

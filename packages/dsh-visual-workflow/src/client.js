@@ -40,12 +40,12 @@
 //    如实显示（when 悬停 title 可见）
 //
 //  运行约束：动态客户端闭包（plain JS、无 JSX/import；React/host/styles 为
-//  注入符号；计时器走 ctx.timeout/ctx.interval——inject: ['slots','timer']）。
+//  注入符号；动态薄加载器通过 std:timer 授权 ctx.timeout/ctx.interval）。
 // ─────────────────────────────────────────────────────────────────────────────
 
 return {
   name: 'visual-workflow-client',
-  inject: ['slots', 'timer'],
+  inject: ['slots', 'std:timer'],
   buildSchemaTemplate: buildSchemaTemplate,
   COND_RE: conditionRegex(),
   edgeKind: edgeKind,
@@ -521,6 +521,22 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
 .vwf-note.warn { border-color:var(--vwf-warn); color:var(--vwf-wb-text); }
 .vwf-tab-panel { padding:10px 2px 4px; font-size:14px; }
 .vwf-fanout-item { margin-top:8px; padding:8px 10px; border:1px solid var(--vwf-wb-border); border-radius:8px; }
+.vwf-session-progress { color:var(--vwf-text); font-size:13px; min-width:0; }
+.vwf-session-progress ol { list-style:none; padding:0; margin:4px 0 0; }
+.vwf-session-progress li { min-width:0; }
+.vwf-session-progress details + details, .vwf-session-progress .vwf-session-run + .vwf-session-run { margin-top:8px; }
+.vwf-session-line { display:flex; gap:8px; align-items:baseline; justify-content:space-between; overflow-wrap:anywhere; min-width:0; }
+.vwf-session-run > summary, .vwf-session-node > summary { cursor:pointer; }
+.vwf-session-node { border-top:1px solid var(--vwf-border); padding:6px 2px; }
+.vwf-session-node-name { min-width:0; }
+.vwf-session-node .vwf-btn { margin-top:4px; padding-inline:6px; }
+.vwf-session-status { font-size:11px; text-align:right; color:var(--vwf-text-2); }
+.vwf-session-status[data-state=running] { color:var(--vwf-accent); }
+.vwf-session-status[data-state=failed] { color:var(--vwf-err); }
+.vwf-session-status[data-state=waiting_human], .vwf-session-status[data-state=blocked] { color:var(--vwf-warn); }
+.vwf-session-record { margin:4px 0 4px 12px; padding:6px 8px; border-left:2px solid var(--vwf-border); white-space:pre-wrap; overflow-wrap:anywhere; }
+.vwf-session-progress button:focus-visible, .vwf-session-progress summary:focus-visible { outline:2px solid var(--vwf-focus); outline-offset:2px; }
+.vwf-session-progress .vwf-btn { white-space:normal; }
 /* 键盘焦点可见（窄屏与键盘同等考虑）。工作区层内的同类元素由前面 .vwf-editor-dialog
    的 :is() 提权规则接管，用工作区自己的强调色；这里只服务设置面板。 */
 .vwf-run-row:focus-visible, .vwf-node-dir-row:focus-visible, .vwf-tab:focus-visible, .vwf-btn:focus-visible,
@@ -5649,6 +5665,108 @@ g:hover > .vwf-handle { opacity:1; pointer-events:auto; fill:var(--vwf-accent); 
       )
     }
 
+    const conversationStatus = (status) => ({
+      ready: 'conversationPending', pending: 'conversationPending', running: 'conversationRunning',
+      completed: 'conversationCompleted', failed: 'conversationFailed', interrupted: 'conversationInterrupted',
+      waiting_human: 'conversationWaitingHuman', blocked: 'conversationBlocked', paused: 'conversationPaused',
+      stopped: 'conversationStopped', returned: 'conversationReturned',
+    })[status] || 'conversationUnknown'
+
+    function ConversationWorkflows({ sessionId, dismissOverlay }) {
+      const [snapshot, setSnapshot] = React.useState(null)
+      const [unavailable, setUnavailable] = React.useState(false)
+      const [activeRecord, setActiveRecord] = React.useState(null)
+      const [dictionary, setDictionary] = React.useState(null)
+      React.useEffect(() => {
+        let disposed = false
+        const load = () => host.call('vwf.i18n', { locale: isEn() ? 'en' : 'zh' })
+          .then((r) => { if (!disposed) setDictionary(r?.messages || null) }).catch(() => {})
+        load()
+        const unsubscribe = localeService?.subscribe?.(load)
+        return () => { disposed = true; unsubscribe?.() }
+      }, [])
+      React.useEffect(() => {
+        if (!sessionId) return undefined
+        let disposed = false
+        let inFlight = false
+        const refresh = async () => {
+          if (inFlight || disposed) return
+          inFlight = true
+          try {
+            const data = await host.call('vwf.conversation.runs', { sessionId })
+            if (!Array.isArray(data?.runs)) throw new Error('Workflow progress unavailable')
+            if (!disposed) { setSnapshot(data); setUnavailable(false) }
+          } catch { if (!disposed) setUnavailable(true) }
+          finally { inFlight = false }
+        }
+        refresh()
+        const stop = ctx.interval(refresh, 3000)
+        return () => { disposed = true; stop?.() }
+      }, [sessionId])
+      if (!snapshot || (!snapshot.runs.length && !snapshot.parentSessionId)) return null
+      const text = (key, values) => {
+        let result = dictionary?.[key] || t(key)
+        for (const name of Object.keys(values || {})) result = result.replace('{' + name + '}', () => String(values[name]))
+        return result
+      }
+      let ui
+      try { ui = ctx.get('uiWorkspace') } catch { /* 旧宿主无原生导航接口 */ }
+      const canNavigate = typeof ui?.openSession === 'function'
+      const open = (target) => { ui.openSession(target); dismissOverlay?.() }
+      const state = (value) => {
+        const status = String(value || '').toLowerCase()
+        return h('span', { className: 'vwf-session-status', 'data-state': status }, text(conversationStatus(status)))
+      }
+      const attemptRow = (attempt, id, title) => {
+        const target = attempt.target
+        if (target?.kind === 'session' && canNavigate && target.sessionId && target.sessionId !== sessionId) {
+          const address = target.parentSessionId
+            ? { childSessionId: target.sessionId, parentSessionId: target.parentSessionId, mode: target.mode || 'unknown' }
+            : target.sessionId
+          return h('button', { type: 'button', className: smallButtonClass, onClick: () => open(address),
+            'aria-label': text('conversationOpenNode', { node: title }) }, text('conversationOpenAction'), ' ↗')
+        }
+        if (target?.kind === 'record') {
+          const selected = activeRecord === id
+          return h(React.Fragment, null,
+            h('button', { type: 'button', className: smallButtonClass, onClick: () => setActiveRecord(selected ? null : id),
+              'aria-expanded': selected, 'aria-label': text('conversationNodeRecord', { node: title }) }, text('conversationRecordAction'), ' ›'),
+            selected ? h('div', { className: 'vwf-session-record' },
+              h('strong', null, text(target.recordKind === 'isolated' ? 'conversationReadOnly' : 'conversationReadOnlySummary')), '\n', state(attempt.status), '\n',
+              typeof attempt.detail === 'string' && attempt.detail ? attempt.detail : text('conversationNoSummary')) : null)
+        }
+        // 没有可核实入口或记录时不渲染占位行：节点状态行已表达不可跳转。
+        return null
+      }
+      const renderNode = (run, node) => {
+        const attempts = node.attempts
+        const row = (attempt, title) => attemptRow(attempt, JSON.stringify([run.id, node.id, attempt.id]), title)
+        const line = (title, status) => h('div', { className: 'vwf-session-line' }, h('span', { className: 'vwf-session-node-name' }, title), state(status))
+        return h('li', { className: 'vwf-session-node', key: node.id },
+          line(node.label, node.status),
+          attempts.length === 1 ? row(attempts[0], node.label) : null,
+          attempts.length > 1 ? h('details', null,
+            h('summary', null, text('conversationAttempts', { n: attempts.length })),
+            h('ol', null, attempts.map((attempt, i) => {
+              const title = (attempt.label || node.label) + ' · ' + (i + 1)
+              return h('li', { key: attempt.id }, line(title, attempt.status), row(attempt, title))
+            }))) : null)
+      }
+      return h('div', { className: 'vwf-session-progress', 'aria-label': text('conversationWorkflow') },
+        snapshot.parentSessionId && canNavigate ? h('button', { type: 'button', className: smallButtonClass,
+          onClick: () => open(snapshot.parentSessionId) }, '← ', text('conversationMain')) : null,
+        unavailable ? h('p', { role: 'status', className: mutedSmClass }, text('conversationProgressUnavailable')) : null,
+        snapshot.runs.map((run, index) => h('details', { className: 'vwf-session-run', open: index === 0 || run.status === 'RUNNING', key: run.id },
+          h('summary', null, h('span', { className: 'vwf-session-line' },
+            h('span', { className: 'vwf-session-node-name' }, h('strong', null, run.title), run.taskId ? h('small', null, ' · ', run.taskId) : null), state(run.status))),
+          h('ol', null, run.nodes.map((node) => renderNode(run, node))))))
+    }
+
+    slots.inject('conversation.session.panel.section', () => slots.register(
+      { name: 'conversation.session.panel.section', id: 'vwf-conversation-progress', order: 30,
+        label: () => t('conversationWorkflow') === 'conversationWorkflow' ? (isEn() ? 'Workflow progress' : '工作流进度') : t('conversationWorkflow') },
+      (props) => props.sessionId ? h(ConversationWorkflows, { key: props.sessionId, sessionId: props.sessionId, dismissOverlay: props.dismissOverlay }) : null
+    ))
     slots.inject('settings.section', () => slots.register(
       { name: 'settings.section', id: 'workflow-visual', order: 25, label: '工作流' },
       () => h(Page, null)

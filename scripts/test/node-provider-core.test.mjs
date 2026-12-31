@@ -178,6 +178,7 @@ test('node-provider core starts a configured isolated worker without forwarding 
   const prompt = [{ type: 'text', text: 'Review the candidate.' }]
   const schema = { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'], additionalProperties: false }
   const workerResult = { output: [{ type: 'text', text: 'done' }], structured: { ok: true }, stopReason: 'completed' }
+  const observations = []
   let workerPayload
   let disposed = false
 
@@ -186,7 +187,7 @@ test('node-provider core starts a configured isolated worker without forwarding 
     signal: new AbortController().signal,
     outputSchema: schema,
     agentOptions: {
-      provider: 'vwf-node-isolated:' + tokenA,
+      provider: 'vwf-node-isolated:' + tokenA + ':round:0:call:5',
       model: 'deepseek-v4-pro',
       reasoningEffort: 'high',
       apiKey: 'must-not-cross-the-worker-boundary',
@@ -205,12 +206,18 @@ test('node-provider core starts a configured isolated worker without forwarding 
         dispose: async () => { disposed = true },
       }
     },
+    observeNode(event) { observations.push(event) },
   })
 
   assert.equal(run.localAgent, undefined)
   assert.equal(run.result instanceof Promise, true)
   assert.equal(run.id, workerPayload.sessionId)
   assert.deepEqual(await run.result, workerResult)
+  assert.deepEqual(observations.map(({ nodeId, attempt, outcome }) => ({ nodeId, attempt, outcome })), [
+    { nodeId: 'worker', attempt: 5, outcome: 'running' },
+    { nodeId: 'worker', attempt: 5, outcome: 'completed' },
+  ])
+  assert.ok(observations.every(event => event.id === run.id && !('output' in event) && !('prompt' in event)))
   assert.equal(workerPayload.route.provider, 'deepseek-official')
   assert.equal(workerPayload.route.model, 'deepseek-v4-pro')
   assert.equal(Object.hasOwn(workerPayload, 'loopbackPort'), false)
