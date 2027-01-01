@@ -2,6 +2,7 @@
 // 覆盖设计 T-S4 的宿主可判定负向项：预算缺失 ≠ 0、不跨段累加、旧检查点不覆盖、
 // 快照 0/多 active 不取最大、Outcome 排序稳定且排除无效时间、无事件不用
 // updated_at 伪造、旧记录全 null、输入不可变；以及客户端 Lifecycle/事件/预算映射。
+// WFM-465：运行中当前节点（phase 有值但节点为空）、暂停额度可信/缺失/降级与多段歧义。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
@@ -11,8 +12,10 @@ const require = createRequire(import.meta.url)
 
 const here = dirname(fileURLToPath(import.meta.url))
 const { dashboardProjectionOf, reworkSummaryOf, logicalSummaryOf } = require(join(here, '../../../scripts/dashboard-projection.cjs'))
+const { extractCheckpointFromLogs } = require(join(here, '../../../scripts/state-recovery-core.cjs'))
 assert.equal(typeof dashboardProjectionOf, 'function', '内核导出 dashboardProjectionOf 纯函数')
 assert.equal(typeof reworkSummaryOf, 'function', '内核导出 reworkSummaryOf 纯函数')
+assert.equal(typeof extractCheckpointFromLogs, 'function', '检查点归一化内核可核对')
 
 const deep = (x) => JSON.parse(JSON.stringify(x))
 const field = (plan, key) => plan.summary_fields.find(([k]) => k === key)?.[1]
@@ -222,6 +225,151 @@ test('摘要预算格式：缺失 ≠ 0，单边缺失保留另一边', () => {
   assert.equal(field(dashboardProjectionOf(lr, () => ({})), 'dashBudget'), null)
   assert.equal(field(dashboardProjectionOf(lr, () => ({ budgetUsed: 1 })), 'dashBudget'), '1 / —')
   assert.equal(field(dashboardProjectionOf(lr, () => ({ budgetUsed: 0, maxRounds: 3 })), 'dashBudget'), '0 / 3')
+})
+
+// ── WFM-465：运行中当前节点与暂停态额度的数据来源 / 缺失 / 多段歧义边界 ──────────
+const wfm465PausedLr = () => {
+  const lr = lrBase()
+  lr.lifecycle = { state: 'PAUSED', reason: { code: 'USER_PAUSE' } }
+  lr.segments = [{ index: 1, run_id: 'run-paused', active: false, status: 'CANCELLED_PAUSE' }]
+  lr.pause_resume = { entry: 'closeout', results: {}, history: [], round: 0, feedback: '', budgetUsed: 0, maxRounds: 0, decisionSeq: 0, degraded: true }
+  return lr
+}
+const checkpointLine = (obj) => '[pw-ckpt]' + JSON.stringify(obj)
+
+test('WFM-465 AC-02 运行中节点为空但 phase 有值：当前节点维持未记录，投影不读取 phase', () => {
+  const lr = lrBase()
+  lr.lifecycle = { state: 'RUNNING', reason: null }
+  lr.segments = [{ index: 1, run_id: 'run-live', active: true }]
+  const run = {
+    id: 'run-live', status: 'running', node: '', phase: '开发',
+    round: 1, budgetUsed: null, maxRounds: null,
+  }
+  const lrBefore = deep(lr)
+  const runBefore = deep(run)
+  const plan = dashboardProjectionOf(lr, (rid) => (rid === 'run-live' ? run : null))
+  assert.equal(field(plan, 'dashCurrentNode'), null, 'run.node 为空 → 未记录')
+  assert.equal(plan.summary_fields.find(([k]) => k === 'dashCurrentNode')[1], null)
+  assert.ok(!JSON.stringify(plan.summary_fields).includes('开发'), 'phase 不得回流为当前节点')
+  assert.equal(plan.budget_used, null)
+  assert.equal(plan.budget_limit, null)
+  assert.equal(field(plan, 'dashBudget'), null, '运行中未持久化额度 → 未记录')
+  assert.deepEqual(lr, lrBefore, '只读投影不修改逻辑运行')
+  assert.deepEqual(run, runBefore, '只读投影不修改引擎记录')
+})
+
+test('WFM-465 AC-03 暂停额度可信：唯一绑定段的引擎记录含已持久化数值时原样展示', () => {
+  const lr = wfm465PausedLr()
+  const run = { id: 'run-paused', status: 'PAUSED', reason: 'USER_PAUSE', node: '', budgetUsed: 2, maxRounds: 3 }
+  const lrBefore = deep(lr)
+  const runBefore = deep(run)
+  const plan = dashboardProjectionOf(lr, (rid) => (rid === 'run-paused' ? run : null))
+  assert.equal(plan.budget_used, 2)
+  assert.equal(plan.budget_limit, 3)
+  assert.equal(field(plan, 'dashBudget'), '2 / 3', '引擎记录的已持久化数值原样展示；检查点 0/0 不覆盖')
+  assert.equal(field(plan, 'dashCurrentNode'), null, '暂停现场 entry 不作为当前节点')
+  assert.deepEqual(lr, lrBefore)
+  assert.deepEqual(run, runBefore)
+})
+
+test('WFM-465 AC-03 暂停额度缺失/降级：归一化 0 与检查点值不进入摘要，维持未记录', () => {
+  // 最危险情形：检查点行缺 bu/mr，归一化后是 0/0 且 degraded=false（无法单凭 degraded 区分缺失）
+  const ckMissing = extractCheckpointFromLogs([checkpointLine({ c: 'closeout', r: {}, h: [], rd: 0, fb: '', ds: 0 })])
+  assert.equal(ckMissing.budgetUsed, 0)
+  assert.equal(ckMissing.maxRounds, 0)
+  assert.equal(ckMissing.degraded, false, '缺字段被写成 0 时仍标 degraded=false')
+  const lrMissing = wfm465PausedLr()
+  lrMissing.pause_resume = ckMissing
+  const runMissing = { id: 'run-paused', status: 'PAUSED', node: '', budgetUsed: null, maxRounds: null }
+  const beforeMissing = deep(lrMissing)
+  const planMissing = dashboardProjectionOf(lrMissing, () => runMissing)
+  assert.equal(planMissing.budget_used, null)
+  assert.equal(planMissing.budget_limit, null)
+  assert.equal(field(planMissing, 'dashBudget'), null, '不得显示 0 / 0')
+  assert.ok(!JSON.stringify(planMissing.summary_fields).includes('0 / 0'))
+  assert.deepEqual(lrMissing, beforeMissing)
+
+  // 降级现场（无可用检查点行）同样不得把归一化的 0 当额度
+  const ckDegraded = extractCheckpointFromLogs([])
+  assert.equal(ckDegraded.degraded, true)
+  assert.equal(ckDegraded.budgetUsed, 0)
+  assert.equal(ckDegraded.maxRounds, 0)
+  const lrDegraded = wfm465PausedLr()
+  lrDegraded.pause_resume = ckDegraded
+  const planDegraded = dashboardProjectionOf(lrDegraded, () => ({ id: 'run-paused', status: 'PAUSED' }))
+  assert.equal(planDegraded.budget_used, null)
+  assert.equal(planDegraded.budget_limit, null)
+  assert.equal(field(planDegraded, 'dashBudget'), null)
+})
+
+test('WFM-465 AC-04 多段/绑定歧义：唯一活跃段可读；多活跃、新段缺失、暂停现场歧义均维持未记录', () => {
+  // ① 唯一活跃段 + 旧非活跃段：只读取唯一活跃段自己的节点与额度
+  const lr1 = lrBase()
+  lr1.segments = [
+    { index: 1, run_id: 'run-old', active: false },
+    { index: 2, run_id: 'run-new', active: true },
+  ]
+  const runs1 = {
+    'run-old': { node: 'old-node', budgetUsed: 1, maxRounds: 2 },
+    'run-new': { node: 'new-node', budgetUsed: 2, maxRounds: 3 },
+  }
+  const snap1 = deep(lr1)
+  const snapRuns1 = deep(runs1)
+  const p1 = dashboardProjectionOf(lr1, (rid) => runs1[rid])
+  assert.equal(field(p1, 'dashCurrentNode'), 'new-node')
+  assert.equal(p1.budget_used, 2)
+  assert.equal(p1.budget_limit, 3)
+  assert.deepEqual(lr1, snap1)
+  assert.deepEqual(runs1, snapRuns1)
+
+  // ② 多个活跃段：节点与额度都保守降级，不取最大 index
+  const lr2 = lrBase()
+  lr2.segments = [
+    { index: 1, run_id: 'run-a', active: true },
+    { index: 2, run_id: 'run-b', active: true },
+  ]
+  const runs2 = {
+    'run-a': { node: 'a', budgetUsed: 1, maxRounds: 3 },
+    'run-b': { node: 'b', budgetUsed: 2, maxRounds: 3 },
+  }
+  const p2 = dashboardProjectionOf(lr2, (rid) => runs2[rid])
+  assert.equal(field(p2, 'dashCurrentNode'), null)
+  assert.equal(p2.budget_used, null)
+  assert.equal(p2.budget_limit, null)
+  assert.equal(field(p2, 'dashBudget'), null)
+
+  // ③ 新活跃段额度缺失但旧非活跃段有值：不继承旧段
+  const lr3 = lrBase()
+  lr3.segments = [
+    { index: 1, run_id: 'run-old', active: false },
+    { index: 2, run_id: 'run-new', active: true },
+  ]
+  const runs3 = {
+    'run-old': { node: 'old-node', budgetUsed: 2, maxRounds: 3 },
+    'run-new': { node: '', budgetUsed: null, maxRounds: null },
+  }
+  const p3 = dashboardProjectionOf(lr3, (rid) => runs3[rid])
+  assert.equal(field(p3, 'dashCurrentNode'), null)
+  assert.equal(p3.budget_used, null)
+  assert.equal(p3.budget_limit, null)
+  assert.equal(field(p3, 'dashBudget'), null)
+
+  // ④ 暂停现场与执行段无法唯一对应：最新段无字段，旧段与检查点有值也不采用
+  const lr4 = wfm465PausedLr()
+  lr4.segments = [
+    { index: 1, run_id: 'run-old', active: false },
+    { index: 2, run_id: 'run-latest', active: false, status: 'CANCELLED_PAUSE' },
+  ]
+  lr4.pause_resume = { entry: 'closeout', results: {}, history: [], round: 0, feedback: '', budgetUsed: 1, maxRounds: 3, decisionSeq: 0, degraded: false }
+  const runs4 = {
+    'run-old': { node: 'old-node', budgetUsed: 1, maxRounds: 3 },
+    'run-latest': { node: '', budgetUsed: null, maxRounds: null },
+  }
+  const p4 = dashboardProjectionOf(lr4, (rid) => runs4[rid])
+  assert.equal(field(p4, 'dashCurrentNode'), null, '不采用旧段或检查点 entry 充当当前节点')
+  assert.equal(p4.budget_used, null, '不采用旧段或检查点的额度')
+  assert.equal(p4.budget_limit, null)
+  assert.equal(field(p4, 'dashBudget'), null)
 })
 
 // ── WFM-595：并行探索补研次数、技术重试与执行索引分类 ──────────────────────────
