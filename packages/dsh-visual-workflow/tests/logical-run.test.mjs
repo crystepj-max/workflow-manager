@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 
 import { loadHost, DIST_KERNEL_SEED } from './helpers/load-host.mjs'
-import { REPO, DSH_HOME, makeFs, makeIsolatedSubprocess, sandboxPolicy, USER_DIR, SKILL_ROOT } from './helpers/fake-services.mjs'
+import { REPO, DSH_HOME, asModelOnlyLlm, makeFs, makeIsolatedSubprocess, sandboxPolicy, USER_DIR, SKILL_ROOT } from './helpers/fake-services.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const RUNS_DIR = DSH_HOME + '/visual-workflow/runs'
@@ -160,6 +160,16 @@ async function immediateReceipt(promise) {
 }
 
 const isCompile = (spec) => spec.argv.includes('compile') && spec.argv.some((a) => a.endsWith('/generate.mjs'))
+// 包装脚本进程边界替身：业务结果（含 ok:false）走 exit 0 + stdout 整包
+const procReply = (body) => {
+  const text = JSON.stringify(body)
+  const reader = { readFrom: () => ({ text, nextOffset: text.length, lossy: false }) }
+  return {
+    pid: 1, done: Promise.resolve({ exitCode: 0, signal: null }),
+    collected: { stdout: reader, stderr: { readFrom: () => ({ text: '', nextOffset: 0, lossy: false }) } },
+    terminate() {}, waitForExit: async () => true,
+  }
+}
 
 test('WFM-67/70 UI 内核加载尚未结束时，同任务后到请求立即拒绝', async () => {
   const eng = makeEngine()
@@ -298,6 +308,127 @@ for (const scenario of [
     await until(() => eng.starts.length === 1, '同任务重试进入引擎')
     settleRun(eng, host.events, 'run-1', 'DONE')
     assert.equal(JSON.parse(await retried).value.status, 'DONE')
+  })
+}
+
+// WFM-513：三类「准备失败」提前返回路径的启动占位释放检查（探针失败 / 工作区分配失败 /
+// 节点隔离失败）。与 FIX-225 六类失败同口径：失败不进入引擎，同 taskId 可立即重试；
+// 失败期间另一 taskId 的启动占位不得被误删，其原启动仍能正常进入引擎并完成。
+const PREPARE_FAILED_TASK = 'prepare-failed'
+const PREPARE_HELD_TASK = 'prepare-held'
+for (const scenario of [
+  {
+    name: '探针失败',
+    // 探针阻塞恢复须按产品语义携带 model_overrides（产生新 Revision 后重探同一逻辑运行）
+    retryArgs: { templateId: 'logical-run-spec', model_overrides: { $default: { provider: 'p1', model: 'm1' } } },
+    extra() {
+      let probeFailed = false
+      const llm = asModelOnlyLlm({
+        listProviders: () => [{ id: 'p1', name: 'p1' }],
+        async listModels() { return [{ id: 'm1', name: 'm1' }] },
+        stream() {
+          if (!probeFailed) {
+            probeFailed = true
+            return (async function* () {
+              yield { type: 'finish', reason: { kind: 'error', failure: { code: 'AUTH', message: 'test probe rejected', status: 401 } } }
+            })()
+          }
+          return (async function* () {
+            yield { type: 'text-delta', index: 0, text: 'ok' }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          })()
+        },
+      })
+      return { llm }
+    },
+    lifecycle: { state: 'BLOCKED', code: 'PROBE_FAILED' },
+    assertFailed(out) {
+      const payload = JSON.parse(out)
+      assert.equal(payload.blocked, true, '探针失败仍然 blocked')
+      assert.equal(payload.stage, 'preflight_probe', '探针失败仍走既有 preflight_probe 判定')
+      assert.equal(payload.logical_run_id, PREPARE_FAILED_TASK)
+      assert.equal(payload.failures[0].status, 'auth_failed', '探针失败分类不变')
+    },
+  },
+  {
+    name: '工作区分配失败',
+    retryArgs: { templateId: 'logical-run-spec' },
+    inject({ sub }) {
+      const spawn = sub.spawn.bind(sub)
+      sub.spawn = (spec) => {
+        const a = spec.argv
+        if (a.some((x) => String(x).includes('workspace-isolation-host.mjs')) && a[2] === 'allocate') {
+          const input = JSON.parse(a[3] || '{}')
+          if (input.logical_run_id === PREPARE_FAILED_TASK) return procReply({ ok: false, error: 'test allocate failed' })
+        }
+        return spawn(spec)
+      }
+    },
+    lifecycle: { state: 'FAILED', code: 'WORKSPACE_ALLOCATE_FAILED' },
+    assertFailed(out) {
+      assert.match(out, /Run Workspace 分配失败.*test allocate failed/, '工作区分配失败仍 fail closed 拒绝启动')
+    },
+  },
+  {
+    name: '节点隔离失败',
+    retryArgs: { templateId: 'logical-run-spec' },
+    inject({ sub }) {
+      const spawn = sub.spawn.bind(sub)
+      let isolationProbeFailed = true
+      sub.spawn = (spec) => {
+        const a = spec.argv
+        if (a.some((x) => String(x).includes('node-isolation-host.mjs')) && a[2] === 'probe' && isolationProbeFailed) {
+          isolationProbeFailed = false
+          return procReply({ ok: false, error: 'test isolation probe failed' })
+        }
+        return spawn(spec)
+      }
+    },
+    lifecycle: { state: 'FAILED', code: 'NODE_ISOLATION_UNAVAILABLE' },
+    assertFailed(out) {
+      assert.match(out, /无法为模型节点建立独立运行环境.*workspace isolation 不可用/, '节点隔离不可用仍 fail closed 拒绝启动')
+    },
+  },
+]) {
+  test('WFM-513 ' + scenario.name + ' 后释放启动占位，同任务可立即重试且不误删他任务占位', async () => {
+    const eng = makeEngine()
+    const host = engineEnv(eng, { extra: scenario.extra ? scenario.extra() : {} })
+    const { events, definedTools, sub, fs } = host
+    const wfRun = definedTools.find((tool) => tool.name === 'wf_run')
+    let holdCompile = true
+    const compile = holdProcess(sub, (spec) => holdCompile && isCompile(spec))
+    if (scenario.inject) scenario.inject(host)
+
+    // 另一 taskId 先停在编译阶段并持有启动占位，直到本场景的修复注入与断言完成
+    const held = wfRun.execute({ templateId: 'logical-run-spec', taskId: PREPARE_HELD_TASK })
+    await until(() => compile.count === 1, '另一 taskId 停在编译并持有启动占位')
+    holdCompile = false
+
+    const failed = await wfRun.execute({ templateId: 'logical-run-spec', taskId: PREPARE_FAILED_TASK })
+    scenario.assertFailed(failed)
+    assert.equal(eng.starts.length, 0, '准备失败不得进入引擎')
+    await drain()
+    const rec = readLogical(fs, PREPARE_FAILED_TASK)
+    assert.equal(rec.lifecycle.state, scenario.lifecycle.state, '失败态保持既有语义')
+    assert.equal(rec.lifecycle.reason.code, scenario.lifecycle.code, '失败原因码保持既有语义')
+
+    // 同一 taskId 立即重试：若提前返回未释放启动占位，将收到「已占用/正在启动中」而非进入引擎
+    const retried = wfRun.execute({ taskId: PREPARE_FAILED_TASK, ...scenario.retryArgs })
+    await until(() => eng.starts.length === 1, '同 taskId 立即重试进入引擎（未被其他 taskId 占位阻塞）')
+
+    // 另一 taskId 的占位必须仍在：重复启动仍被立即拒绝（不得被失败任务的释放误删）
+    const duplicate = await immediateReceipt(wfRun.execute({ templateId: 'logical-run-spec', taskId: PREPARE_HELD_TASK }))
+    assert.equal(typeof duplicate, 'string', '另一 taskId 仍持占位：重复启动应立即返回回执')
+    assert.match(duplicate, new RegExp(PREPARE_HELD_TASK + '.*已占用.*logical-run-spec.*正在启动中'))
+
+    compile.release()
+    await until(() => eng.starts.length === 2, '另一 taskId 的原启动继续进入引擎')
+    settleRun(eng, events, 'run-1', 'DONE')
+    settleRun(eng, events, 'run-2', 'DONE')
+    const [retryText, heldText] = await Promise.all([retried, held])
+    assert.equal(JSON.parse(retryText).value.status, 'DONE', '同 taskId 重试正常完成')
+    assert.equal(JSON.parse(heldText).value.status, 'DONE', '另一 taskId 原启动不受影响并正常完成')
+    assert.equal(eng.starts.length, 2, '各 taskId 仅一次启动，锁范围未扩大')
   })
 }
 
