@@ -38,3 +38,5 @@ Multica 是新任务登记、项目归属、状态、负责人、依赖和执行
 ## 历史审计记录
 
 WFM-342 的退役清单与调用链结论见 [`legacy-task-registry-retirement.md`](legacy-task-registry-retirement.md)。该清单区分历史档案、当前 Multica 流程和退役脚本，不建立未经核实的旧任务到 Multica UUID 映射。
+
+PR #297 治理偏差与补偿核对记录的独立正式归档（来源提交 `6ab18500`）见 [`pr-297-governance-deviation-and-compensation-2026-12-30.md`](../reports/pr-297-governance-deviation-and-compensation-2026-12-30.md)；该归档不改写历史任务记录，也不维护任务状态。
